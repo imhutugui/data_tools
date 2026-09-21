@@ -1,0 +1,104 @@
+"""
+datatools.backend.ecal_backend — eCAL 5 发布端。
+
+使用 eCAL 共享内存传输 (本机跨进程零拷贝)。
+仅限 Linux/Windows，macOS 不推荐。
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+from typing import Dict, Optional
+
+from datatools.backend.base import Backend, BackendConfig, ChannelId
+
+_logger = logging.getLogger(__name__)
+
+
+def _import_ecal_core():
+    """导入 eCAL Python 核心 API，兼容新旧两种包结构。
+
+    新版 pip ecal5（>=5.12）把 initialize/publisher/subscriber 等放在
+    ecal.core.core 子模块；旧版直接放在 ecal.core 命名空间。这里统一
+    返回可用的模块对象，调用方无需感知差异。
+    """
+    import ecal.core as ecal
+    if hasattr(ecal, "initialize"):
+        return ecal
+    from ecal.core import core as core_mod
+    return core_mod
+
+
+class EcalBackend(Backend):
+    """eCAL 5 发布端。"""
+
+    def __init__(self, config: BackendConfig):
+        self._config = config
+        self._ecal = None
+        self._publishers: Dict[ChannelId, object] = {}
+        self._topics: Dict[ChannelId, str] = {}
+        self._counters: Dict[ChannelId, int] = {}
+        self._counter: int = 0
+        self._started: bool = False
+
+    @property
+    def name(self) -> str:
+        return "ecal"
+
+    def start(self) -> None:
+        try:
+            self._ecal = _import_ecal_core()
+        except ImportError:
+            raise RuntimeError(
+                "eCAL not installed. Install with: pip install ecal5"
+            )
+        ecal = self._ecal
+        ecal.initialize(sys.argv, self._config.ecal_process_name)
+        ecal.mon_initialize()
+        self._started = True
+        _logger.info("eCAL backend started (process=%s)", self._config.ecal_process_name)
+
+    def stop(self) -> None:
+        for pub in self._publishers.values():
+            try:
+                pub.destroy()
+            except Exception:
+                pass
+        self._publishers.clear()
+        if self._ecal is not None:
+            try:
+                self._ecal.mon_finalize()
+                self._ecal.finalize()
+            except Exception:
+                pass
+        self._started = False
+        self._ecal = None
+        _logger.info("eCAL backend stopped")
+
+    def advertise(self, topic: str, schema_desc: str = "") -> ChannelId:
+        if self._ecal is None:
+            raise RuntimeError("eCAL not started")
+        ecal_topic = f"proto:{topic.lstrip('/')}"
+        pub = self._ecal.publisher(ecal_topic, "proto")
+        self._counter += 1
+        self._publishers[self._counter] = pub
+        self._topics[self._counter] = topic
+        _logger.debug("Advertised eCAL topic %s", ecal_topic)
+        return ChannelId(self._counter)
+
+    def publish(self, channel_id: ChannelId, payload: bytes, timestamp_ns: int) -> None:
+        pub = self._publishers.get(channel_id)
+        if pub is None:
+            raise RuntimeError(f"Unknown eCAL channel {channel_id}")
+        # 附加 8 字节大端时间戳前缀（与 ZMQ/WS 风格一致）
+        header = timestamp_ns.to_bytes(8, "big")
+        pub.send(header + payload)
+        self._counters[channel_id] = self._counters.get(channel_id, 0) + 1
+
+    def is_healthy(self) -> bool:
+        return self._started and self._ecal is not None
+
+    def stats(self) -> dict:
+        """返回每个 channel 的发布计数。"""
+        return dict(self._counters)

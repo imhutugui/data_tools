@@ -1,0 +1,25 @@
+# datatools 示例配置
+# 使用：python -m datatools serve --config example.yaml
+
+source:
+  path: /path/to/data.mcap
+  type: auto            # auto / mcap / rosbag
+  topic_filter:         # 可选，留空则全部 topic
+    - /imu
+    - /odometry
+    - /lidar
+  start_time_ns: null   # 可选，从文件起点偏移（纳秒）
+  end_time_ns: null
+  max_frames: -1        # -1 = 全部
+
+backend: zmq,ws         # 支持多后端：zmq / ecal / ws
+
+backend_config:
+  zmq_bind_addr: "tcp://*:5555"
+  zmq_ipc: false
+  ecal_process_name: "data_bridge"
+  ws_host: "0.0.0.0"
+  ws_port: 8765
+
+playback:
+  speed: 1.0            # 0.1x ~ 100x

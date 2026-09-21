@@ -1,0 +1,295 @@
+"""
+datatools.context — 顶层控制器。
+
+管理 DataSource + ConverterRegistry + Backend 的生命周期和主循环。
+
+用法::
+
+    ctx = Context.from_yaml("config.yaml")
+    ctx.run()
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import List, Optional, Set
+
+from datatools.backend.base import Backend, BackendConfig, ChannelId
+from datatools.backend.factory import BackendFactory
+from datatools.control.playback import PlaybackControl
+from datatools.source.base import DataSource, RawMessage
+from datatools.source.mcap_source import McapSource
+from datatools.source.rosbag_source import RosbagSource
+from datatools.transform.base import ConvertedMessage
+from datatools.transform.registry import ConverterRegistry
+
+_logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Config:
+    """框架配置。"""
+
+    # 数据源
+    source_path: str = ""
+    source_type: str = "auto"           # "auto" / "mcap" / "rosbag"
+    topic_filter: Optional[Set[str]] = None
+    start_time_ns: Optional[int] = None
+    end_time_ns: Optional[int] = None
+    max_frames: int = -1
+
+    # 后端
+    backend: str = "zmq"               # "zmq" / "ecal" / "ws" / "zmq,ws"
+    backend_config: BackendConfig = field(default_factory=BackendConfig)
+
+    # 回放
+    playback_speed: float = 1.0
+
+
+@dataclass
+class RunStats:
+    """运行统计。"""
+
+    messages_read: int = 0
+    messages_converted: int = 0
+    messages_published: int = 0
+    messages_skipped: int = 0
+    start_time: float = 0.0
+    end_time: float = 0.0
+
+    @property
+    def duration_s(self) -> float:
+        return self.end_time - self.start_time if self.end_time > 0 else 0.0
+
+    @property
+    def throughput(self) -> float:
+        return self.messages_published / self.duration_s if self.duration_s > 0 else 0.0
+
+    def summary(self) -> str:
+        return (
+            f"read={self.messages_read} converted={self.messages_converted} "
+            f"published={self.messages_published} skipped={self.messages_skipped} "
+            f"duration={self.duration_s:.1f}s throughput={self.throughput:.0f} msg/s"
+        )
+
+
+class Context:
+    """
+    顶层控制器：数据源 → 转换 → 后端发布。
+
+    生命周期::
+
+        ctx = Context(config)
+        ctx.start()       # 启动后端
+        ctx.run()         # 主循环 (阻塞)
+        ctx.stop()        # 停止
+
+    或一行::
+
+        ctx = Context.from_config(Config(...))
+        ctx.run()
+    """
+
+    def __init__(self, config: Config):
+        self._config = config
+        self._source: Optional[DataSource] = None
+        self._registry: Optional[ConverterRegistry] = None
+        self._backends: List[Backend] = []
+        self._channel_map: dict[str, dict[int, ChannelId]] = {}
+        self._playback = PlaybackControl(speed=config.playback_speed)
+        self._stats = RunStats()
+        self._stopped = False
+
+    # ------------------------------------------------------------------
+    # 工厂方法
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def from_config(cls, config: Config) -> "Context":
+        ctx = cls(config)
+        ctx._init_components()
+        return ctx
+
+    @classmethod
+    def from_yaml(cls, path: str) -> "Context":
+        import yaml
+        with open(path, "r") as f:
+            data = yaml.safe_load(f)
+        config = Config(
+            source_path=data.get("source", {}).get("path", ""),
+            source_type=data.get("source", {}).get("type", "auto"),
+            topic_filter=set(data.get("source", {}).get("topic_filter", [])) or None,
+            start_time_ns=data.get("source", {}).get("start_time_ns"),
+            end_time_ns=data.get("source", {}).get("end_time_ns"),
+            max_frames=data.get("source", {}).get("max_frames", -1),
+            backend=data.get("backend", "zmq"),
+            playback_speed=data.get("playback", {}).get("speed", 1.0),
+        )
+        # 后端配置
+        bc = data.get("backend_config", {})
+        if bc:
+            config.backend_config = BackendConfig(
+                name=config.backend,
+                zmq_bind_addr=bc.get("zmq_bind_addr", "tcp://*:5555"),
+                zmq_hwm=bc.get("zmq_hwm", 10000),
+                zmq_ipc=bc.get("zmq_ipc", False),
+                ecal_process_name=bc.get("ecal_process_name", "data_bridge"),
+                ws_host=bc.get("ws_host", "0.0.0.0"),
+                ws_port=bc.get("ws_port", 8765),
+            )
+        return cls.from_config(config)
+
+    def _init_components(self) -> None:
+        # 1. 数据源
+        if self._config.source_type == "mcap":
+            self._source = McapSource(self._config.source_path)
+        elif self._config.source_type == "rosbag":
+            self._source = RosbagSource(self._config.source_path)
+        else:  # auto
+            self._source = RosbagSource(self._config.source_path)
+
+        # 2. 转换器
+        self._registry = ConverterRegistry()
+        self._registry.register_standard_types()
+
+        # 3. 后端 (支持多后端)
+        self._backends = BackendFactory.create_from_strings(self._config.backend)
+
+    # ------------------------------------------------------------------
+    # 公共 API
+    # ------------------------------------------------------------------
+
+    def start(self) -> None:
+        """打开数据源 + 启动所有后端。"""
+        self._source.open()
+        topics = self._source.discover()
+        _logger.info("Discovered %d topics: %s", len(topics), [t.name for t in topics])
+
+        for backend in self._backends:
+            backend.start()
+            # 为每个 topic 注册 channel
+            self._channel_map[backend.name] = {}
+            for t in topics:
+                if self._config.topic_filter and t.name not in self._config.topic_filter:
+                    continue
+                ch = backend.advertise(t.name, t.schema_name)
+                self._channel_map[backend.name][t.name] = ch
+            _logger.info("Backend '%s' started with %d channels", backend.name, len(self._channel_map[backend.name]))
+
+    def stop(self) -> None:
+        """停止所有后端 + 关闭数据源。"""
+        for backend in self._backends:
+            backend.stop()
+        if self._source:
+            self._source.close()
+        self._stopped = True
+        _logger.info("Context stopped")
+
+    def run(self, stop_event: Optional[asyncio.Event] = None) -> RunStats:
+        """
+        主循环：读取 → 转换 → 发布。
+
+        支持倍速（speed>1 跳过消息、speed<1 放慢）、暂停/恢复、seek。
+        阻塞直到数据读完或 stop_event 被设置。
+        """
+        self._stats.start_time = time.time()
+
+        for idx, raw in enumerate(
+            self._source.iter_messages(
+                topic_filter=self._config.topic_filter,
+                start_time_ns=self._config.start_time_ns,
+                end_time_ns=self._config.end_time_ns,
+                max_frames=self._config.max_frames,
+            )
+        ):
+            # 检查停止信号
+            if stop_event is not None and stop_event.is_set():
+                break
+
+            # 回放时间控制（含暂停等待 + 倍速 sleep）
+            self._playback.tick(raw.log_time_ns)
+
+            # 如果当前暂停，阻塞等待恢复
+            while self._playback.is_paused:
+                time.sleep(0.1)
+
+            self._stats.messages_read += 1
+
+            # 高倍速跳过（speed >= 2 时，每 speed 条消息发 1 条）
+            if self._playback.speed >= 2.0:
+                skip_interval = int(self._playback.speed)
+                if idx % skip_interval != 0:
+                    self._stats.messages_skipped += 1
+                    continue
+
+            # 转换
+            converted = self._registry.convert(raw)
+            if converted is None:
+                self._stats.messages_skipped += 1
+                continue
+            self._stats.messages_converted += 1
+
+            # 发布到所有后端
+            for backend in self._backends:
+                ch_map = self._channel_map.get(backend.name, {})
+                ch = ch_map.get(converted.topic)
+                if ch is not None:
+                    backend.publish(ch, converted.payload, converted.timestamp_ns)
+                    self._stats.messages_published += 1
+
+        self._stats.end_time = time.time()
+        _logger.info("Run complete: %s", self._stats.summary())
+        return self._stats
+
+    @property
+    def stats(self) -> RunStats:
+        return self._stats
+
+    @property
+    def backends(self) -> List[Backend]:
+        return self._backends
+
+    @property
+    def source(self) -> Optional[DataSource]:
+        return self._source
+
+    @property
+    def source(self) -> Optional[DataSource]:
+        return self._source
+
+    # ------------------------------------------------------------------
+    # 回放控制 (供外部调用)
+    # ------------------------------------------------------------------
+
+    def playback_control(self) -> PlaybackControl:
+        """返回当前 PlaybackControl 实例，可调用 set_speed / pause / resume / tick。"""
+        return self._playback
+
+    def pause(self) -> None:
+        """暂停回放。"""
+        self._playback.pause()
+
+    def resume(self) -> None:
+        """恢复回放。"""
+        self._playback.resume()
+
+    def set_speed(self, speed: float) -> None:
+        """设置回放倍速 (0.1x ~ 100x)。"""
+        self._playback.set_speed(speed)
+
+    def seek(self, target_ns: int) -> None:
+        """
+        请求 seek 到指定时间戳（纳秒）。
+        仅在数据源支持 seek 时有效，否则重置 playback 状态。
+        """
+        self._playback.request_seek(target_ns)
+        _logger.info("Seek requested → %d ns", target_ns)
+
+    def discover_topics(self) -> List:
+        if not self._source:
+            self._init_components()
+            self._source.open()
+        return self._source.discover()

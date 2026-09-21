@@ -1,0 +1,90 @@
+"""
+datatools.source.base — 数据源抽象基类和核心数据类型。
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Iterator, List, NamedTuple, Optional, Set
+
+
+class RawMessage(NamedTuple):
+    """
+    从数据源读取的原始消息。
+
+    不做任何解析，payload 保持容器中的原始二进制格式
+    (MCAP 中通常是 CDR 序列化)。
+    """
+
+    topic: str          # 消息 topic 名称, 如 "/vanjee_lidar_imu_packets"
+    schema_name: str    # 消息 schema 名称, 如 "sensor_msgs/msg/Imu"
+    timestamp_ns: int   # 消息时间戳 (纳秒)
+    log_time_ns: int    # 日志记录时间戳 (纳秒)
+    data: bytes         # 原始 CDR/protobuf 二进制
+
+
+class TopicInfo(NamedTuple):
+    """topic 元信息。"""
+
+    name: str              # "/sensor_msgs/Imu"
+    schema_name: str       # "sensor_msgs/msg/Imu"
+    schema_encoding: str   # "ros2msg" / "protobuf" / "cdr"
+    message_count: int
+
+
+@dataclass
+class SourceConfig:
+    """数据源配置。"""
+
+    path: str                                          # 文件路径
+    topic_filter: Optional[Set[str]] = None            # 可选 topic 白名单
+    start_time_ns: Optional[int] = None                # 可选起始时间 (ns)
+    end_time_ns: Optional[int] = None                 # 可选结束时间 (ns)
+    max_frames: int = -1                               # 最大消息数 (-1 = 全部)
+
+
+class DataSource(ABC):
+    """
+    数据源抽象基类。
+
+    生命周期:
+        open() → discover() → iter_messages() → close()
+    """
+
+    @abstractmethod
+    def open(self) -> None:
+        """打开数据源，加载索引。"""
+        ...
+
+    @abstractmethod
+    def discover(self) -> List[TopicInfo]:
+        """发现所有 topic 及其 schema 信息。"""
+        ...
+
+    @abstractmethod
+    def iter_messages(
+        self,
+        topic_filter: Optional[Set[str]] = None,
+        start_time_ns: Optional[int] = None,
+        end_time_ns: Optional[int] = None,
+        max_frames: int = -1,
+    ) -> Iterator[RawMessage]:
+        """
+        迭代读取消息。
+
+        Args:
+            topic_filter:  可选 topic 名称集合，None 表示全部
+            start_time_ns: 可选起始时间 (纳秒)
+            end_time_ns:   可选结束时间 (纳秒)
+            max_frames:    最大消息数 (-1 = 全部)
+
+        Yields:
+            RawMessage
+        """
+        ...
+
+    @abstractmethod
+    def close(self) -> None:
+        """释放资源。"""
+        ...

@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package fast_lio.msg.pb;
+
+import "std_msgs/msg/Header.proto";
+import "sensor_msgs/msg/PointCloud2.proto";
+import "nav_msgs/msg/Odometry.proto";
+
+option java_package = "fast_lio.msg.pb";
+option java_outer_classname = "Frame";
+
+message Frame {
+  std_msgs.msg.pb.Header header = 1;
+  sensor_msgs.msg.pb.PointCloud2 pointcloud = 2;
+  nav_msgs.msg.pb.Odometry pose = 3;
+  int32 frame_idx = 4;
+}

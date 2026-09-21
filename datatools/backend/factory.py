@@ -1,0 +1,69 @@
+"""
+datatools.backend.factory — 后端工厂。
+
+根据配置创建对应的 Backend 实例。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Optional
+
+from datatools.backend.base import Backend, BackendConfig
+from datatools.backend.zmq_backend import ZmqBackend
+
+_logger = logging.getLogger(__name__)
+
+
+class BackendFactory:
+    """根据 BackendConfig 创建对应的 Backend 实例。"""
+
+    @staticmethod
+    def create(config: BackendConfig) -> Backend:
+        if config.name == "zmq":
+            return ZmqBackend(config)
+        elif config.name == "ecal":
+            return _create_ecal(config)
+        elif config.name == "ws":
+            return _create_ws(config)
+        else:
+            raise ValueError(f"Unknown backend: {config.name}")
+
+    @staticmethod
+    def create_from_strings(backend_names: str, **kwargs) -> list[Backend]:
+        """
+        从逗号分隔的后端名称字符串创建多个后端。
+
+        Args:
+            backend_names: "zmq", "zmq,ws", "ecal,ws" 等
+        """
+        names = [n.strip() for n in backend_names.split(",")]
+        backends = []
+        for n in names:
+            config = BackendConfig(name=n, **kwargs)
+            backends.append(BackendFactory.create(config))
+        return backends
+
+
+def _create_ecal(config: BackendConfig) -> Backend:
+    """延迟导入 eCAL 后端。"""
+    try:
+        from datatools.backend.ecal_backend import EcalBackend
+        return EcalBackend(config)
+    except ImportError as e:
+        raise RuntimeError(
+            f"eCAL backend not available: {e}. "
+            "Install with: pip install ecal5"
+        )
+
+
+def _create_ws(config: BackendConfig) -> Backend:
+    """延迟导入 WebSocket 后端。"""
+    try:
+        from datatools.backend.ws_backend import WsBackend
+        return WsBackend(config)
+    except ImportError as e:
+        raise RuntimeError(
+            f"WebSocket backend not available: {e}. "
+            "Install with: pip install foxglove-websocket"
+        )

@@ -1,0 +1,401 @@
+-- ============================================================================
+-- datatools_cpp — 跨平台构建脚本（xmake）
+--
+-- 支持平台: Ubuntu / macOS / Windows
+--
+-- 常用命令:
+--   xmake f -m release                 # 默认: ZMQ 后端 + 静态库 + 单元自检
+--   xmake f -m release --ws=y --ecal=y # 三后端全开
+--   xmake f -m release --shared=y      # 构建共享库（Windows 下即 DLL）
+--   xmake build                        # 编译
+--   xmake e2e                          # 跑测试（Python 驱动，见 tests/run_tests.py）
+--
+-- Windows（在 Git Bash / MSYS2 里调用时必须加 --host=windows，否则 host 被判成
+-- msys 而解析 [host] 包失败；在 PowerShell / cmd 下不需要这个参数）:
+--   xmake f -m release --host=windows --toolchain=msvc --zmq=y --ws=y --tls=n
+--   xmake
+--
+-- 首次配置会把依赖源码下载并现场编译（protobuf / protoc / zeromq / cppzmq /
+-- boost / openssl），是一次性成本，之后走 ~/.xmake 缓存。
+--
+-- 说明: 历史上本文件是 CMakeLists.txt。迁移到 xmake 的主要原因之一是
+-- CMake 的 FindBoost 在 CMake 4.x 被移除、且 Windows 上需要额外处理
+-- 符号导出与 SDK 探测；xmake 对这三件事都有内置支持（见下方注释）。
+-- ============================================================================
+
+set_project("datatools_cpp")
+set_version("1.1.0")
+set_xmakever("3.0.0")
+set_languages("c++17")
+-- Windows/MSVC 下同时指定源码字符集与执行字符集为 UTF-8，
+-- 否则源码里的中文注释/字符串会按 GBK 解析而告警或乱码。
+set_encodings("utf-8")
+
+-- ============================================================================
+-- 选项
+-- ============================================================================
+
+option("zmq",     {default = true,  showmenu = true,
+                   description = "Enable ZMQ backend (libzmq + cppzmq)"})
+option("ecal",    {default = false, showmenu = true,
+                   description = "Enable eCAL backend (Linux/Windows only)"})
+option("ws",      {default = false, showmenu = true,
+                   description = "Enable WebSocket (Foxglove v1) backend via Boost.Beast"})
+option("tls",     {default = true,  showmenu = true,
+                   description = "Enable wss:// (TLS) for WsSubscriber when --ws=y (needs OpenSSL)"})
+option("shared",  {default = false, showmenu = true,
+                   description = "Build datatools_cpp as a shared library instead of static"})
+option("proto_autogen", {default = true, showmenu = true,
+                   description = "Generate C++ proto code with protoc at build time"})
+option("proto_src_dir", {default = "", showmenu = true,
+                   description = "Root directory containing .proto sources (overrides the default)"})
+option("proto_prebuilt_dir", {default = "", showmenu = true,
+                   description = "Directory holding pre-generated .pb.cc/.pb.h (used when --proto_autogen=n)"})
+option("examples", {default = true, showmenu = true,
+                   description = "Build the examples/ targets"})
+option("tests",    {default = true, showmenu = true,
+                   description = "Build the tests/ targets and register xmake tests"})
+
+-- 注意: xmake 的 Lua 沙箱在 xmake.lua 顶层不提供 error()/raise()/assert()，
+-- 因此「至少启用一个后端」的校验放在 target 的 on_load 里（那里 raise() 可用）。
+
+-- ============================================================================
+-- 路径
+-- ============================================================================
+-- proto 定义与 standalone_odometry 共用同一份 .proto（单一事实来源），
+-- 因此默认指向项目外目录；可用 --proto_src_dir=... 覆盖。
+-- 注意: 这里用 os.projectdir()（配置期求值），不能用 $(projectdir)（构建期变量）。
+local _proto_opt = get_config("proto_src_dir")
+local PROTO_SRC_DIR = (_proto_opt and _proto_opt ~= "") and _proto_opt
+    or path.join(os.projectdir(), "../standalone_odometry/proto_gen/cpp/ros2_std")
+
+-- 仓库自带的预生成代码（历史路径: <proto_root>/gen）
+local _prebuilt_opt = get_config("proto_prebuilt_dir")
+local PROTO_PREBUILT_DIR = (_prebuilt_opt and _prebuilt_opt ~= "") and _prebuilt_opt
+    or path.join(PROTO_SRC_DIR, "gen")
+
+-- 传给内置 protobuf.cpp rule 的 proto_rootdir（见下方 add_files 处注释）。
+-- xmake 用「源文件目录」算生成路径，并在 core/project/target.lua:1684 做
+--     relativedir = relativedir:gsub("%.%.", "__")
+-- 把 .. 消毒成 __（防止生成路径越出 build 目录）；而 --cpp_out 用的是
+-- proto.lua:115 的 path.join(rootdir, proto_rootdir) 纯字符串拼接，不做消毒。
+-- 两者必须落到同一个目录，所以这里传的值也得是「同样消毒后」的形式。
+local PROTO_SRC_REL = path.relative(PROTO_SRC_DIR, os.projectdir()) or PROTO_SRC_DIR
+local PROTO_ROOT_FOR_RULE = PROTO_SRC_REL:gsub("%.%.", "__")
+
+-- ============================================================================
+-- 依赖
+-- ============================================================================
+-- 依赖策略: 全部走 xmake-repo（xrepo），不依赖系统包管理器，也不走 vcpkg。
+-- 三平台同一份清单：Ubuntu / macOS / Windows 都是
+--   xmake f -m release && xmake
+-- 首次配置会把包源码拉下来本地编译，之后走 ~/.xmake 缓存（一次性成本）。
+--
+-- 注意: 若全局配置里存在 `pkg_searchdirs`（`xmake g` 可查），xmake 会优先去
+-- 那棵树里找同名库，从而绕过 xrepo。要保持"纯 xrepo"，应确保它为空：
+--   xmake g --pkg_searchdirs=
+-- （清 `--vcpkg=` 是**不够的**，见下面 {system = false} 的说明。）
+--
+-- 包名注意: xmake-repo 中 protobuf 的 C++ 运行时包名是 "protobuf-cpp"
+-- （不是 "protobuf"，那是 protobuf-c 的别名），编译器是独立的 "protoc" 包。
+--
+-- ⚠️ 每个 add_requires 都带 {system = false}：只允许从 xrepo 源码安装，
+-- 禁止回退到 vcpkg/conan/系统包管理器。理由：xmake 只要看到环境里的
+-- VCPKG_ROOT 就把 vcpkg 当可用后端（detect/sdks/find_vcpkgdir.lua:45），
+-- 包查找顺序是 xmake(xrepo) → vcpkg → conan → …（package/manager/find_package.lua:44-82），
+-- 而 {system = false} 会把候选管理器砍到只剩 xrepo —— 拿不到就明确报错，
+-- 不会静默换成另一套（版本不同的）库。
+-- 本项目当前没有被 vcpkg 接管，加这个是为了**锁死**，避免以后某次 xrepo
+-- 解析失败时悄悄换源。
+add_requires("protobuf-cpp", {system = false})
+add_requires("protoc",       {system = false})
+
+if has_config("zmq") then
+    -- cppzmq 是 zmq.hpp 头文件封装，依赖 zeromq 本体。
+    add_requires("zeromq", {system = false})
+    add_requires("cppzmq", {system = false})
+end
+
+if has_config("ws") then
+    -- Boost.Beast / Asio 全部 header-only，不需要链接任何 Boost 库。
+    --
+    -- 为什么这里走 b2（cmake = false）：
+    --   xmake-repo 的 boost 包在 CMake 路径下会把"未显式启用的库"写进
+    --   BOOST_EXCLUDE_LIBRARIES（packages/b/boost/cmake/install.lua:93-107），
+    --   而被排除的库**头文件不会安装**。唯一豁免是 header_only_buildable 白名单
+    --   （libs.lua:174），**asio 不在其中**；beast 根本不在库名单里。
+    --   于是默认配置下 #include <boost/asio.hpp> 必然 C1083。
+    --   而 b2 路径会先跑 `b2 headers`，把**全部**头文件装进 install 树，
+    --   与启用了哪些库无关 —— 最省事。代价是需要源码包含 bootstrap/Jamroot。
+    --
+    -- 另一条可行路线（本项目不需要，但换项目时要知道）：留在 CMake 路径 +
+    --   {configs = {asio = true}}，asio 头文件会正常安装；但同一配方会给每个
+    --   启用的库加一条 links，其中 asio / system 在 Boost 的 CMake 里是 INTERFACE
+    --   库、**没有 .lib 产物** → 链接期 LNK1181。那时必须用
+    --   add_packages("boost", {links = {...}}) 把 links 覆盖成真实存在的库名。
+    --   只有在"要和别的包（如 pcl）共用同一份 boost 变体"时，才值得走这条路。
+    add_requires("boost >=1.70", {system = false, configs = {cmake = false}})
+    if has_config("tls") then
+        add_requires("openssl", {system = false})
+    end
+end
+
+-- ============================================================================
+-- 库 target
+-- ============================================================================
+
+target("datatools_cpp")
+    set_kind(has_config("shared") and "shared" or "static")
+
+    on_load(function (target)
+        -- 校验放在这里：xmake.lua 顶层沙箱没有 raise()/assert()。
+        --
+        -- 判据用 get_config(...) == false 而不是 has_config(...)，原因是实测发现：
+        --   xmake f 期间           has_config 正确（默认值生效）；get_config 返回 true/false
+        --   xmake show -l targets  has_config 全为 false（该命令**不加载项目配置**）
+        --                          get_config 则返回 nil
+        -- 若用 has_config，`xmake show` 这类只读命令会被误判成"一个后端都没开"而报错。
+        -- 用 == false 只认"用户显式关闭"，nil（未加载/未配置）一律放行。
+        local function explicitly_disabled(name)
+            return get_config(name) == false
+        end
+
+        if explicitly_disabled("zmq") and explicitly_disabled("ecal")
+                and explicitly_disabled("ws") then
+            raise("Enable at least one backend: --zmq=y and/or --ecal=y and/or --ws=y")
+        end
+        if get_config("ecal") == true and is_plat("macosx") then
+            raise("eCAL has no official macOS build; disable it with --ecal=n")
+        end
+    end)
+
+    -- ----------------------------------------------------------------
+    -- 公共头文件
+    -- ----------------------------------------------------------------
+    add_includedirs("include", {public = true})
+
+    -- ----------------------------------------------------------------
+    -- 符号导出（Windows DLL 的硬性要求）
+    -- 静态库: 定义 DATATOOLS_CPP_STATIC → export.hpp 里 API 宏展开为空
+    -- 共享库: 库自身定义 DATATOOLS_CPP_EXPORTS → dllexport
+    --         消费方不定义 → dllimport（这正是 __declspec 的设计意图）
+    -- ----------------------------------------------------------------
+    if has_config("shared") then
+        add_defines("DATATOOLS_CPP_EXPORTS")
+    else
+        add_defines("DATATOOLS_CPP_STATIC", {public = true})
+    end
+
+    -- ----------------------------------------------------------------
+    -- 平台差异
+    -- ----------------------------------------------------------------
+    if is_plat("windows") then
+        -- WIN32_LEAN_AND_MEAN: 阻止 windows.h 拉入 winsock.h，
+        --   否则与 Boost.Asio 需要先行包含的 winsock2.h 冲突（重定义一片）。
+        -- NOMINMAX: 阻止 windows.h 定义 min/max 宏，否则 std::min/std::max 报错。
+        -- 这两个宏必须由编译器命令行定义（早于任何 include），不能写在头文件里。
+        add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX", {public = true})
+        add_defines("_WIN32_WINNT=0x0601")  -- 目标 Windows 7+
+
+        -- Boost.Asio 在 Windows 上依赖 Winsock。
+        add_syslinks("ws2_32", "mswsock")
+
+        -- /bigobj: protobuf 生成代码的段数容易超默认上限（MSVC 报 C1128）。
+        add_cxflags("/bigobj", {force = true})
+
+        -- MSVC 对某些第三方头文件告警较多，避免噪音淹没真实问题。
+        add_cxflags("/wd4267", "/wd4244", "/wd4996", {force = true})
+    end
+
+    -- ----------------------------------------------------------------
+    -- protobuf 生成代码
+    -- ----------------------------------------------------------------
+    -- public: 公开头 proto_utils.hpp / proto_schema.hpp 直接 include
+    -- <google/protobuf/message.h> 等，下游必须能拿到 protobuf 的头文件路径。
+    -- protoc 只是构建期工具，不需要 public。
+    add_packages("protobuf-cpp", {public = true})
+    add_packages("protoc")
+
+    if has_config("proto_autogen") then
+        -- 内置 rule: 对每个 .proto 调 protoc 生成 .pb.cc/.pb.h 并自动加入编译，
+        -- 生成在 build 目录下（保持相对目录层级），include 路径自动公开给下游 target。
+        -- 这样彻底消除「仓库预生成代码的 gencode 版本与本机 protobuf runtime 不匹配」
+        -- 这一类问题（CMake 版靠一次 try_compile 探测来兜底，属于绕路）。
+        add_rules("protobuf.cpp")
+        -- 本项目 .proto 根在项目之外（与 standalone_odometry 共用同一份），
+        -- 内置 rule 的两处路径约定必须同时满足：
+        --   1) proto_rootdir 会被拼成 --cpp_out（proto.lua:115）
+        --      → 必须是「源文件目录」经 ..→__ 消毒后的形式（target.lua:1684），
+        --        否则 xmake 期望的 .pb.cc 路径与 protoc 实际写出的路径不一致，
+        --        编译时报 C1083 找不到 .pb.cc
+        --   2) -I 默认取「.proto 文件自己的目录」（proto.lua:139）
+        --      → 包路径式 import（import "std_msgs/msg/Header.proto"）必然解析失败，
+        --        必须用 proto_flags 追加真正的包根。
+        -- protoc 还要求 -I 是输入路径的精确字符串前缀，且不做绝对/相对等价判断
+        -- （原文: proto_path must be an exact prefix of the .proto file names），
+        -- 而 xmake 渲染的输入路径是相对项目目录的形式，所以 -I 用同形式的相对路径。
+        add_files(path.join(PROTO_SRC_DIR, "**.proto"), {
+            proto_rootdir = PROTO_ROOT_FOR_RULE,
+            proto_flags = {"-I" .. PROTO_SRC_REL},
+            -- public: 生成目录要作为 include 路径传播给下游 target，
+            -- 否则 examples/tests 里 #include "sensor_msgs/msg/Imu.pb.h" 会 C1083。
+            -- rule 里 includedirs 的 public 标志取自 fileconfig.proto_public
+            -- （rules/protobuf/proto.lua:79 与 :92）。
+            proto_public = true
+        })
+    else
+        add_files(path.join(PROTO_PREBUILT_DIR, "**.pb.cc"))
+        add_includedirs(PROTO_PREBUILT_DIR, {public = true})
+    end
+
+    -- ----------------------------------------------------------------
+    -- ZMQ 后端
+    -- ----------------------------------------------------------------
+    if has_config("zmq") then
+        add_files("src/message_consumer.cpp", "src/message_publisher.cpp")
+        -- public: proto_utils.hpp 在 DATATOOLS_CPP_HAS_ZMQ 下会 #include <zmq.hpp>，
+        -- 而该宏是公开传播的，所以 zmq/cppzmq 的头文件路径也必须公开，
+        -- 否则下游 target（如只测 WS 的 test_ws_subscriber）会 C1083 找不到 zmq.hpp。
+        add_packages("zeromq", "cppzmq", {public = true})
+        add_defines("DATATOOLS_CPP_HAS_ZMQ=1", {public = true})
+    end
+
+    -- ----------------------------------------------------------------
+    -- eCAL 后端（仅 Linux / Windows；macOS 无官方 eCAL）
+    -- ----------------------------------------------------------------
+    if has_config("ecal") then
+        add_files("src/ecal_runtime.cpp", "src/ecal_publisher.cpp", "src/ecal_consumer.cpp")
+        add_packages("ecal")
+        add_defines("DATATOOLS_CPP_HAS_ECAL=1", {public = true})
+    end
+
+    -- ----------------------------------------------------------------
+    -- WebSocket (Foxglove v1) 后端
+    -- ----------------------------------------------------------------
+    if has_config("ws") then
+        add_files(
+            "src/ws_protocol.cpp",
+            "src/ws_session.cpp",
+            "src/ws_publisher.cpp",
+            "src/ws_subscriber_protocol.cpp",
+            "src/ws_subscriber_session.cpp",
+            "src/ws_subscriber.cpp"
+        )
+        add_packages("boost")
+        add_defines("DATATOOLS_CPP_HAS_WS=1", {public = true})
+
+        if has_config("tls") then
+            add_packages("openssl")
+            add_defines("DATATOOLS_CPP_HAS_TLS=1", {public = true})
+        end
+    end
+
+    -- ----------------------------------------------------------------
+    -- 编译告警（GCC/Clang 与 MSVC 的开关名不同）
+    -- ----------------------------------------------------------------
+    if is_plat("windows") then
+        add_cxflags("/W3", {force = true})
+    else
+        add_cxflags("-Wall", "-Wextra", "-Wno-unused-parameter",
+                    "-Wno-deprecated-declarations", {force = true})
+    end
+
+-- ============================================================================
+-- 示例与测试
+-- ============================================================================
+
+-- 示例/测试统一链接库 + 公共运行时依赖。
+local function datatools_add_target(name, kind, files)
+    target(name)
+        set_kind(kind)
+        add_files(files)
+        add_deps("datatools_cpp")
+        add_packages("protobuf-cpp", "protoc")
+        -- 与库保持一致地声明后端依赖（非 public）：这些 target 的源码本身可能
+        -- 直接 include 后端头文件，例如 tests/test_ws_subscriber.cpp 用了
+        -- <boost/asio.hpp>。库的 boost 属于实现细节不公开传播，所以这里显式声明。
+        if has_config("zmq") then
+            add_packages("zeromq", "cppzmq")
+        end
+        if has_config("ws") then
+            add_packages("boost")
+            if has_config("tls") then
+                add_packages("openssl")
+            end
+        end
+        if is_plat("windows") then
+            add_cxflags("/bigobj", {force = true})
+        end
+    target_end()
+end
+
+-- 单元自检合集: datatools_cpp_unit_test json | schema | (无参 = 全部)
+if has_config("tests") then
+    datatools_add_target("datatools_cpp_unit_test", "binary", "tests/test_unit.cpp")
+end
+
+if has_config("examples") then
+    if has_config("zmq") then
+        datatools_add_target("datatools_consumer_example", "binary", "examples/consumer_example.cpp")
+        datatools_add_target("datatools_producer_example", "binary", "examples/producer_example.cpp")
+    end
+    if has_config("ecal") then
+        datatools_add_target("datatools_ecal_producer_example", "binary", "examples/ecal_producer_example.cpp")
+        datatools_add_target("datatools_ecal_consumer_example", "binary", "examples/ecal_consumer_example.cpp")
+    end
+    if has_config("ws") then
+        datatools_add_target("datatools_ws_publisher_example", "binary", "examples/ws_publisher_example.cpp")
+        datatools_add_target("datatools_ws_subscriber_example", "binary", "examples/ws_subscriber_example.cpp")
+        datatools_add_target("datatools_ws_consumer_example", "binary", "examples/ws_consumer_example.cpp")
+        datatools_add_target("datatools_cpp_flood_example", "binary", "examples/flood_example.cpp")
+    end
+end
+
+if has_config("tests") and has_config("ws") then
+    datatools_add_target("datatools_cpp_ws_subscriber_test", "binary", "tests/test_ws_subscriber.cpp")
+end
+
+-- ============================================================================
+-- 测试入口
+-- ============================================================================
+-- 跨进程 / 跨语言测试全部由 Python 驱动（tests/run_tests.py），
+-- 取代原先的 5 个 bash 脚本 —— Windows 上原生可用。
+--
+-- 用法:  xmake e2e          （跑当前后端配置下可用的套件）
+--        xmake e2e ws unit  （只跑指定套件，需 xmake e2e -- ws unit 形式）
+--
+-- 注意: 任务名不能叫 "test" —— 那会覆盖 xmake 内置的 `xmake test`
+--       （内置 test 配合 target 上的 add_tests() 使用）。
+--
+-- 注意: task() 作用域在 xmake 3.0.9 只暴露三个 API —— set_category / set_menu / on_run
+--       （core/base/task.lua 的 task.apis() 是权威来源）。没有 set_description！
+--       在 task() 里调 set_description 会直接抛
+--       "description() cannot be called in task()"，导致整个 xmake.lua 加载失败，
+--       连带表现为 "Invalid option: --zmq=y"（option 还没注册上就解析命令行）。
+--       描述文字必须写进 set_menu{ description = ... }。
+task("e2e")
+    set_menu {
+        usage = "xmake e2e",
+        description = "Run cross-platform integration tests (Python-driven, see tests/run_tests.py)"
+    }
+    on_run(function ()
+        local argv = {path.join(os.projectdir(), "tests", "run_tests.py")}
+        -- 只挑当前构建配置下后端已启用的套件，避免误报"缺依赖"。
+        if has_config("zmq") then
+            table.insert(argv, "unit")
+        end
+        if has_config("ws") then
+            table.insert(argv, "ws")
+            table.insert(argv, "ws_sub")
+        end
+        if has_config("ecal") then
+            table.insert(argv, "ecal")
+        end
+        if #argv == 1 then
+            raise("none of the test suites are available: enable --zmq=y / --ws=y / --ecal=y")
+        end
+        -- Python 解释器名跨平台不同：Windows 是 python，类 Unix 是 python3。
+        local py = os.host() == "windows" and "python" or "python3"
+        os.execv(py, argv)
+    end)
+task_end()

@@ -1,0 +1,34 @@
+// generated from rosidl_adapter_proto/resource/idl.proto.em
+// with input from livox_ros_driver2:msg/CustomPoint.idl
+// generated code does not contain a copyright notice
+
+syntax = "proto3";
+
+package livox_ros_driver2.msg.pb;
+
+//Livox costom pointcloud format.
+message CustomPoint
+{
+
+
+  //offset time relative to the base time
+  fixed32 offset_time  =  73078285;
+
+  //X axis, unit:m
+  float   x            = 215755280;
+
+  //Y axis, unit:m
+  float   y            = 467354973;
+
+  //Z axis, unit:m
+  float   z            =  47351635;
+
+  //reflectivity, 0~255
+  uint32  reflectivity = 429216934;
+
+  //livox tag
+  uint32  tag          =  59358060;
+
+  //laser number in lidar
+  uint32  line         = 286576725;
+}

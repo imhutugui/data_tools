@@ -1,0 +1,50 @@
+"""
+datatools.transform.base — 转换层抽象基类。
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import NamedTuple, Optional
+
+
+class ConvertedMessage(NamedTuple):
+    """
+    转换完成的消息。
+
+    消费端按 topic 路由后，直接 ParseFromString(payload) 即可。
+    """
+
+    topic: str
+    payload: bytes                       # protobuf 二进制
+    timestamp_ns: int                    # 原始时间戳 (纳秒，不变)
+    schema_desc: Optional[str] = None    # base64 FileDescriptorSet (可选，供 Foxglove 等)
+
+
+class TopicConverter(ABC):
+    """
+    消息类型转换器。
+
+    每个 ROS2 消息类型 (如 sensor_msgs/Imu) 实现一个 converter。
+    通过 ConverterRegistry 按 schema_name 路由。
+    """
+
+    @abstractmethod
+    def can_convert(self, schema_name: str) -> bool:
+        """判断本 converter 是否处理该 schema。"""
+        ...
+
+    @abstractmethod
+    def convert(self, topic: str, data: bytes, timestamp_ns: int) -> Optional[ConvertedMessage]:
+        """
+        将 CDR 二进制转为 protobuf 二进制。
+
+        Args:
+            topic:        消息 topic 名称
+            data:         CDR 序列化字节
+            timestamp_ns: 原始时间戳 (纳秒)
+
+        Returns:
+            ConvertedMessage, 或 None 表示无法转换 (跳过)
+        """
+        ...

@@ -1,0 +1,44 @@
+# ---- 构建产物 ----
+build/
+build*/
+build_lnx/
+.xmake/
+.xmake_tests/
+*.obj
+*.o
+*.a
+*.lib
+*.so
+*.dll
+*.exe
+
+# ---- 第三方参考实现（外部克隆，不入库）----
+foxglove-sdk/
+rosbridge_suite/
+ecal-foxglove-bridge/
+
+# ---- SLAM 运行结果 / 数据 ----
+standalone_odometry/result/
+standalone_odometry/logs/
+datatools_cpp/**/proto_gen/
+*.pcd
+*.mcap
+*.bag
+*.tum
+pcd_analysis/
+
+# ---- 临时 / 归档 ----
+_verify/
+xmake-build.zip
+*.zip
+*.log
+
+# ---- Python ----
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+
+# ---- IDE ----
+.vscode/
+.idea/

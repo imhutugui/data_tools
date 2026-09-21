@@ -1,0 +1,342 @@
+"""
+datatools.transform.cdr_parser — 通用 CDR 解析器。
+
+从 MCAP 中的 CDR 字节直接提取字段值，无需 ROS 依赖。
+参照 mcap2ws.py 中已有的 PointCloud2/Imu 解析逻辑。
+"""
+
+from __future__ import annotations
+
+import struct
+from typing import Any, Dict, List, Optional, Tuple
+
+from mcap_ros2._cdr import CdrReader
+
+
+def parse_cdr_imu(data: bytes) -> Optional[Dict[str, Any]]:
+    """
+    解析 ROS2 sensor_msgs/Imu 的 CDR 字节。
+
+    Layout:
+      header.stamp:    int32 sec + uint32 nanosec
+      header.frame_id: string
+      orientation:     4 x float64
+      orientation_covariance: 9 x float64
+      angular_velocity: 3 x float64
+      angular_velocity_covariance: 9 x float64
+      linear_acceleration: 3 x float64
+      linear_acceleration_covariance: 9 x float64
+    """
+    try:
+        r = CdrReader(data)
+
+        # header.stamp
+        sec = r.int32()
+        nanosec = r.uint32()
+        timestamp = sec + nanosec * 1e-9
+
+        # header.frame_id (skip)
+        _frame_id = r.string()
+
+        # orientation (skip 4 float64)
+        for _ in range(4):
+            r.float64()
+
+        # orientation_covariance (skip 9 float64)
+        for _ in range(9):
+            r.float64()
+
+        # angular_velocity
+        wx = r.float64()
+        wy = r.float64()
+        wz = r.float64()
+
+        # angular_velocity_covariance (skip 9)
+        for _ in range(9):
+            r.float64()
+
+        # linear_acceleration
+        ax = r.float64()
+        ay = r.float64()
+        az = r.float64()
+
+        return {
+            "timestamp": timestamp,
+            "ax": ax,
+            "ay": ay,
+            "az": az,
+            "wx": wx,
+            "wy": wy,
+            "wz": wz,
+        }
+    except Exception:
+        return None
+
+
+def parse_cdr_pointcloud2(data: bytes) -> Optional[Dict[str, Any]]:
+    """
+    解析 ROS2 sensor_msgs/PointCloud2 的 CDR 字节。
+
+    支持任意 PointField 布局，提取 x/y/z/intensity/time。
+    """
+    try:
+        r = CdrReader(data)
+
+        # header.stamp
+        sec = r.int32()
+        nanosec = r.uint32()
+        timestamp = sec + nanosec * 1e-9
+
+        # header.frame_id (skip)
+        _frame_id = r.string()
+
+        # height, width
+        height = r.uint32()
+        width = r.uint32()
+
+        # fields array
+        num_fields = r.uint32()
+        fields = []
+        for _ in range(num_fields):
+            f = {}
+            f["name"] = r.string()
+            f["offset"] = r.uint32()
+            f["datatype"] = r.uint8()
+            f["count"] = r.uint32()
+            fields.append(f)
+
+        field_map: Dict[str, Dict] = {f["name"]: f for f in fields}
+
+        # is_bigendian
+        _is_be = r.boolean()
+
+        # point_step, row_step
+        point_step = r.uint32()
+        _row_step = r.uint32()
+
+        # data array
+        data_len = r.uint32()
+        point_data = r.data[r.offset : r.offset + data_len]
+        r.seek(data_len)
+
+        # is_dense (skip)
+        _dense = r.boolean()
+
+        num_points = data_len // point_step if point_step > 0 else 0
+        if num_points == 0:
+            return {"timestamp": timestamp, "num_points": 0, "x": [], "y": [], "z": [], "intensity": []}
+
+        def _read_value(raw: bytes, byte_off: int, dtype: int) -> float:
+            if dtype == 1:
+                return float(struct.unpack_from("<b", raw, byte_off)[0])
+            elif dtype == 2:
+                return float(raw[byte_off])
+            elif dtype == 3:
+                return float(struct.unpack_from("<h", raw, byte_off)[0])
+            elif dtype == 4:
+                return float(struct.unpack_from("<H", raw, byte_off)[0])
+            elif dtype == 5:
+                return float(struct.unpack_from("<i", raw, byte_off)[0])
+            elif dtype == 6:
+                return float(struct.unpack_from("<I", raw, byte_off)[0])
+            elif dtype == 7:
+                return struct.unpack_from("<f", raw, byte_off)[0]
+            elif dtype == 8:
+                return struct.unpack_from("<d", raw, byte_off)[0]
+            return 0.0
+
+        x_vals: List[float] = [0.0] * num_points
+        y_vals: List[float] = [0.0] * num_points
+        z_vals: List[float] = [0.0] * num_points
+        intensity_vals: List[float] = [0.0] * num_points
+        time_vals: List[float] = [0.0] * num_points
+
+        has_x = "x" in field_map
+        has_y = "y" in field_map
+        has_z = "z" in field_map
+        has_intensity = "intensity" in field_map
+        has_time = any(k in field_map for k in ("time", "t", "timestamp"))
+
+        time_key = None
+        if has_time:
+            for k in ("time", "t", "timestamp"):
+                if k in field_map:
+                    time_key = k
+                    break
+
+        for i in range(num_points):
+            po = i * point_step
+            if has_x:
+                x_vals[i] = _read_value(point_data, po + field_map["x"]["offset"], field_map["x"]["datatype"])
+            if has_y:
+                y_vals[i] = _read_value(point_data, po + field_map["y"]["offset"], field_map["y"]["datatype"])
+            if has_z:
+                z_vals[i] = _read_value(point_data, po + field_map["z"]["offset"], field_map["z"]["datatype"])
+            if has_intensity:
+                intensity_vals[i] = _read_value(point_data, po + field_map["intensity"]["offset"], field_map["intensity"]["datatype"])
+            if has_time and time_key is not None:
+                time_vals[i] = _read_value(point_data, po + field_map[time_key]["offset"], field_map[time_key]["datatype"])
+
+        return {
+            "timestamp": timestamp,
+            "num_points": num_points,
+            "x": x_vals,
+            "y": y_vals,
+            "z": z_vals,
+            "intensity": intensity_vals,
+            "time_offset": time_vals,
+        }
+    except Exception:
+        return None
+
+
+def parse_cdr_odometry(data: bytes) -> Optional[Dict[str, Any]]:
+    """
+    解析 ROS2 nav_msgs/Odometry 的 CDR 字节。
+
+    Layout:
+      header.stamp:    int32 sec + uint32 nanosec
+      header.frame_id: string
+      child_frame_id:  string
+      pose.pose.position: 3 x float64
+      pose.pose.orientation: 4 x float64
+      pose.covariance: 9 x float64
+      twist.twist.linear: 3 x float64
+      twist.twist.angular: 3 x float64
+      twist.covariance: 9 x float64
+    """
+    try:
+        r = CdrReader(data)
+
+        sec = r.int32()
+        nanosec = r.uint32()
+        timestamp = sec + nanosec * 1e-9
+
+        _frame_id = r.string()
+        child_frame_id = r.string()
+
+        # pose.pose.position
+        px, py, pz = r.float64(), r.float64(), r.float64()
+        # pose.pose.orientation
+        qx, qy, qz, qw = r.float64(), r.float64(), r.float64(), r.float64()
+        # pose.covariance (9)
+        cov = [r.float64() for _ in range(9)]
+
+        # twist.twist.linear
+        vx, vy, vz = r.float64(), r.float64(), r.float64()
+        # twist.twist.angular
+        wx, wy, wz = r.float64(), r.float64(), r.float64()
+        # twist.covariance (9)
+        cov_t = [r.float64() for _ in range(9)]
+
+        return {
+            "timestamp": timestamp,
+            "child_frame_id": child_frame_id,
+            "position": [px, py, pz],
+            "orientation": [qx, qy, qz, qw],
+            "pose_covariance": cov,
+            "linear_velocity": [vx, vy, vz],
+            "angular_velocity": [wx, wy, wz],
+            "twist_covariance": cov_t,
+        }
+    except Exception:
+        return None
+
+
+def parse_cdr_path(data: bytes) -> Optional[Dict[str, Any]]:
+    """
+    解析 ROS2 nav_msgs/Path 的 CDR 字节。
+
+    Layout:
+      header.stamp + frame_id
+      repeated PoseStamped:
+        header.stamp + frame_id
+        pose.position: 3 x float64
+        pose.orientation: 4 x float64
+    """
+    try:
+        r = CdrReader(data)
+
+        sec = r.int32()
+        nanosec = r.uint32()
+        timestamp = sec + nanosec * 1e-9
+        _frame_id = r.string()
+
+        num_poses = r.uint32()
+        poses = []
+        for _ in range(num_poses):
+            p_sec = r.int32()
+            p_nanosec = r.uint32()
+            p_frame = r.string()
+            px, py, pz = r.float64(), r.float64(), r.float64()
+            qx, qy, qz, qw = r.float64(), r.float64(), r.float64(), r.float64()
+            poses.append({
+                "position": [px, py, pz],
+                "orientation": [qx, qy, qz, qw],
+                "frame_id": p_frame,
+            })
+
+        return {
+            "timestamp": timestamp,
+            "num_poses": num_poses,
+            "poses": poses,
+        }
+    except Exception:
+        return None
+
+
+def parse_cdr_laser_scan(data: bytes) -> Optional[Dict[str, Any]]:
+    """
+    解析 ROS2 sensor_msgs/LaserScan 的 CDR 字节。
+
+    Layout:
+      stamp: int64 (ROS2 uses int64 for ROS 2 builtin Time, but some use sec+ns)
+      frame_id: string
+      angle_min, angle_max, angle_increment: float64
+      scan_time: float64
+      range_min, range_max: float64
+      ranges: repeated float32
+      intensities: repeated float32
+    """
+    try:
+        r = CdrReader(data)
+
+        # stamp: could be sec+ns (ROS1 style) or int64
+        # Try int64 first (ROS2 builtin_interfaces/Time uses int32 sec + uint32 nanosec)
+        sec = r.int32()
+        nanosec = r.uint32()
+        timestamp = sec + nanosec * 1e-9
+
+        frame_id = r.string()
+
+        angle_min = r.float64()
+        angle_max = r.float64()
+        angle_increment = r.float64()
+        scan_time = r.float64()
+        range_min = r.float64()
+        range_max = r.float64()
+
+        num_ranges = r.uint32()
+        ranges = []
+        for _ in range(num_ranges):
+            ranges.append(r.float32())
+
+        num_intensities = r.uint32()
+        intensities = []
+        for _ in range(num_intensities):
+            intensities.append(r.float32())
+
+        return {
+            "timestamp": timestamp,
+            "frame_id": frame_id,
+            "angle_min": angle_min,
+            "angle_max": angle_max,
+            "angle_increment": angle_increment,
+            "scan_time": scan_time,
+            "range_min": range_min,
+            "range_max": range_max,
+            "ranges": ranges,
+            "intensities": intensities,
+        }
+    except Exception:
+        return None

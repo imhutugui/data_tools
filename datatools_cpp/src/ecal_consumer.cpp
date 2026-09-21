@@ -1,0 +1,131 @@
+// datatools_cpp — eCAL 消费端实现。
+
+#include <datatools_cpp/ecal_consumer.hpp>
+#include <datatools_cpp/ecal_runtime.hpp>
+#include <datatools_cpp/proto_utils.hpp>
+
+#include <ecal/ecal.h>
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace datatools {
+
+struct EcalConsumer::Impl {
+    std::string process_name;
+    bool running = false;
+
+    std::vector<std::string> topics;
+    MessageCallback callback;
+
+    mutable std::mutex mutex;  // 保护 callback
+    std::vector<std::unique_ptr<eCAL::CSubscriber>> subscribers;
+
+    std::atomic<size_t> received{0};
+
+    /// eCAL 接收回调：校验 8B 前缀 → 剥离 → 分发。
+    void handle(const std::string& topic,
+                const eCAL::SReceiveCallbackData* data) {
+        if (data == nullptr || data->buf == nullptr) {
+            return;
+        }
+        const auto* raw = static_cast<const uint8_t*>(data->buf);
+        const size_t size = static_cast<size_t>(data->size);
+        if (size < TS_PREFIX_SIZE) {
+            return;  // 非法帧（缺少时间戳前缀）
+        }
+
+        // 8B big-endian int64 时间戳
+        uint64_t be = 0;
+        for (int i = 0; i < 8; ++i) {
+            be = (be << 8) | raw[i];
+        }
+
+        TopicMessage msg;
+        msg.topic = topic;
+        msg.timestamp_ns = static_cast<int64_t>(be);
+        msg.payload.assign(raw + TS_PREFIX_SIZE, raw + size);
+
+        received.fetch_add(1, std::memory_order_relaxed);
+
+        MessageCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            cb = callback;
+        }
+        if (cb) {
+            cb(msg);
+        }
+    }
+};
+
+EcalConsumer::EcalConsumer(std::string process_name) : _impl(new Impl()) {
+    _impl->process_name = std::move(process_name);
+}
+
+EcalConsumer::~EcalConsumer() {
+    stop();
+    delete _impl;
+}
+
+void EcalConsumer::subscribe(const std::vector<std::string>& topics) {
+    _impl->topics = topics;
+}
+
+void EcalConsumer::on_message(MessageCallback cb) {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    _impl->callback = std::move(cb);
+}
+
+void EcalConsumer::start() {
+    if (_impl->running) {
+        return;
+    }
+    if (!ecal_acquire(_impl->process_name)) {
+        throw std::runtime_error("EcalConsumer: eCAL initialize failed");
+    }
+
+    for (const auto& topic : _impl->topics) {
+        auto sub = std::make_unique<eCAL::CSubscriber>(to_ecal_topic(topic),
+                                                       ECAL_TOPIC_TYPE);
+        // 捕获原始 topic 名（而非 eCAL 的 "proto:xxx"）
+        sub->AddReceiveCallback(
+            [this, topic](const char* /*name*/, const eCAL::SReceiveCallbackData* data) {
+                _impl->handle(topic, data);
+            });
+        _impl->subscribers.push_back(std::move(sub));
+    }
+
+    _impl->running = true;
+}
+
+void EcalConsumer::run() {
+    while (_impl->running) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
+void EcalConsumer::stop() {
+    if (!_impl->running) {
+        return;
+    }
+    _impl->running = false;
+    _impl->subscribers.clear();  // 销毁订阅 → eCAL 停止回调分发
+    ecal_release();
+}
+
+bool EcalConsumer::is_running() const {
+    return _impl->running;
+}
+
+size_t EcalConsumer::received_count() const {
+    return _impl->received.load(std::memory_order_relaxed);
+}
+
+}  // namespace datatools

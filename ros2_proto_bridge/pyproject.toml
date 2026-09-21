@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ros2_proto_bridge"
+version = "0.1.0"
+description = "Runtime ROS2 message type detection → protobuf conversion → ZMQ publishing bridge"
+requires-python = ">=3.10"
+dependencies = [
+    "protobuf>=4.21",
+    "pyzmq>=25",
+]
+
+[project.optional-dependencies]
+ros2 = ["rclpy"]
+
+[tool.setuptools]
+packages = ["ros2_proto_bridge"]

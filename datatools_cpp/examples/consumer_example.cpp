@@ -1,0 +1,44 @@
+// 示例：从 ZMQ 订阅 datatools 发布端的消息
+//
+// 编译前提：先启动 datatools serve（Python 端）
+//   python -m datatools serve /path/to/data.mcap --backend zmq
+
+#include <datatools_cpp/message_consumer.hpp>
+#include <cstdio>
+#include <atomic>
+#include <csignal>
+#include <chrono>
+#include <thread>
+
+static std::atomic<bool> g_stop{false};
+
+void on_signal(int) { g_stop = true; }
+
+int main(int argc, char* argv[]) {
+    std::string endpoint = "tcp://localhost:5555";
+    if (argc > 1)
+        endpoint = argv[1];
+
+    datatools::MessageConsumer consumer(endpoint, /*hwm=*/10000);
+    consumer.subscribe({"/imu", "/odometry", "/lidar"});
+
+    std::atomic<int> count{0};
+    consumer.on_message([&count](const datatools::TopicMessage& msg) {
+        count.fetch_add(1);
+        if (count.load() % 100 == 1) {
+            std::printf("[consumer] #%d  topic=%s  payload_size=%zu\n",
+                        count.load(), msg.topic.c_str(), msg.payload.size());
+        }
+    });
+
+    std::signal(SIGINT, on_signal);
+    consumer.start();
+    std::printf("Waiting for messages on %s ... (Ctrl+C to stop)\n", endpoint.c_str());
+
+    while (!g_stop.load())
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    consumer.stop();
+    std::printf("\nReceived %d messages total.\n", count.load());
+    return 0;
+}

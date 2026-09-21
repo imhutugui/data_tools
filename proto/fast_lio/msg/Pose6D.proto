@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package fast_lio.msg.pb;
+
+option java_package = "fast_lio.msg.pb";
+option java_outer_classname = "Pose6D";
+
+message Pose6D {
+  double offset_time = 1;
+  repeated double acc = 2;
+  repeated double gyr = 3;
+  repeated double vel = 4;
+  repeated double pos = 5;
+  repeated double rot = 6;
+}
