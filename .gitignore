@@ -16,6 +16,10 @@ build_lnx/
 foxglove-sdk/
 rosbridge_suite/
 ecal-foxglove-bridge/
+proto/interfaces/msg_from_ros2/common_interfaces/
+proto/interfaces/msg_from_ros2/livox_ros_driver2/
+proto/interfaces/msg_from_ros2/test_interface_files/
+proto/interfaces/msg_from_ros2/unique_identifier_msgs/
 
 # ---- SLAM 运行结果 / 数据 ----
 standalone_odometry/result/

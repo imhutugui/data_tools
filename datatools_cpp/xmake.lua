@@ -381,14 +381,16 @@ task("e2e")
     on_run(function ()
         local argv = {path.join(os.projectdir(), "tests", "run_tests.py")}
         -- 只挑当前构建配置下后端已启用的套件，避免误报"缺依赖"。
-        if has_config("zmq") then
+        -- ⚠️ 用 get_config 而不是 has_config（xmake 3.x 实测 has_config 在
+        -- task 域/纯内省命令下对未显式写入配置的选项一律返回 false）。
+        if get_config("zmq") then
             table.insert(argv, "unit")
         end
-        if has_config("ws") then
+        if get_config("ws") then
             table.insert(argv, "ws")
             table.insert(argv, "ws_sub")
         end
-        if has_config("ecal") then
+        if get_config("ecal") then
             table.insert(argv, "ecal")
         end
         if #argv == 1 then
