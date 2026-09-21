@@ -436,7 +436,7 @@ def suite_ecal(args) -> int:
     frames = args.frames
 
     # 订阅端先起，等它注册完成后再启动发布端，否则会丢最先一批帧
-    cp = subprocess.Popen([str(cons), str(frames)],
+    cp = subprocess.Popen([str(cons), "/sensor_msgs/Imu", str(frames)],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     time.sleep(2.0)
     pp = subprocess.Popen([str(prod), str(frames)],

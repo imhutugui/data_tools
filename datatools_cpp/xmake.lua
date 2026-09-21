@@ -107,13 +107,28 @@ local PROTO_ROOT_FOR_RULE = PROTO_SRC_REL:gsub("%.%.", "__")
 -- 不会静默换成另一套（版本不同的）库。
 -- 本项目当前没有被 vcpkg 接管，加这个是为了**锁死**，避免以后某次 xrepo
 -- 解析失败时悄悄换源。
-add_requires("protobuf-cpp", {system = false})
-add_requires("protoc",       {system = false})
+-- protobuf 运行时的选择：
+--   默认（无 eCAL）→ xrepo 的 protobuf-cpp + protoc；
+--   --ecal=y      → 必须用 eCAL 自带的那一份（eCAL 安装树内含 google/protobuf
+--                    头文件 + libprotobuf.lib + protoc.exe，ecal 包已通过
+--                    sysincludedirs/linkdirs/PATH 导出）。两套 protobuf 混链会出
+--                    LNK2019/2001（pb.cc 用 A 版头文件编译、链到 B 版运行时，
+--                    internal 符号全对不上），所以 eCAL 开启时不引入 xrepo 版。
+if not has_config("ecal") then
+    add_requires("protobuf-cpp", {system = false})
+    add_requires("protoc",       {system = false})
+end
 
 if has_config("zmq") then
     -- cppzmq 是 zmq.hpp 头文件封装，依赖 zeromq 本体。
     add_requires("zeromq", {system = false})
     add_requires("cppzmq", {system = false})
+end
+
+if has_config("ecal") then
+    -- eCAL 是本机预装（xrepo 包只做探测/链接，见 xmake-repo packages/e/ecal），
+    -- system = true 走包里的 on_fetch，直接返回 D:/Programs/eCAL（或 ECAL_DIR）。
+    add_requires("ecal", {system = true})
 end
 
 if has_config("ws") then
@@ -213,8 +228,11 @@ target("datatools_cpp")
     -- public: 公开头 proto_utils.hpp / proto_schema.hpp 直接 include
     -- <google/protobuf/message.h> 等，下游必须能拿到 protobuf 的头文件路径。
     -- protoc 只是构建期工具，不需要 public。
-    add_packages("protobuf-cpp", {public = true})
-    add_packages("protoc")
+    -- eCAL 开启时 protobuf 头/lib/protoc 由 ecal 包提供（见顶部依赖注释）。
+    if not has_config("ecal") then
+        add_packages("protobuf-cpp", {public = true})
+        add_packages("protoc")
+    end
 
     if has_config("proto_autogen") then
         -- 内置 rule: 对每个 .proto 调 protoc 生成 .pb.cc/.pb.h 并自动加入编译，
@@ -265,7 +283,9 @@ target("datatools_cpp")
     -- ----------------------------------------------------------------
     if has_config("ecal") then
         add_files("src/ecal_runtime.cpp", "src/ecal_publisher.cpp", "src/ecal_consumer.cpp")
-        add_packages("ecal")
+        -- public: DATATOOLS_CPP_HAS_ECAL 公开传播，下游头文件（proto_utils.hpp 等）
+        -- 会条件包含 <ecal/...> 和 eCAL 自带的 protobuf 头，必须一起传播。
+        add_packages("ecal", {public = true})
         add_defines("DATATOOLS_CPP_HAS_ECAL=1", {public = true})
     end
 
@@ -310,7 +330,9 @@ local function datatools_add_target(name, kind, files)
         set_kind(kind)
         add_files(files)
         add_deps("datatools_cpp")
-        add_packages("protobuf-cpp", "protoc")
+        if not has_config("ecal") then
+            add_packages("protobuf-cpp", "protoc")
+        end
         -- 与库保持一致地声明后端依赖（非 public）：这些 target 的源码本身可能
         -- 直接 include 后端头文件，例如 tests/test_ws_subscriber.cpp 用了
         -- <boost/asio.hpp>。库的 boost 属于实现细节不公开传播，所以这里显式声明。

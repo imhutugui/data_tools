@@ -41,10 +41,9 @@ bool ecal_acquire(const std::string& process_name) {
 
         // 若宿主程序已初始化 eCAL，则不重复初始化，也不在 release 时 Finalize。
         if (!eCAL::IsInitialized()) {
-            static char arg0[] = "datatools";
-            char* argv[] = {arg0, nullptr};
-            const int rc = eCAL::Initialize(1, argv, name.c_str());
-            if (rc < 0) {
+            // eCAL 5.12+ / 6.x 移除了 (argc, argv, name) 重载，
+            // 用 (unit_name, components) 形式；返回 bool。
+            if (!eCAL::Initialize(name)) {
                 g_available = false;
                 return false;
             }

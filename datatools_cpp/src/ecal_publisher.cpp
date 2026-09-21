@@ -33,7 +33,11 @@ struct EcalPublisher::Impl {
             return it->second.get();
         }
         const std::string ecal_topic = to_ecal_topic(topic);
-        auto pub = std::make_unique<eCAL::CPublisher>(ecal_topic, ECAL_TOPIC_TYPE);
+        // 本机 eCAL（5.12+/6.x）第二个参数是 SDataTypeInformation（不再是 const char*）。
+        eCAL::SDataTypeInformation info;
+        info.name = ECAL_TOPIC_TYPE;
+        info.encoding = "protobuf";
+        auto pub = std::make_unique<eCAL::CPublisher>(ecal_topic, info);
         eCAL::CPublisher* raw = pub.get();
         publishers.emplace(topic, std::move(pub));
         channels.push_back(topic);
@@ -113,8 +117,8 @@ void EcalPublisher::publish(const std::string& topic,
         frame.insert(frame.end(), payload, payload + payload_size);
     }
 
-    const size_t sent = pub->Send(frame.data(), frame.size());
-    if (sent == static_cast<size_t>(frame.size())) {
+    // Send 在 eCAL 5.12+/6.x 返回 bool（旧版返回发送字节数）。
+    if (pub->Send(frame.data(), frame.size())) {
         _impl->published.fetch_add(1, std::memory_order_relaxed);
     }
 }

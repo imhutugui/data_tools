@@ -30,13 +30,16 @@ struct EcalConsumer::Impl {
     std::atomic<size_t> received{0};
 
     /// eCAL 接收回调：校验 8B 前缀 → 剥离 → 分发。
+    /// 本机 eCAL（5.12+/6.x）签名为
+    /// (const STopicId&, const SDataTypeInformation&, const SReceiveCallbackData&)，
+    /// 字段名为 buffer / buffer_size（旧版是 buf / size）。
     void handle(const std::string& topic,
                 const eCAL::SReceiveCallbackData* data) {
-        if (data == nullptr || data->buf == nullptr) {
+        if (data == nullptr || data->buffer == nullptr) {
             return;
         }
-        const auto* raw = static_cast<const uint8_t*>(data->buf);
-        const size_t size = static_cast<size_t>(data->size);
+        const auto* raw = static_cast<const uint8_t*>(data->buffer);
+        const size_t size = static_cast<size_t>(data->buffer_size);
         if (size < TS_PREFIX_SIZE) {
             return;  // 非法帧（缺少时间戳前缀）
         }
@@ -93,11 +96,14 @@ void EcalConsumer::start() {
 
     for (const auto& topic : _impl->topics) {
         auto sub = std::make_unique<eCAL::CSubscriber>(to_ecal_topic(topic),
-                                                       ECAL_TOPIC_TYPE);
-        // 捕获原始 topic 名（而非 eCAL 的 "proto:xxx"）
-        sub->AddReceiveCallback(
-            [this, topic](const char* /*name*/, const eCAL::SReceiveCallbackData* data) {
-                _impl->handle(topic, data);
+                                                       eCAL::SDataTypeInformation());
+        // 捕获原始 topic 名（而非 eCAL 的 "proto:xxx"）。
+        // 本机 eCAL（5.12+/6.x）回调签名为三参形式（含 STopicId + SDataTypeInformation）。
+        sub->SetReceiveCallback(
+            [this, topic](const eCAL::STopicId& /*publisher_id*/,
+                          const eCAL::SDataTypeInformation& /*info*/,
+                          const eCAL::SReceiveCallbackData& data) {
+                _impl->handle(topic, &data);
             });
         _impl->subscribers.push_back(std::move(sub));
     }
