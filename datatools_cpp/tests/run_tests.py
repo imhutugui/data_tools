@@ -304,6 +304,86 @@ def suite_proto(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 套件: source — 数据源层（ROS1 bag / MCAP 读取 + ROS1 解码 + 转换）
+# ---------------------------------------------------------------------------
+
+
+def suite_source(args) -> int:
+    """内置合成 bag 自检 + 真实文件校验（bag/mcap 各一遍）。
+
+    builtin 用例全脱机（不依赖外部数据）；若数据集存在（可选），再用
+    ``231224-B3.bag`` / ``231224-B3.mcap`` 校验真实数据计数与首帧点数。
+    只有当容器在本地存在时才作必查项，缺数据则跳过对应校验。
+    """
+    c = Checker("source")
+    log("[source] ROS1 bag / MCAP 读取 + 解码 + 转换")
+
+    bdir = BUILD_ROOT / "source"
+    opts = ["-m", "release", "--zmq=y", "--source=y", "--examples=n", "--tests=y"]
+    if not (xmake_config(bdir, opts) and xmake_build(bdir, ["datatools_cpp_source_test"])):
+        c.fail("build datatools_cpp_source_test")
+        return _finish(c)
+
+    exe = find_binary(bdir, "datatools_cpp_source_test")
+    if not exe:
+        c.fail("locate datatools_cpp_source_test")
+        return _finish(c)
+
+    p = run([exe], timeout=300)
+    c.check(p.returncode == 0, "builtin（合成 bag：discover/iter/过滤/解码/转换）",
+            f"exit={p.returncode}\n{(p.stdout or '')[-800:]}")
+
+    # --- 真实数据对照（可选，只在实际存在时校验） ---
+    # 数据集路径可通过 DATATOOLS_DATASET_DIR 显式指定；缺省再试几个常见位置。
+    def _dataset_dir() -> Path | None:
+        env = os.environ.get("DATATOOLS_DATASET_DIR")
+        if env:
+            p = Path(env)
+            return p if p.is_dir() else None
+        for cand in (Path("E:/dataset/wuqiong_EDU"),
+                     PROJECT_ROOT / "dataset" / "wuqiong_EDU",
+                     PROJECT_ROOT.parent / "dataset" / "wuqiong_EDU"):
+            if cand.is_dir():
+                return cand
+        return None
+
+    ds = _dataset_dir()
+    bag = ds / "231224-B3.bag" if ds else None
+    mcap = ds / "231224-B3.mcap" if ds else None
+    expect = ["--expect-lidar", "3931", "--expect-imu", "78626", "--expect-points", "16764"]
+
+    if ds and bag and bag.is_file():
+        p = run([exe, "bag", str(bag), *expect], timeout=600)
+        c.check(p.returncode == 0, "real bag（231224-B3）计数 + 首帧点数",
+                f"exit={p.returncode}\n{(p.stdout or '')[-800:]}")
+    else:
+        c.skip("real bag", "未找到 231224-B3.bag（设 DATATOOLS_DATASET_DIR 可显式指定）")
+
+    if ds and mcap and mcap.is_file():
+        # mcap 可能是 zstd 压缩（C++ 未链接 zstd）—— 先用工具转存为 lz4。
+        tmp = tempfile.NamedTemporaryFile(suffix=".mcap", delete=False)
+        tmp.close()
+        try:
+            re = run([sys.executable, str(PROJECT_ROOT / "tools" / "mcap_recompress.py"),
+                      str(mcap), tmp.name, "--compression", "lz4"], timeout=600)
+            if re.returncode != 0:
+                c.fail("recompress mcap -> lz4", (re.stdout or "")[-400:])
+            else:
+                p = run([exe, "mcap", tmp.name, *expect], timeout=600)
+                c.check(p.returncode == 0, "real mcap（231224-B3, lz4）计数 + 首帧点数",
+                        f"exit={p.returncode}\n{(p.stdout or '')[-800:]}")
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+    else:
+        c.skip("real mcap", "未找到 231224-B3.mcap（设 DATATOOLS_DATASET_DIR 可显式指定）")
+
+    return _finish(c)
+
+
+# ---------------------------------------------------------------------------
 # 套件 3: ws — WebSocket 往返
 # ---------------------------------------------------------------------------
 
@@ -513,6 +593,7 @@ def suite_xlang(args) -> int:
 SUITES = {
     "unit": (suite_unit, "单元自检（json_lite + proto schema）"),
     "proto": (suite_proto, "proto 代码生成"),
+    "source": (suite_source, "数据源层（ROS1 bag / MCAP + 解码 + 转换）"),
     "ws": (suite_ws, "WebSocket 往返"),
     "ws_sub": (suite_ws_sub, "WebSocket 订阅端"),
     "ecal": (suite_ecal, "eCAL 往返"),

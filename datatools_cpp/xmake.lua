@@ -45,6 +45,8 @@ option("tls",     {default = true,  showmenu = true,
                    description = "Enable wss:// (TLS) for WsSubscriber when --ws=y (needs OpenSSL)"})
 option("shared",  {default = false, showmenu = true,
                    description = "Build datatools_cpp as a shared library instead of static"})
+option("source",   {default = true,  showmenu = true,
+                   description = "Enable data source layer (ROS1 bag / MCAP readers + converters)"})
 option("proto_autogen", {default = true, showmenu = true,
                    description = "Generate C++ proto code with protoc at build time"})
 option("proto_src_dir", {default = "", showmenu = true,
@@ -129,6 +131,13 @@ if has_config("ecal") then
     -- eCAL 是本机预装（xrepo 包只做探测/链接，见 xmake-repo packages/e/ecal），
     -- system = true 走包里的 on_fetch，直接返回 D:/Programs/eCAL（或 ECAL_DIR）。
     add_requires("ecal", {system = true})
+end
+
+if has_config("source") then
+    -- 数据源层：MCAP / ROS1 bag 的 chunk 可能用 LZ4 Frame 压缩（两种容器都是）。
+    -- add_packages("lz4") 只在 target 里用，这里必须有对应的 add_requires，
+    -- 否则 xmake 不会把该包 fetch/link 进 datatools_cpp target（include 都不加）。
+    add_requires("lz4", {system = false})
 end
 
 if has_config("ws") then
@@ -267,6 +276,19 @@ target("datatools_cpp")
     end
 
     -- ----------------------------------------------------------------
+    -- 数据源层（ROS1 bag / MCAP 容器读取 + ROS1 解码 + 转标准 proto）
+    -- ----------------------------------------------------------------
+    -- 依赖 lz4：两种容器的 chunk 压缩 "lz4" 都是 LZ4 Frame 格式。
+    -- lz4 只在 .cpp 里使用（头文件不 include lz4frame.h），因此按 private 引入。
+    -- zstd / bzip2 未引入：遇到相应压缩的容器会抛出带说明的错误（见
+    -- tools/mcap_recompress.py，可先把 mcap 转存为 lz4/none）。
+    if has_config("source") then
+        add_files("src/source/*.cpp", "src/transform/*.cpp")
+        add_packages("lz4")
+        add_defines("DATATOOLS_CPP_HAS_SOURCE=1", {public = true})
+    end
+
+    -- ----------------------------------------------------------------
     -- ZMQ 后端
     -- ----------------------------------------------------------------
     if has_config("zmq") then
@@ -325,11 +347,15 @@ target("datatools_cpp")
 -- ============================================================================
 
 -- 示例/测试统一链接库 + 公共运行时依赖。
-local function datatools_add_target(name, kind, files)
+local function datatools_add_target(name, kind, files, extra_packages)
     target(name)
         set_kind(kind)
         add_files(files)
         add_deps("datatools_cpp")
+        -- 额外依赖（如 source 测试自己需要压一个 lz4 chunk）
+        if extra_packages then
+            add_packages(extra_packages)
+        end
         if not has_config("ecal") then
             add_packages("protobuf-cpp", "protoc")
         end
@@ -354,6 +380,11 @@ end
 -- 单元自检合集: datatools_cpp_unit_test json | schema | (无参 = 全部)
 if has_config("tests") then
     datatools_add_target("datatools_cpp_unit_test", "binary", "tests/test_unit.cpp")
+end
+
+-- 数据源层自检: datatools_cpp_source_test [builtin | bag <f> | mcap <f>]
+if has_config("tests") and has_config("source") then
+    datatools_add_target("datatools_cpp_source_test", "binary", "tests/test_source.cpp", "lz4")
 end
 
 if has_config("examples") then
