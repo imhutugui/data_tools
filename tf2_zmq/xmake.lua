@@ -193,3 +193,91 @@ if has_config("examples") then
             end
     end
 end
+
+-- ============================================================================
+-- e2e 任务
+-- ============================================================================
+-- 注意: 任务名不能叫 "test" —— 那会覆盖 xmake 内置的 `xmake test`。
+-- 注意: task() 作用域只暴露 set_category / set_menu / on_run 三个 API，
+--       没有 set_description —— 描述文字必须写进 set_menu{ description = ... }
+--       （详见 datatools_cpp/xmake.lua 里同段注释）。
+--
+-- ⚠️ 本 task 用到的 API 已用最小项目逐个验证过（try/catch 可用、os.iorunv 在
+-- 子进程非零退出时会 raise 且可被 catch、process.openv():wait() 能拿到真实
+-- 退出码、cprint 颜色可用），但**完整 e2e 尚未在本机跑通**：本机沙箱无外网，
+-- `xmake f` 会静默卡在下载包（实测 15 分钟零文件活动）。有网环境首次运行
+-- `xmake e2e` 时请留意这一步。
+task("e2e")
+    set_menu {
+        usage = "xmake e2e",
+        description = "Build and run the tf2_zmq test binaries (examples/*_test)"
+    }
+    on_run(function ()
+        -- 测试二进制定义在 examples 分组里（见上文 tf2_examples），
+        -- examples=n 时这些 target 根本不存在。
+        -- ⚠️ 不能用 get_config("examples") 判断：xmake 3.x 实测在 task 域 /
+        -- 纯内省命令下，对「未显式写入过配置」的选项一律返回 false（默认 true
+        -- 也读不到），会误报。改成直接探测 target 是否存在。
+        local has_tests = false
+        try {
+            function ()
+                os.iorunv("xmake", {"show", "-t", "tf2_basic_test"})
+                has_tests = true
+            end,
+            catch {
+                function (errors)
+                    has_tests = false
+                end
+            }
+        }
+        if not has_tests then
+            raise("e2e needs --examples=y: the *_test targets live in the examples group")
+        end
+
+        import("core.base.process")
+
+        os.runv("xmake", {"build", "-y"})
+
+        local tests = {
+            "tf2_basic_test",
+            "static_transform_test",
+            "transform_operations_test",
+            -- ZMQ 集成测试：同进程内用线程跑 broadcaster/listener
+            "zmq_integration_test",
+            -- 子进程集成测试：fork/exec 真实 OS 进程，Windows 上返回 77（SKIP）
+            "subprocess_integration_test",
+        }
+
+        local passed, failed, skipped = {}, {}, {}
+        for _, name in ipairs(tests) do
+            cprint("${bright}===== tf2_zmq e2e: %s =====${clear}", name)
+            -- ⚠️ 必须用 process.openv + wait() 取退出码，不能用 os.runv：
+            --    os.runv 在子进程退出码非 0 时直接 raise，而
+            --    subprocess_integration_test 在 Windows 上按约定返回 77（SKIP），
+            --    77 同样是非 0，会被误判成失败。
+            local proc = process.openv("xmake", {"run", name})
+            local _, code = proc:wait(-1)
+            if code == 0 then
+                table.insert(passed, name)
+            elseif code == 77 then
+                -- 77 = SKIP，与 datatools_cpp/tests/run_tests.py 的约定一致
+                table.insert(skipped, name)
+                cprint("${yellow}  SKIP${clear} %s (exit 77)", name)
+            else
+                table.insert(failed, name)
+                cprint("${red}  FAIL${clear} %s (exit %s)", name, tostring(code))
+            end
+        end
+
+        cprint("")
+        cprint("${bright}tf2_zmq e2e summary${clear}: %d passed, %d failed, %d skipped",
+               #passed, #failed, #skipped)
+        if #skipped > 0 then
+            cprint("  skipped: %s", table.concat(skipped, ", "))
+        end
+        if #failed > 0 then
+            raise("tf2_zmq e2e FAILED: " .. table.concat(failed, ", "))
+        end
+        cprint("${green}tf2_zmq e2e PASS${clear}")
+    end)
+task_end()
