@@ -1,12 +1,80 @@
 # 🗺️ Data Tools — SLAM 数据处理与可视化项目
 
 > **项目交接文档**
-> 更新日期: 2026-07-20
+> 更新日期: 2026-09-23（原 2026-07-20，本轮重写第 6/8/9/10 章以反映 CMake→xmake 迁移后的现状）
+
+---
+
+## 0. 当前状态快照（2026-09-23）
+
+> 这一节是接手时**先读这里**。下面的正文按模块展开，本节只给结论和红线。
+
+### 0.1 构建系统：xmake，CMake 已全部移除
+
+三份 `xmake.lua`（`datatools_cpp` / `tf2_zmq` / `standalone_odometry`）是唯一有效构建入口。
+2026-09-22 删除了 3 个 `CMakeLists.txt`（713 行）和 5 个 CMake 时代的 bash 测试脚本（1290 行）,
+所有测试改由 Python 驱动（`tests/run_tests.py` / `run_ctest.sh`）。
+
+依赖策略是**纯 xrepo**：每个 `add_requires` 都带 `{system = false}`，禁止回退 vcpkg/conan/系统包。
+理由与踩过的坑见 [6.1](#61-编译依赖)。
+
+### 0.2 自动化测试状态
+
+| 侧 | 套件 | 状态 |
+|---|---|---|
+| **Python**（`datatools`） | e2e / node / cross / ws / converters / ros1_parser / source_ros1 / rosbag1 / rosbag2 | **9/9 PASS** |
+| **C++**（`datatools_cpp`） | unit / proto / source / ws / ws_sub / ecal / xlang | **7/7 PASS** |
+| **`tf2_zmq`** | 5 个 `*_test` 二进制（`xmake e2e`） | ⚠️ **task 已写，未验证** |
+| **`standalone_odometry`** | 无自动化测试 | ⚠️ 见 0.4 |
+
+跑法见 [6.6](#66-自动化测试)。
+
+### 0.3 ⚠️ 平台验证：只有 Windows 验过
+
+**这是当前最大的风险敞口。** 项目定位是 Ubuntu/macOS 优先，但三份 `xmake.lua` 与全部测试
+**只在 Windows/MSVC 上实测通过**，Linux 侧一次都没跑过。
+
+已固化的验证脚本：`tools/verify_linux.sh`（5 个阶段 + vcpkg 污染回潮检查）。
+拿到 Linux 机器后：
+
+```bash
+bash tools/verify_linux.sh                  # 常规
+bash tools/verify_linux.sh --with-zstd      # 额外验证 --zstd=y（需联网）
+bash tools/verify_linux.sh --skip-odometry  # 跳过最重的 standalone_odometry
+```
+
+本机（Windows 开发机）**有 WSL**：Ubuntu-22.04，磁盘在 `E:\WSL\Ubuntu-2204`，
+`.wslconfig` 已按开发环境配置（24GB 内存 / mirrored 网络）。但当前会话环境把
+`wsl.exe` 列入程序黑名单，**无法调用**，需到 安全中心 → 命令安全 → 程序黑名单 移除后才可用。
+
+### 0.4 ⚠️ 已知限制（动手前先读）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| **本机沙箱无外网** | 硬约束 | `curl github` 返回 000。xmake 拉不到新包时**会静默卡死**（不是报错）：实测 `xmake f --zstd=y` 与 `tf2_zmq` 的 `xmake f` 都卡住 300s+ 无输出。别误判成 xmake 挂了 |
+| **C++ MCAP zstd** | ⚠️ **代码写了但从未编译过** | `--zstd` 选项默认关闭。无网机器上装不了 zstd；有网机器上 `xmake f --zstd=y` 后需实跑一次确认 |
+| **rosbag2 `.db3`** | 已支持，有硬限制 | db3 里**没有消息定义文本**，只有 type 名 → `schema_definition` 恒为 `b""`。要真解码得自己按 type 名拿 `.msg` 定义，与 MCAP 内嵌定义是完全不同的用法 |
+| **`standalone_odometry`** | 无自动化测试 | 依赖极重（PCL/Ceres/TBB），且完整 SLAM 端到端需要数据集（如 `E:\dataset` 下的 .mcap），目前没有无人值守的自动化验证 |
+| **本机 Python** | 必须用 `C:/Python314/python.exe` | PATH 上的 `python`（workbuddy 3.13.12）**没装 zmq/websockets/mcap 等依赖**，跑测试会 ModuleNotFoundError |
+| **`.sh` 行尾** | 已修 | 仓库 `core.autocrlf=true`，`.sh` 在 Linux 检出会变 CRLF → `bash: $'\r': command not found`。已加 `.gitattributes` 锁 `*.sh text eol=lf` |
+| **文档时效性** | 部分过时 | 第 3/4/5/7/8 章仍是 2026-07 的内容。最明显的一处：文中多处写 `run_slam_test.py`，而顶层实际只有 **`run_slam_test_v2.py`**。8.x 的指标来自当时的 ZF0701.mcap 全量跑，本轮未重新验证 |
+
+### 0.5 近期提交脉络
+
+```
+0133a7c  fix(datatools): 打通 Python 侧 WS 链路（发布端线程化 + 订阅端协议修正）
+b52c233  chore: 清理 CMake 迁移遗留与构建垃圾
+54602b1  feat(datatools_cpp): 实现 --selftest 内嵌服务端自检，修 xlang 套件配置
+e662491  feat: rosbag2 SQLite(.db3) 容器；C++ MCAP zstd 走可选编译
+b55f75e  feat(tools): 新增 Linux/WSL 侧全量验证脚本
+f9e0d1e  chore: 加 .gitattributes，锁死 .sh 用 LF
+```
 
 ---
 
 ## 目录
 
+0. [当前状态快照](#0-当前状态快照2026-09-23)（**接手时先读这里**）
 1. [项目概述](#1-项目概述)
 2. [系统架构](#2-系统架构)
 3. [数据流水线](#3-数据流水线)
@@ -408,6 +476,30 @@ xmake
 自动下载并构建，**首次配置是一次性成本**（PCL + Ceres + TBB 合计约半小时量级），
 之后走 `~/.xmake` 缓存；不需要 apt/brew/vcpkg。
 
+> ⚠️ **Git Bash 下必须显式传 `-p windows`**：不传的话 xmake 会把平台探测成 `mingw`，
+> 随后包安装失败报 `cannot get program for cc`（即使 MSVC 明明装着）。
+
+#### 各子项目的常用开关
+
+```bash
+# datatools_cpp：后端按选项开关（默认 zmq=y / source=y，ws / ecal / zstd 默认 n）
+cd datatools_cpp
+xmake f -m release --zmq=y --ws=y --source=y --tests=y --examples=y -y
+xmake build -y
+```
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `--zmq` / `--ws` / `--ecal` | y / n / n | 三种后端 |
+| `--source` | y | 数据源层（ROS1 bag / MCAP / rosbag2 db3 读取 + 转换器） |
+| `--tls` | y | `wss://`（需 OpenSSL），仅在 `--ws=y` 时生效 |
+| `--zstd` | **n** | zstd 压缩的 MCAP chunk。默认关：本机无网装不了包 |
+| `--tests` / `--examples` | y / y | 测试与示例 target |
+
+> ⚠️ **改了编译标志后必须 `xmake build -y -r` 强制全量重编。** 实测 xmake 不会因
+> 标志变更自动判定目标失效，增量构建会静默沿用旧产物。
+
+
 ### 6.3 Python 依赖
 
 ```bash
@@ -467,6 +559,59 @@ python3 visualize_traj_comparison.py \
     --files result/traj/traj_*.tum \
     --labels "原始配置" "对比配置"
 ```
+
+---
+
+### 6.6 自动化测试
+
+所有测试都是 **Python 驱动**的（CMake 时代的 bash 脚本已全部删除）。
+
+#### Python 侧（`datatools`）
+
+```bash
+# 单个套件
+C:/Python314/python.exe datatools/tests/test_e2e.py <e2e|node|cross|ws>
+C:/Python314/python.exe datatools/tests/test_rosbag2_source.py
+
+# 全量（CTest 入口，缺依赖时会以 77 跳过而不是失败）
+bash datatools/tests/run_ctest.sh
+```
+
+| 套件 | 覆盖内容 |
+|---|---|
+| `e2e` / `node` / `cross` | 节点链路、跨语言（C++↔Python）互操作 |
+| `ws` | WebSocket 发布/订阅端到端（foxglove 协议 + raw 回退两条路径） |
+| `converters` / `ros1_parser` / `source_ros1` | 转换器与 ROS1 bag 解析 |
+| `rosbag1` / `rosbag2` | 两种 bag 容器 |
+
+> ⚠️ **必须用 `C:/Python314/python.exe`**，PATH 上的 `python` 没装 zmq/websockets/mcap 等依赖。
+> 回退路径（无 `foxglove_websocket` 时的 raw 模式）有独立探针：
+> `C:/Python314/python.exe tools/ws_raw_fallback_probe.py`（20/20）。
+
+#### C++ 侧（`datatools_cpp`）
+
+```bash
+cd datatools_cpp
+C:/Python314/python.exe tests/run_tests.py            # 全量 7 套件（约 5~10 分钟）
+C:/Python314/python.exe tests/run_tests.py ws_sub     # 单个套件
+```
+
+跑单个套件不够 —— **只跑全量才能发现跨套件的配置错误**：xlang 套件曾经配了
+`--examples=n` 却要 build 定义在 `has_config("examples")` 分支里的 target，
+一直 FAIL，只跑单套件时没人发现。
+
+也可以走 `xmake e2e`（按当前配置自动挑已启用的后端套件）。
+
+#### `tf2_zmq`
+
+```bash
+cd tf2_zmq && xmake e2e
+```
+
+跑 5 个 `examples/*_test` 二进制。⚠️ **该 task 于 2026-09-23 新增，尚未完成首次验证**
+（本机 `xmake f` 因无网卡住，见 [0.4](#04-已知限制动手前先读)）。
+`subprocess_integration_test` 用 fork/exec，Windows 上按约定返回 **77 = SKIP**
+（与 `run_tests.py` 的 skip 约定一致），e2e 里不会被误判成失败。
 
 ---
 
@@ -639,70 +784,67 @@ standalone_odometry/result/
 
 ## 9. 项目文件结构
 
+> 2026-09-23 重写。旧版本还写着 `standalone_odometry/CMakeLists.txt`（已删除）
+> 且完全没提 `datatools/`（现在是 Python 侧主力）。
+
 ```
 data_tools/
-│
-├── run_slam_test.py                # 🔧 一体化 SLAM 测试运行器
-├── mcap2ws.py                      # 🔧 MCAP → WebSocket 发布器
-├── mcap2pcd.py                     # 🔧 MCAP → PCD 转换工具
-│
-├── visualize_slam_results.py       # 📊 静态分析图 (Matplotlib)
-├── visualize_slam_interactive.py   # 🎮 3D 交互式可视化 (PyVista)
-├── visualize_traj_comparison.py    # 📈 多轨迹对比分析
-├── visualize_pcd.py                # 🔍 PCD 点云质量分析
-├── validate_conversion.py          # ✅ 转换精度验证（已移至 tools/）
-│
-├── test_conversion.py              # 🧪 数据转换测试 (MCAP → PCD + Protobuf，已移至 tools/)
-│
-├── standalone_odometry/            # 🏗️ C++ SLAM 核心
-│   ├── CMakeLists.txt              #   构建配置
-│   ├── config/                     #   YAML 配置文件
-│   │   ├── config_vanjee.yaml      #   主配置 (LIO)
-│   │   ├── config_vanjee_lo.yaml   #   LO 模式配置
-│   │   └── config_vanjee_comparison.yaml  # 对比测试配置
-│   ├── src/                        #   源代码
-│   │   ├── main.cc                 #   主入口
-│   │   ├── ws_interface.cc/h       #   WebSocket 接口 (Boost.Beast)
-│   │   ├── interface/              #   通用接口
-│   │   ├── preprocess/             #   预处理
-│   │   │   ├── lidar_processing.cc/h  # LiDAR 滤波降采样
-│   │   │   ├── kinematics.cc/h     #   腿足运动学
-│   │   │   └── state_initial.hpp   #   状态初始化 (IMU/重力对齐)
-│   │   ├── core/slam/              #   SLAM 核心
-│   │   │   ├── frontend/           #   前端: KILO, ESKF, Gaussian Voxel Map
-│   │   │   ├── backend/            #   后端: 因子图, 子地图, 回环检测
-│   │   │   └── tool/               #   工具: 结果记录/保存
-│   │   ├── viewer/                 #   可视化 (桩)
-│   │   └── common/                 #   通用: 传感器类型, 轨迹/PCD 保存
-│   ├── thirdparty/                 #   第三方依赖
-│   │   ├── small_gicp/             #   点云配准
-│   │   ├── kiss_matcher/           #   回环匹配
-│   │   ├── pmc/                    #   最大团搜索 (回环验证)
-│   │   ├── robin/                  #   ROBIN 匹配
-│   │   ├── iridescence/            #   可视化渲染 (ImGui)
-│   │   ├── nanoflann/              #   KD-Tree
-│   │   └── xenium/                 #   无锁数据结构
-│   ├── proto/                      #   Protobuf 定义
-│   │   └── standalone_odometry/msg/LidarImuData.proto
-│   ├── proto_gen/                  #   生成的 C++/Python Protobuf
-│   ├── build/                      #   编译输出
-│   └── result/                     #   运行结果
-│       ├── traj/                   #   TUM 轨迹文件
-│       ├── PCD/                    #   点云地图
-│       ├── temp/                   #   中间数据
-│       └── visualization/          #   可视化输出
-│
-├── tf2_zmq/                        # 🏗️ tf2 库 (ZMQ 传输)
-├── ros2_proto_bridge/              # 🐍 ROS2 → Protobuf 桥
-├── ecal-foxglove-bridge-main/      # 🌉 eCAL Foxglove 桥 (预留)
-├── proto/                          # 📜 Protobuf 生成脚本
-│   ├── CMakeLists.txt
-│   ├── fast_lio/msg/              #   FAST-LIO 兼容 protobuf
-│   ├── python_ros2/               #   Python protobuf 类 (ROS2 消息)
-│   └── interfaces/                #   ROS2 接口定义
-│
-└── PROJECT_SUMMARY.md              # 📝 本文档
+|
+|-- xmake.lua 系列（唯一构建入口，CMake 已全部移除）
+|   |-- datatools_cpp/xmake.lua
+|   |-- tf2_zmq/xmake.lua
+|   `-- standalone_odometry/xmake.lua
+|
+|-- datatools/                      # Python 包（数据源 → 变换 → 后端/订阅）
+|   |-- cli.py / context.py         #   CLI 入口与运行时上下文
+|   |-- source/                     #   数据源容器
+|   |   |-- mcap_source.py          #     MCAP
+|   |   |-- rosbag1_source.py       #     ROS1 bag (.bag)
+|   |   |-- rosbag2_source.py       #     rosbag2 SQLite (.db3)
+|   |   `-- rosbag_source.py        #     容器嗅探 + 分派
+|   |-- transform/                  #   CDR 解析、ROS1 解析、转换器注册表
+|   |-- backend/                    #   发布端：zmq / ws / ecal
+|   |-- subscriber/                 #   订阅端：zmq / ws / ecal
+|   |-- tests/                      #   9 个套件 + run_ctest.sh
+|   `-- ARCHITECTURE.md             #   包内架构说明
+|
+|-- datatools_cpp/                  # C++ 库（与 datatools 协议对齐）
+|   |-- src/{backend,source,transform}/
+|   |-- tests/run_tests.py          #   7 个套件的 Python 驱动
+|   `-- examples/
+|
+|-- tf2_zmq/                        # tf2 库（ZMQ 传输 TF）
+|   |-- src/ include/
+|   `-- examples/                   #   含 5 个 *_test 二进制（xmake e2e）
+|
+|-- standalone_odometry/            # C++ SLAM 核心（依赖最重）
+|   |-- config/                     #   YAML 配置
+|   |-- src/                        #   main.cc + core/slam/{frontend,backend}
+|   |-- thirdparty/                 #   small_gicp / kiss_matcher / pmc / robin ...
+|   |-- tools/                      #   pe_imports.py（PE 导入表）、scan_omp.py
+|   |-- build/ result/ logs/
+|
+|-- proto/                          # Protobuf 定义与生成脚本
+|-- ros2_proto_bridge/              # ROS2 → Protobuf 桥
+|-- ecal-foxglove-bridge/           # eCAL ↔ Foxglove 桥
+|-- tools/                          # 跨项目工具
+|   |-- verify_linux.sh             #   Linux/WSL 全量验证脚本（5 阶段）
+|   |-- ws_raw_fallback_probe.py    #   WS raw 回退路径端到端探针
+|   |-- mcap_recompress.py          #   mcap 压缩格式转换（zstd → lz4）
+|   `-- validate_conversion.py / test_conversion.py
+|
+|-- 顶层 Python 工具
+|   |-- mcap2ws.py / mcap2pcd.py    #   MCAP → WebSocket / PCD
+|   |-- run_slam_test_v2.py         #   SLAM 测试运行器
+|   |-- visualize_slam_results.py   #   静态分析图
+|   |-- visualize_slam_interactive.py / visualize_traj_comparison.py / visualize_pcd.py
+|   `-- slam_quality_report.py
+|
+`-- PROJECT_SUMMARY.md              # 本文档（交接文档）
 ```
+
+> 📌 **构建产物不入 Git**：`build/` 全在 `.gitignore` 里，删了不可回滚，
+> 但可重建（xmake 重编，依赖包在 `~/.xmake` 缓存中）。
 
 ---
 
@@ -714,12 +856,28 @@ data_tools/
 **解决**: `brew install libomp`, 或设置 `OpenMP_CXX_INCLUDE_DIR=/opt/homebrew/opt/libomp/include`
 
 **问题**: Protobuf 相关编译错误
-**解决**: 需要先生成 protobuf C++ 代码:
-```bash
-cd standalone_odometry
-mkdir -p proto_gen/cpp/standalone_odometry/msg
-protoc --cpp_out=proto_gen/cpp proto/standalone_odometry/msg/LidarImuData.proto
-```
+**解决**: **不要手跑 protoc** —— xmake 会用内置 `protobuf.cpp` rule 在构建时自动生成
+（`--proto_autogen=y`，默认开）。手跑反而容易踩版本错配：
+
+- 仓库里预生成的 `.pb.h` 带 gencode 版本硬校验，与本机 protobuf runtime 不匹配时
+  直接编译失败（MSVC 报 `C1189`）。所以默认走"重新生成"，不去碰预生成代码。
+- 换 protobuf 版本后，**必须清 `build/.gens/.../rules/protobuf`**，否则旧的 `.pb.h`
+  还在，一样报 C1189。
+- 换版本后若出现大量 `LNK2019`（旧 .obj 配新 .lib），`xmake build -y -r` 全量重编。
+
+**问题**: MSVC 下 `C3016`（OpenMP 循环索引）
+**原因**: OpenMP 循环索引必须是**有符号**类型，`size_t` 不行。
+**解决**: 改 `std::ptrdiff_t` / `long` / `Eigen::Index`。vendored 第三方代码里已全部改过
+（`thirdparty/robin`、`kiss_matcher`），新增代码要遵守。
+
+**问题**: MSVC 编译 vendored 第三方代码报语法错
+**原因**: GCC-only 构造。已修的几类：`__attribute__((aligned))` → `alignas`；
+`__sync_fetch_and_*` → `Interlocked*` / `std::atomic`；VLA → `std::vector`；
+`<unistd.h>` / `<dirent.h>` / `<sys/time.h>` → `#if !defined(_MSC_VER)` 隔离。
+
+**问题**: `omp atomic read/write acquire/release` 不被 MSVC 接受
+**原因**: 那是 OpenMP 3.1，MSVC 只支持到 2.0。
+**解决**: 改用 `std::atomic<T>`。
 
 ### 10.2 运行问题
 
@@ -739,6 +897,38 @@ protoc --cpp_out=proto_gen/cpp proto/standalone_odometry/msg/LidarImuData.proto
 1. **轨迹覆盖**: 每次运行会覆盖 `result/temp/` 中的文件并创建新的轨迹和 PCD 目录。如需保留历史结果, 请在运行前备份。
 2. **进程清理**: 测试运行器会自动清理旧的 `standalone_odometry` 进程, 但异常退出时可能需要手动 `pkill standalone_odometry`。
 3. **日志文件**: glog 日志输出到 `standalone_odometry/logs/`, 测试运行器同时捕获到 `odometry_test.log`。
+4. **测试运行器脚本名**: 顶层是 `run_slam_test_v2.py`（不是 `run_slam_test.py`）。
+
+### 10.5 环境与工具链（2026-09-23 新增，本机实测）
+
+**问题**: Git Bash 下 `xmake f` 报 `cannot get program for cc`
+**原因**: 没传 `-p windows`，xmake 把平台探测成了 `mingw`。
+**解决**: `xmake f -m release -p windows --toolchain=msvc -y`。
+
+**问题**: `xmake f` 或包安装**卡住不动，几百秒零输出**
+**原因**: 本机沙箱**无外网**，xmake 拉不到包时是静默等待，不是报错。
+**解决**: 只能避开需要新包的选项（如 `--zstd=y`），或在有网环境跑。
+别误判成 xmake 挂了 —— 先看是不是要下新包。
+
+**问题**: 改了编译标志但构建 0.3s 就 "build ok"，产物没变
+**原因**: xmake 不会因标志变更自动判定目标失效。
+**解决**: `xmake build -y -r`；必要时删 obj/exe。验证方式：
+`grep -a -c "<新标志相关字符串>" <exe>`。
+
+**问题**: 跑 Python 测试报 `ModuleNotFoundError: zmq / websockets / mcap`
+**原因**: PATH 上的 `python`（workbuddy 3.13.12）没装这些依赖。
+**解决**: 用 `C:/Python314/python.exe`。
+
+**问题**: 想跑 Linux 侧验证但调不起 WSL
+**原因**: 当前会话环境把 `wsl.exe` 列入程序黑名单
+（安全中心 → 命令安全 → 程序黑名单）。发行版本身是好的：Ubuntu-22.04，
+磁盘在 `E:\\WSL\\Ubuntu-2204`。
+**解决**: 移除黑名单后即可；或直接在别的 Linux 机器上跑 `tools/verify_linux.sh`。
+
+**问题**: 在 Linux 上跑 `.sh` 报 `bash: $'\\r': command not found`
+**原因**: 仓库 `core.autocrlf=true`，`.sh` 检出时被转成 CRLF。
+**解决**: 已加 `.gitattributes`（`*.sh text eol=lf`）。**新增 .sh 无需再管**；
+若遇到，确认 `.gitattributes` 没被绕开。
 
 ---
 
@@ -871,4 +1061,10 @@ sequenceDiagram
 ---
 
 > **文档维护**: 如有疑问请联系项目负责人
-> **最后更新**: 2026-07-20
+> **最后更新**: 2026-09-23
+>
+> 本轮（2026-09-23）改动：新增第 0 章状态快照；6.2 补各子项目开关与 Git Bash 坑；
+> 新增 6.6 自动化测试；第 9 章文件结构重写（去掉已删的 CMakeLists，补 datatools/）；
+> 10.1 编译问题改为 xmake 版；新增 10.5 环境与工具链。
+> ⚠️ 第 3、4、5、7、8 章仍是 2026-07 的内容，其中 8.x 的指标来自当时的 ZF0701.mcap
+> 全量跑，未在本轮重新验证。
