@@ -100,6 +100,12 @@ if ! "$PYTHON" "$HERE/test_rosbag1_source.py"; then
     FAILED="$FAILED rosbag1"
 fi
 
+echo ""
+echo "===== datatools py suite: rosbag2 ====="
+if ! "$PYTHON" "$HERE/test_rosbag2_source.py"; then
+    FAILED="$FAILED rosbag2"
+fi
+
 if [ -n "$FAILED" ]; then
     echo ""
     echo "FAIL datatools_py: failed suites:$FAILED"

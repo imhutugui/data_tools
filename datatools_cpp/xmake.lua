@@ -53,6 +53,8 @@ option("proto_src_dir", {default = "", showmenu = true,
                    description = "Root directory containing .proto sources (overrides the default)"})
 option("proto_prebuilt_dir", {default = "", showmenu = true,
                    description = "Directory holding pre-generated .pb.cc/.pb.h (used when --proto_autogen=n)"})
+option("zstd",    {default = false, showmenu = true,
+                   description = "Enable zstd-compressed MCAP chunks (needs xrepo package zstd)"})
 option("examples", {default = true, showmenu = true,
                    description = "Build the examples/ targets"})
 option("tests",    {default = true, showmenu = true,
@@ -179,6 +181,12 @@ if has_config("ws") then
     add_requires("boost >=1.70", {system = false, configs = {cmake = false}})
     if has_config("tls") then
         add_requires("openssl", {system = false})
+    end
+    -- zstd 是可选依赖，默认关闭：离线环境（xrepo 拉不到包）也能照常构建，
+    -- 只是遇到 zstd 压缩的 MCAP chunk 会抛一条带指引的错误。
+    -- 需要时：xmake f --zstd=y（会现场编译 zstd 源码）。
+    if has_config("zstd") then
+        add_requires("zstd", {system = false})
     end
 end
 
@@ -316,12 +324,17 @@ target("datatools_cpp")
     -- ----------------------------------------------------------------
     -- 依赖 lz4：两种容器的 chunk 压缩 "lz4" 都是 LZ4 Frame 格式。
     -- lz4 只在 .cpp 里使用（头文件不 include lz4frame.h），因此按 private 引入。
-    -- zstd / bzip2 未引入：遇到相应压缩的容器会抛出带说明的错误（见
-    -- tools/mcap_recompress.py，可先把 mcap 转存为 lz4/none）。
     if has_config("source") then
         add_files("src/source/*.cpp", "src/transform/*.cpp")
         add_packages("lz4")
         add_defines("DATATOOLS_CPP_HAS_SOURCE=1", {public = true})
+        -- zstd 同样是 private（只在 mcap_reader.cpp 里解压），且可选编译。
+        -- 未开启时 src/source/zstd_util.hpp 里整段实现被 #ifdef 掉，
+        -- mcap_reader.cpp 遇到 zstd chunk 会抛带指引的错误。
+        if has_config("zstd") then
+            add_packages("zstd")
+            add_defines("DATATOOLS_CPP_HAS_ZSTD=1", {public = true})
+        end
     end
 
     -- ----------------------------------------------------------------

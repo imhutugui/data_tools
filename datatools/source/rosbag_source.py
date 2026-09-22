@@ -5,7 +5,7 @@ datatools.source.rosbag_source — rosbag 文件数据源（按容器格式分�
 
 - **ROS1 bag (rosbag v2.0)**，``.bag`` → :class:`Ros1BagSource`
 - **rosbag2 / MCAP 容器** → :class:`McapSource`
-- rosbag2 旧版 SQLite (``.db3``) 容器尚未支持
+- **rosbag2 旧版 SQLite**，``.db3`` → :class:`Ros2BagSource`
 
 用法::
 
@@ -26,6 +26,7 @@ from typing import Iterator, List, Optional, Set
 from datatools.source.base import DataSource, RawMessage, TopicInfo
 from datatools.source.mcap_source import McapSource
 from datatools.source.rosbag1_source import BAG_MAGIC, Ros1BagSource
+from datatools.source.rosbag2_source import Ros2BagSource
 
 # MCAP 文件魔术: b"\x89MCAP0\r\n"
 _MCAP_MAGIC = b"\x89MCAP0"
@@ -63,6 +64,8 @@ class RosbagSource(DataSource):
         self._format = _detect_container_format(path)
         if self._format == "rosbag1":
             self._impl: DataSource = Ros1BagSource(path)
+        elif self._format == "sqlite":
+            self._impl = Ros2BagSource(path)
         else:
             # 回退：按 MCAP 处理（rosbag2 默认容器）；格式不符时 open() 会报错
             self._impl = McapSource(path)
@@ -70,7 +73,7 @@ class RosbagSource(DataSource):
 
     @property
     def format(self) -> str:
-        """实际使用的容器格式：``"mcap"`` / ``"rosbag1"``。"""
+        """实际使用的容器格式：``"mcap"`` / ``"rosbag1"`` / ``"sqlite"``。"""
         return self._format
 
     def open(self) -> None:

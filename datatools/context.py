@@ -96,6 +96,10 @@ class Context:
     def __init__(self, config: Config):
         self._config = config
         self._source: Optional[DataSource] = None
+        # source 是否已 open。不能靠 `if not self._source` 判断：from_config()
+        # 已经把 _source 建好了（非 None），但没 open，那样判断会漏掉 open()，
+        # 拿到一个未打开的数据源。Ros2BagSource 之类会直接报"数据源未打开"。
+        self._source_opened = False
         self._registry: Optional[ConverterRegistry] = None
         self._backends: List[Backend] = []
         self._channel_map: dict[str, dict[int, ChannelId]] = {}
@@ -164,7 +168,7 @@ class Context:
 
     def start(self) -> None:
         """打开数据源 + 启动所有后端。"""
-        self._source.open()
+        self._ensure_source_open()
         topics = self._source.discover()
         _logger.info("Discovered %d topics: %s", len(topics), [t.name for t in topics])
 
@@ -185,6 +189,7 @@ class Context:
             backend.stop()
         if self._source:
             self._source.close()
+        self._source_opened = False
         self._stopped = True
         _logger.info("Context stopped")
 
@@ -288,8 +293,14 @@ class Context:
         self._playback.request_seek(target_ns)
         _logger.info("Seek requested → %d ns", target_ns)
 
-    def discover_topics(self) -> List:
-        if not self._source:
+    def _ensure_source_open(self) -> None:
+        """幂等地确保数据源已打开（start() 与 discover_topics() 共用）。"""
+        if self._source is None:
             self._init_components()
+        if not self._source_opened:
             self._source.open()
+            self._source_opened = True
+
+    def discover_topics(self) -> List:
+        self._ensure_source_open()
         return self._source.discover()

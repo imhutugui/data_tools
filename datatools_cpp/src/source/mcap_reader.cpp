@@ -27,6 +27,7 @@
 
 #include "datatools_cpp/detail/bytes.hpp"
 #include "lz4_util.hpp"
+#include "zstd_util.hpp"
 
 namespace datatools {
 namespace source {
@@ -455,10 +456,16 @@ size_t McapReader::for_each_message(const MessageFilter& filter, const Handler& 
             chunk_buffer_ = detail_lz4::decompress_frame(raw.data(), raw.size(),
                                                          static_cast<size_t>(seg.uncompressed_size));
         } else if (comp == "zstd") {
+#ifdef DATATOOLS_CPP_HAS_ZSTD
+            chunk_buffer_ = detail_zstd::decompress(
+                raw.data(), raw.size(), static_cast<size_t>(seg.uncompressed_size));
+#else
             throw McapError(
                 "MCAP chunk 使用 zstd 压缩：本构建未链接 zstd。"
-                "可用 tools/mcap_recompress.py 把文件转存为 lz4/none 后再由 C++ 读取"
-                "（Python 端 datatools 直接支持 zstd）。");
+                "两种办法：(1) 用 tools/mcap_recompress.py 把文件转存为 lz4/none；"
+                "(2) 用 xmake f --zstd=y 重新配置（需要能装 zstd 包的网络）。"
+                "Python 端 datatools 直接支持 zstd，无需转存。");
+#endif
         } else {
             throw McapError("不支持的 chunk 压缩方式: " + comp);
         }
