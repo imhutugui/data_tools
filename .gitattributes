@@ -1,0 +1,20 @@
+# 行尾规范化
+#
+# 仓库默认 core.autocrlf=true（Windows 检出转 CRLF）。但 shell 脚本要在
+# Linux / WSL 上**直接执行**，检出成 CRLF 会报
+#   bash: $'\r': command not found
+# 因此对 .sh 强制 LF，与平台无关。
+
+*.sh   text eol=lf
+
+# Windows 批处理/PowerShell 反过来，必须 CRLF
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+
+# 二进制，禁止任何转换
+*.png  binary
+*.jpg  binary
+*.db3  binary
+*.bag  binary
+*.mcap binary
