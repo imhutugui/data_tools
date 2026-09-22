@@ -573,7 +573,10 @@ def suite_xlang(args) -> int:
         return _finish(c)
 
     bdir = BUILD_ROOT / "xlang"
-    opts = ["-m", "release", "--zmq=y", "--ws=y", "--examples=n", "--tests=n"]
+    # 必须 --examples=y：下面要 build 的两个 target（ws_publisher / ws_subscriber）
+    # 定义在 xmake.lua:428 的 has_config("examples") 分支里，examples=n 时
+    # 这些 target 根本不存在，xmake 直接报 "not a valid target name"。
+    opts = ["-m", "release", "--zmq=y", "--ws=y", "--examples=y", "--tests=n"]
     if not xmake_config(bdir, opts):
         c.fail("configure xlang build")
         return _finish(c)

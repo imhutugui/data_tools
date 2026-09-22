@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -124,8 +125,14 @@ void send_prefix_frames(Ws& ws, int start_seq, int frames) {
 /// 前缀流服务端。
 /// @param frames2  > 0 表示发完第一段后断开、等一会再接受一次连接并补发第二段
 ///                 （用于验证客户端断线自动重连）；< 0 表示单次会话
+/// @param listening 非空时，在 accept 前（端口已 bind+listen）置 true。
+///                  --selftest 靠它判断"服务端已就绪，客户端可以连了"。
+///                  为什么不能用「试着连一次」来探测：那会消耗掉 acceptor 队列里
+///                  的一次连接，服务端 accept 到一个已被关闭的 socket，
+///                  ws.accept() 直接抛异常，服务端反而先挂了。
 int run_prefix_server(uint16_t port, int frames, int frames2, bool tls,
-                      const std::string& cert, const std::string& key) {
+                      const std::string& cert, const std::string& key,
+                      std::atomic<bool>* listening = nullptr) {
     try {
         net::io_context ioc;
         tcp::acceptor acceptor(ioc);
@@ -143,6 +150,9 @@ int run_prefix_server(uint16_t port, int frames, int frames2, bool tls,
         std::printf("[prefix-server] listening on %u (tls=%d)\n",
                     static_cast<unsigned>(port), tls ? 1 : 0);
         std::fflush(stdout);
+        if (listening) {
+            listening->store(true);
+        }
 
         int offset = 0;
         int sessions = frames2 > 0 ? 2 : 1;
@@ -380,6 +390,62 @@ int run_client(const std::string& url, const std::string& protocol_arg,
     return 0;
 }
 
+// ------------------------------------------------------------------
+// 自检：内嵌服务端 + 同进程客户端（--selftest）
+//
+// 必须放在 run_client 之后：run_selftest 要调它，而这个文件里没有前向声明。
+// ------------------------------------------------------------------
+
+/// 让内核分配一个空闲端口（bind 到 0 后读回实际端口）。
+uint16_t pick_free_port() {
+    net::io_context ioc;
+    tcp::acceptor a(ioc);
+    a.open(tcp::v4());
+    a.bind(tcp::endpoint(tcp::v4(), 0));
+    return a.local_endpoint().port();
+}
+
+/// 起内嵌前缀流服务端（后台线程）+ 本线程跑订阅端，全程不依赖外部进程/网络。
+int run_selftest(const std::string& protocol_arg, const std::string& topics_arg,
+                 int expected, double timeout_s, bool tls_insecure,
+                 bool reconnect) {
+    // 内嵌服务端只会发 1B 前缀流，跟 foxglove/raw 的帧格式不兼容。
+    // 不拦住的话会拿到一个"协议不匹配"的假失败，很难定位。
+    if (protocol_arg != "rawprefix") {
+        std::printf(
+            "[sub-test] FAIL: --selftest supports only rawprefix, got '%s'\n",
+            protocol_arg.c_str());
+        return 2;
+    }
+    const int frames = expected > 0 ? expected : 60;
+    const uint16_t port = pick_free_port();
+    auto listening = std::make_shared<std::atomic<bool>>(false);
+
+    // 为什么 detach：客户端收满提前结束时，服务端可能仍阻塞在 accept，
+    // 此时 join 会把整个测试挂住；进程退出时由 OS 回收该线程。
+    std::thread server([port, frames, listening]() {
+        run_prefix_server(port, frames, -1, false, "", "", listening.get());
+    });
+    server.detach();
+
+    for (int i = 0; i < 200 && !listening->load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    if (!listening->load()) {
+        std::printf("[sub-test] FAIL: inline server did not start within 5s\n");
+        return 1;
+    }
+
+    char url[64];
+    std::snprintf(url, sizeof(url), "ws://127.0.0.1:%u",
+                  static_cast<unsigned>(port));
+    std::printf("[sub-test] selftest: inline server on %s, expect %d frames\n",
+                url, frames);
+    std::fflush(stdout);
+    return run_client(url, protocol_arg, topics_arg, frames, timeout_s,
+                      tls_insecure, reconnect);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -419,6 +485,7 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> positional;
     bool tls_insecure = false;
     bool reconnect = false;
+    bool selftest = false;
     std::string flag_url, flag_protocol, flag_topics;
     int flag_expect = -1;
     double flag_timeout = -1.0;
@@ -445,14 +512,23 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--timeout") {
             flag_timeout = std::atof(next().c_str());
         } else if (arg == "--selftest") {
-            // ⚠️ 未实现：run_tests.py 的 ws_sub 套件期望"内嵌服务端 + 同进程
-            // 客户端"自检，本文件目前只有跨进程的 --serve-* 服务端与 run_client。
-            // 需要先起一个后台线程跑 run_prefix_server，再本线程跑 run_client。
-            std::printf("[sub-test] FAIL: --selftest not implemented yet\n");
-            return 2;
+            // 只置标志，不能在这里立即处理：run_tests.py 传的是
+            // "--selftest --protocol rawprefix --expect 60"，selftest 在最前面，
+            // 此刻 --protocol/--expect 还没解析到。
+            selftest = true;
         } else {
             positional.push_back(arg);
         }
+    }
+
+    // 自检不需要 --url（端口是内核分配的），走独立分支
+    if (selftest) {
+        const std::string proto = flag_protocol.empty() ? "rawprefix"
+                                                        : flag_protocol;
+        const std::string topics = flag_topics.empty() ? "/imu" : flag_topics;
+        const int n = flag_expect > 0 ? flag_expect : 60;
+        const double to = flag_timeout > 0 ? flag_timeout : 15.0;
+        return run_selftest(proto, topics, n, to, tls_insecure, reconnect);
     }
 
     std::string url, protocol_arg, topics_arg;
@@ -483,8 +559,9 @@ int main(int argc, char* argv[]) {
             "  %s --serve-prefix          <port> <frames>\n"
             "  %s --serve-tls-prefix      <port> <frames> <cert> <key>\n"
             "  %s --serve-restart-prefix  <port> <frames1> <frames2>\n"
+            "  %s --selftest --protocol rawprefix [--topic <t>] [--expect <n>]\n"
             "  %s --caps\n",
-            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
     return run_client(url, protocol_arg, topics_arg, expected, timeout_s,
