@@ -14,6 +14,7 @@ from datatools.transform.base import ConvertedMessage, TopicConverter
 from datatools.transform.converters import (
     ImuConverter,
     LaserScanConverter,
+    LivoxCustomMsgConverter,
     OdometryConverter,
     PathConverter,
     PointCloud2Converter,
@@ -42,6 +43,7 @@ class ConverterRegistry:
     def register_standard_types(self) -> None:
         """注册内置的标准类型转换器。"""
         self.register(PointCloud2Converter())
+        self.register(LivoxCustomMsgConverter())
         self.register(ImuConverter())
         self.register(OdometryConverter())
         self.register(PathConverter())
@@ -55,7 +57,12 @@ class ConverterRegistry:
         """
         for converter in self._converters:
             if converter.can_convert(raw.schema_name):
-                return converter.convert(raw.topic, raw.data, raw.timestamp_ns)
+                return converter.convert(
+                    raw.topic,
+                    raw.data,
+                    raw.timestamp_ns,
+                    getattr(raw, "message_encoding", "cdr"),
+                )
         _logger.warning("No converter for schema '%s' (topic '%s')", raw.schema_name, raw.topic)
         return None
 

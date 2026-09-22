@@ -33,6 +33,8 @@ def parse_cdr_imu(data: bytes) -> Optional[Dict[str, Any]]:
         # header.stamp
         sec = r.int32()
         nanosec = r.uint32()
+        # 精确纳秒戳（整数运算），避免 sec + ns*1e-9 的浮点回转精度损失
+        timestamp_ns = sec * 1_000_000_000 + nanosec
         timestamp = sec + nanosec * 1e-9
 
         # header.frame_id (skip)
@@ -62,12 +64,56 @@ def parse_cdr_imu(data: bytes) -> Optional[Dict[str, Any]]:
 
         return {
             "timestamp": timestamp,
+            "timestamp_ns": timestamp_ns,
             "ax": ax,
             "ay": ay,
             "az": az,
             "wx": wx,
             "wy": wy,
             "wz": wz,
+        }
+    except Exception:
+        return None
+
+
+def parse_ros1_imu(data: bytes) -> Optional[Dict[str, Any]]:
+    """
+    解析 ROS1 sensor_msgs/Imu 的序列化字节（ros1msg，紧凑、无对齐）。
+
+    Layout:
+      Header: uint32 seq + uint32 secs + uint32 nsecs + string frame_id
+      orientation:                     4 x float64
+      orientation_covariance:          9 x float64
+      angular_velocity:                3 x float64
+      angular_velocity_covariance:     9 x float64
+      linear_acceleration:             3 x float64
+      linear_acceleration_covariance:  9 x float64
+    """
+    try:
+        off = 0
+        _seq, secs, nsecs = struct.unpack_from("<III", data, off)
+        off += 12
+        # 精确纳秒戳（整数运算）
+        timestamp_ns = secs * 1_000_000_000 + nsecs
+        timestamp = secs + nsecs * 1e-9
+
+        flen = struct.unpack_from("<I", data, off)[0]
+        off += 4
+        if off + flen > len(data):
+            return None
+        off += flen  # frame_id 丢弃
+
+        off += 4 * 8     # orientation (4 x float64)
+        off += 9 * 8     # orientation_covariance
+        wx, wy, wz = struct.unpack_from("<ddd", data, off); off += 24
+        off += 9 * 8     # angular_velocity_covariance
+        ax, ay, az = struct.unpack_from("<ddd", data, off)
+
+        return {
+            "timestamp": timestamp,
+            "timestamp_ns": timestamp_ns,
+            "ax": ax, "ay": ay, "az": az,
+            "wx": wx, "wy": wy, "wz": wz,
         }
     except Exception:
         return None

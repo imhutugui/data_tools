@@ -24,7 +24,13 @@ class LaserScanConverter(TopicConverter):
     def can_convert(self, schema_name: str) -> bool:
         return "LaserScan" in schema_name
 
-    def convert(self, topic: str, data: bytes, timestamp_ns: int) -> Optional[ConvertedMessage]:
+    def convert(
+        self,
+        topic: str,
+        data: bytes,
+        timestamp_ns: int,
+        message_encoding: str = "cdr",
+    ) -> Optional[ConvertedMessage]:
         if not _PROTO_AVAILABLE:
             return None
 

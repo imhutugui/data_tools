@@ -22,6 +22,8 @@ class RawMessage(NamedTuple):
     timestamp_ns: int   # 消息时间戳 (纳秒)
     log_time_ns: int    # 日志记录时间戳 (纳秒)
     data: bytes         # 原始 CDR/protobuf 二进制
+    message_encoding: str = "cdr"  # 容器内消息编码: "cdr" (ROS2) / "ros1" / "protobuf"
+    schema_definition: bytes = b""  # 消息定义文本 (ros1msg/ros2msg)，供通用解析器使用
 
 
 class TopicInfo(NamedTuple):
@@ -29,8 +31,9 @@ class TopicInfo(NamedTuple):
 
     name: str              # "/sensor_msgs/Imu"
     schema_name: str       # "sensor_msgs/msg/Imu"
-    schema_encoding: str   # "ros2msg" / "protobuf" / "cdr"
+    schema_encoding: str   # "ros2msg" / "ros1msg" / "protobuf" / "cdr"
     message_count: int
+    schema_definition: bytes = b""  # 消息定义文本 (ros1msg/ros2msg)
 
 
 @dataclass

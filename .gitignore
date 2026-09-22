@@ -33,6 +33,7 @@ pcd_analysis/
 
 # ---- 临时 / 归档 ----
 _verify/
+.freebuff/
 xmake-build.zip
 *.zip
 *.log

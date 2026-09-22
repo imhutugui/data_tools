@@ -1,10 +1,13 @@
 # datatools — 跨平台数据桥接框架
 ## 架构设计与交接文档
 
-> **版本**: v1.13  
+> **版本**: v1.16  
+> **v1.16 变更**: 📦 **ROS1 bag (rosbag v2.0) 容器原生支持**：新增纯标准库数据源 `source/rosbag1_source.py`（`Ros1BagSource`）——按 record 流解析 `#ROSBAG V2.0` 容器（`BAG_HEADER`/`CONNECTION`/`CHUNK`(none|bz2|lz4)/`CHUNK_INFO`/`MSG_DATA`/`INDEX_DATA`），两遍扫描：`open()` 只读 record 头（不解压）收集连接与分块位置、由 `CHUNK_INFO` 的 `(conn_id, count)` 对得出每 topic 消息数；`iter_messages()` 按文件顺序流式解压分块并 yield。**关键格式细节**：① 时间字段（`time`/`start_time`/`end_time`）不是 uint64 纳秒，而是 **uint32 secs + uint32 nsecs**（已与 rosbags 读写实现对齐校验）；② `CHUNK_INFO.count` 是“连接数”，其 data 为 `count` 组 `(conn_id u32, msg_count u32)` 对。`RosbagSource` 改为按文件头分派（`#ROSBAG V2.0` → Ros1BagSource，`\x89MCAP0` → McapSource，SQLite → 未支持）；产出 `message_encoding="ros1"` + 内嵌 `schema_definition`，下游专用转换器与通用解析器**零改动**即可消费。实测 `231224-B3.bag`（1.45GB，82557 条）与同数据 mcap **逐字节一致**（条数/定义/原始字节/时间戳/转换后 proto/每帧点数/时间跳度），并完成端到端 SLAM 回放（300 帧→300 位姿，轨迹 21.16m vs mcap 21.15m）；新增 `tests/test_rosbag1_source.py`（合成 bag：chunk none/bz2、未分块、过滤、通用解析、转换器、CLI）入 CTest  
 > **日期**: 2026-09-19  
 > **范围**: 项目架构设计、模块说明、线上协议、测试验证、后续开发建议  
 > **读者**: 新接手开发者、SLAM/导航算法工程师、运维部署人员  
+> **v1.15 变更**: 🧩 **通用 ROS1 消息解析器**：新增 `transform/ros1_parser.py` —— 直接以 MCAP 中 `ros1msg` 定义文本（主消息 + `====`/`MSG:` 拼接的依赖定义）驱动，按 ROS1 序列化规则（小端、紧凑无对齐、`string`=u32长+字节、变长数组带 u32 计数、嵌套内联、`time`=secs+nsecs）把**任意** ROS1 消息反序列化为嵌套 dict，无需逐类型手写。API：`Ros1Schema(definition, root_type).deserialize(data)` / `deserialize_ros1(...)`。定义文本现随 `TopicInfo`/`RawMessage`（新增 `schema_definition`，由 McapSource 填充）；新增 CLI：`datatools list <file> --definitions`、`datatools topic <file> <topic>`（定义预览）与 `datatools decode <file> [--topic T] [--count N] [--skip K] [--json] [--full]`（通用消费入口：ROS1 走通用解析器打印解码样例，其他编码退回标准转换器 + proto 文本，长数组默认截断预览）。新增 `tests/test_ros1_parser.py` + `tests/test_source_ros1.py`（合成全特性覆盖 + 真实 mcap schema 集成 + CLI 预览校验，均入 CTest）
+> **v1.14 变更**: 🌐 **容器编码感知 + ROS1 (ros1msg) 支持**：① `RawMessage` 新增 `message_encoding`（McapSource 从 `channel.message_encoding` 填充），`ConverterRegistry` → `TopicConverter.convert(..., message_encoding)` 透传；② `LivoxCustomMsgConverter` 新增 ROS1 紧凑分支（无 4B 封装头、无对齐、Header 含 `seq`，每点 19B）、`cdr_parser.parse_ros1_imu`、`ImuConverter` 按编码分派——此前所有解析均硬编码 ROS2 CDR，遇 ROS1 bag 会静默产出乱码；③ 修复 `pointcloud2.py`/`livox_custommsg.py` 的 `PointField` 重复加载（包路径 import 生成第二个类，`fields.extend` 报 `same class`），改从 `PointCloud2` 描述符取具体类；④ 实测 `231224-B3.mcap`（1.1GB，ROS1，CustomMsg+Imu）解析正确并端到端回放至 SLAM（300 帧→300 位姿）
 > **v1.13 变更**: ① ♻️ **清理完成**：向后兼容垫片与 `attic/` 归档目录已删除（确认无外部引用；旧版运行器/debug 脚本已移除，历史版本见交付包 v2026-07）② 🔧 **工具硬编码路径修复**：`tools/validate_conversion.py` 与 `tools/test_conversion.py` 去掉写死的 macOS 路径，改 argparse（必填 `--mcap`/`--pcd-dir`）；`visualize_pcd.py` 改参数化并自动取最新 PCD 目录，遇 binary/binary_compressed 格式给出明确报错 ③ ✅ **Python 测试接入 CTest**：新增 `datatools/tests/run_ctest.sh`（缺 Python 依赖退出 77 → Skipped；websockets 缺失时自动剔除 ws 套件），CTest 名 `datatools_py`，一条 `ctest` 命令跑全部 8 个测试  
 > **v1.12 变更**: ♻️ **测试文件整合（减少文件数量，覆盖能力不变）**：① C++ `test_json_lite.cpp` + `test_proto_schema.cpp` → **`test_unit.cpp`**（子命令 json/schema，CTest 名 `json_lite`/`proto_schema` 保留）② 根目录 4 个正式 Python 测试 → **`datatools/tests/test_e2e.py` 子命令分发**（e2e/node/cross/ws）③ 旧版 SLAM 运行器 ×3 + 一次性 debug ×5 移出根目录；`test_conversion.py`/`validate_conversion.py`（实为工具）移到 `tools/` ④ 合并时修复 `test_e2e.py` 三处失效断言：废弃 `LidarImuData_pb2` 假断言改真校验、mcap 1.4 需显式 `writer.start()`、合成 CDR 改用 `CdrWriter` 保证对齐 + data 数组长度前缀  
 > **v1.11 变更**: 📌 **时间戳语义约定成文（§4.4）+ 流式回放模式（§4.5）+ 真实数据端到端验证**：① `header.stamp` 必须取 CDR 载荷内的**传感器时间戳**，禁止用 MCAP `publish_time` 填充（LiDAR/IMU 上报延迟差 ~120ms，静止回放无异常、运动后 deskew 时序失配 → IESKF 匹配崩塌 → 轨迹发散，实测"200s 走 124km"）；两个转换器已修复 ② `run_slam_test_v2.py` 改为**流式转换**（边读边转边发，内存有界，避免 2003 帧 PointCloud2 全量入队 ~1.6GB OOM）③ `standalone_odometry` WS 客户端新增 **server_closed 语义**：流结束（服务端干净关闭）= 排空队列 → flush 轨迹落盘 → 退出；异常断开才重连，且重连计数成功后归零 ④ 用 ZF0701.mcap 全量验证里程计：2003/2003 位姿、110s、匹配率均值 0.73、轨迹物理合理  
@@ -151,11 +154,13 @@ datatools/
 ├── source/              # ── 数据源层 ──
 │   ├── base.py          #   DataSource ABC, RawMessage, TopicInfo
 │   ├── mcap_source.py   #   McapSource（MCAP 文件读取）
-│   └── rosbag_source.py #   RosbagSource（自动嗅探容器格式）
+│   ├── rosbag1_source.py#   Ros1BagSource（ROS1 bag v2.0，纯标准库）
+│   └── rosbag_source.py #   RosbagSource（按文件头分派 mcap / rosbag1）
 │
 ├── transform/           # ── 转换层 ──
 │   ├── base.py          #   TopicConverter ABC, ConvertedMessage
-│   ├── cdr_parser.py    #   5 个 CDR 解析函数
+│   ├── cdr_parser.py    #   5 个 CDR 解析函数 + ROS1 Imu 解析
+│   ├── ros1_parser.py   #   Ros1Schema（ros1msg 定义驱动的通用 ROS1 解析器）
 │   ├── registry.py      #   ConverterRegistry（按 schema_name 路由）
 │   └── converters/
 │       ├── pointcloud2.py  # PointCloud2 → sensor_msgs.msg.pb.PointCloud2 (标准 proto)
@@ -213,8 +218,20 @@ datatools/
 - `message.log_time` / `message.publish_time`（纳秒，无 `_ns` 后缀）
 
 `RosbagSource` 实现要点：
-- 自动嗅探文件头（`/CD` magic = MCAP 容器，否则尝试 `Rosbag2` SQLite）
-- 当前仅支持 MCAP 容器格式（ROS2 Humble/Jazzy 默认）
+- 按文件头分派：`#ROSBAG V2.0` → `Ros1BagSource`；`\x89MCAP0` → `McapSource`；SQLite → 未支持
+- 对外暴露 `format` 属性（`"mcap"` / `"rosbag1"`），其余接口与 `DataSource` 一致
+
+`Ros1BagSource` 实现要点（`source/rosbag1_source.py`，纯标准库）：
+- **只读 header 不读 data**：`open()` 顺序扫一遍 record 头（跳过 data、不解压）即可列出 topic
+  与消息数，对 GB 级文件也是秒级
+- **时间字段**：`time` / `start_time` / `end_time` 为 **uint32 secs + uint32 nsecs**（不是
+  uint64 纳秒）→ `_time_ns()`；而 `chunk_pos` / `index_pos` 才是真正的 uint64
+- **CHUNK_INFO**：`count` 是连接**数量**，data 为 `count` 组 `(conn_id u32, msg_count u32)`，
+  两者都要读，否则每 topic 计数会退化成 chunk 数
+- **压缩**：`none`（直接读）/ `bz2`（stdlib）/ `lz4`（需 `lz4` 包，缺失时报清晰错误）
+- **迭代顺序**：文件顺序（chunk 顺序 + 块内记录顺序），不做排序以保持流式与低内存
+- **产出**：`message_encoding="ros1"` + `schema_definition` = 连接记录里的 `message_definition`
+  文本 → 下游 `LivoxCustomMsgConverter` / `parse_ros1_imu` / `Ros1Schema` 无需任何改动
 
 #### CDR 解析器（`transform/cdr_parser.py`）
 
@@ -874,6 +891,8 @@ python -m datatools serve /path/to/data.mcap --ipc
 | `/Users/wenbow/ZF0701/ZF0701.mcap` | 969MB | 40,064 IMU + 2,003 PCL | **通过**：全量发布，~1,500 msg/s |
 | 合成 MCAP（`test_e2e.py`） | ~5KB | IMU 5帧 + PCL 3帧 | **通过**：ZMQ SUB 验证 8/8 topic 收到 |
 | `datatools/tests/test_e2e.py`（子命令 node/cross/ws，v1.12 合并） | — | Node API 同进程/跨进程 + WS 订阅端双模式 | **通过**：node 50/50 IMU + timer、cross 30/30 IMU + 5/5 PCL、ws raw 20/20 + Foxglove 30/30 |
+| `datatools/tests/test_rosbag1_source.py`（v1.16） | 合成 bag | **ROS1 bag 读取**（chunk none/bz2、未分块、计数、过滤、通用解析、转换器、CLI） | **通过**：51/51 checks |
+| `231224-B3.bag`（v1.16，本地） | 1.45GB | **ROS1 bag 真实数据 + 与同数据 mcap 对照** | **通过**：82557 条（3931 LiDAR + 78626 IMU）与 mcap 逐字节一致（raw + 转换后 proto + 时间戳）；`run_slam_test_v2.py --medium` 300 帧 → 300 位姿（29.90s / 21.16m，mcap 同参数 21.15m） |
 | `datatools_cpp/tests/test_ecal_roundtrip.sh` | — | **C++ eCAL 跨进程往返** | **通过**：小载荷 100/100 + 大载荷 20/20（327KB/帧）+ 多 topic 200/200 + 订阅端离线 |
 | `datatools_cpp/tests/test_proto_autogen.sh` | — | **CMake proto 自动生成逻辑** | **通过**：兼容 / 不兼容 / 缺失 / 关闭 四种情形 |
 | `datatools_cpp/tests/test_ws_roundtrip.sh` | — | **C++ WebSocket (Foxglove v1) 跨进程往返** | **通过**：foxglove 100/100、raw 100/100、多 topic 200/200、多客户端、子协议协商、**advertise schema（Python protobuf 解码 FDS）** |
@@ -934,7 +953,8 @@ python -m datatools serve /path/to/data.mcap --ipc
 | `datatools/node.py` | ✅ 完成 | Node / Publisher / Subscription / Timer（ROS 风格） |
 | `datatools/source/base.py` | ✅ 完成 | DataSource ABC + RawMessage + TopicInfo |
 | `datatools/source/mcap_source.py` | ✅ 完成 | McapSource（含 seek 修复） |
-| `datatools/source/rosbag_source.py` | ✅ 完成 | RosbagSource（自动嗅探容器） |
+| `datatools/source/rosbag1_source.py` | ✅ 完成 | Ros1BagSource（ROS1 bag v2.0，纯标准库，v1.16） |
+| `datatools/source/rosbag_source.py` | ✅ 完成 | RosbagSource（按文件头分派 mcap / rosbag1） |
 | `datatools/transform/cdr_parser.py` | ✅ 完成 | 5 个 CDR 解析函数 |
 | `datatools/transform/registry.py` | ✅ 完成 | ConverterRegistry（注册 5 个 Converter） |
 | `datatools/transform/converters/*.py` | ✅ 完成 | 5 个 Converter 实现 |

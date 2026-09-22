@@ -1,15 +1,19 @@
 # datatools — 跨平台数据桥接框架
 
-从 MCAP / rosbag2 读取 ROS2 数据，以**标准 ROS2 Protobuf** 格式发布到中间件（ZMQ / eCAL / WebSocket），
+从 MCAP / rosbag2 / **ROS1 bag** 读取数据，以**标准 ROS2 Protobuf** 格式发布到中间件（ZMQ / eCAL / WebSocket），
 供 SLAM / 导航算法跨平台使用。
+
+容器按文件头自动识别：`.mcap`、ROS2 rosbag2，以及 **ROS1 rosbag v2.0（`.bag`）**；
+ROS1 数据的解析是**编码感知**的（`message_encoding="ros1"`）——常见类型走专用转换器，
+任意类型可用 ros1msg 定义驱动的通用解析器（`datatools decode`）。
 
 ## 架构
 
 ```
-  MCAP / rosbag2
+  MCAP / rosbag2 / ROS1 bag(.bag)
          │
          ▼
-   DataSource (mcap_source / rosbag_source)
+   DataSource (rosbag_source 按文件头分派 → mcap_source / rosbag1_source)
          │
          ▼
   ConverterRegistry (CDR → 标准 ROS2 Proto)
@@ -36,8 +40,9 @@
 # 1. 安装依赖
 pip install mcap mcap-ros2-pb3 protobuf pyzmq click pyyaml
 
-# 2. 列出 MCAP 文件中的所有 topic
+# 2. 列出文件中的所有 topic（.mcap 与 ROS1 .bag 同样适用）
 python -m datatools list /path/to/data.mcap
+python -m datatools list /path/to/data.bag
 
 # 3. 启动 ZMQ 发布端（默认 5555 端口）
 python -m datatools serve /path/to/data.mcap --backend zmq

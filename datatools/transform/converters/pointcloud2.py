@@ -15,9 +15,18 @@ from datatools.transform.base import ConvertedMessage, TopicConverter
 from datatools.transform.cdr_parser import parse_cdr_pointcloud2
 
 try:
-    from datatools.proto.ros2_std.sensor_msgs.msg import PointCloud2_pb2, PointField_pb2
+    from datatools.proto.ros2_std.sensor_msgs.msg import PointCloud2_pb2
+
+    # 必须用 PointCloud2 描述符里登记的那个 PointField 具体类：
+    # 生成代码内部以顶层模块名 ``sensor_msgs.msg.PointField_pb2`` 引用它，
+    # 若此处改用 ``datatools.proto.ros2_std...`` 包路径 import，会重复加载出
+    # 第二个同名类，``pcl.fields.extend()`` 会因 "same class" 校验失败。
+    _PointField = (
+        PointCloud2_pb2.PointCloud2.DESCRIPTOR
+        .fields_by_name["fields"].message_type._concrete_class
+    )
     _PROTO_AVAILABLE = True
-except ImportError:
+except (ImportError, AttributeError):
     _PROTO_AVAILABLE = False
 
 
@@ -52,7 +61,13 @@ class PointCloud2Converter(TopicConverter):
     def can_convert(self, schema_name: str) -> bool:
         return "PointCloud2" in schema_name
 
-    def convert(self, topic: str, data: bytes, timestamp_ns: int) -> Optional[ConvertedMessage]:
+    def convert(
+        self,
+        topic: str,
+        data: bytes,
+        timestamp_ns: int,
+        message_encoding: str = "cdr",
+    ) -> Optional[ConvertedMessage]:
         if not _PROTO_AVAILABLE:
             return None
 
@@ -76,7 +91,7 @@ class PointCloud2Converter(TopicConverter):
         offset = 0
         for name, dt in (("x", 7), ("y", 7), ("z", 7)):
             # datatype: 7 = float32, count=1, offset 字节
-            pf = PointField_pb2.PointField()
+            pf = _PointField()
             pf.name     = name
             pf.offset   = offset
             pf.datatype = 7   # FLOAT32
@@ -84,7 +99,7 @@ class PointCloud2Converter(TopicConverter):
             point_fields.append(pf)
             offset += 4
         if has_intensity:
-            pf = PointField_pb2.PointField()
+            pf = _PointField()
             pf.name     = "intensity"
             pf.offset   = offset
             pf.datatype = 7
@@ -92,7 +107,7 @@ class PointCloud2Converter(TopicConverter):
             point_fields.append(pf)
             offset += 4
         if has_time:
-            pf = PointField_pb2.PointField()
+            pf = _PointField()
             pf.name     = "time"
             pf.offset   = offset
             pf.datatype = 7

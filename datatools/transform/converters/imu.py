@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Optional
 
 from datatools.transform.base import ConvertedMessage, TopicConverter
-from datatools.transform.cdr_parser import parse_cdr_imu
+from datatools.transform.cdr_parser import parse_cdr_imu, parse_ros1_imu
 
 try:
     from datatools.proto.ros2_std.sensor_msgs.msg import Imu_pb2
@@ -27,19 +27,31 @@ class ImuConverter(TopicConverter):
     def can_convert(self, schema_name: str) -> bool:
         return "Imu" in schema_name
 
-    def convert(self, topic: str, data: bytes, timestamp_ns: int) -> Optional[ConvertedMessage]:
+    def convert(
+        self,
+        topic: str,
+        data: bytes,
+        timestamp_ns: int,
+        message_encoding: str = "cdr",
+    ) -> Optional[ConvertedMessage]:
         if not _PROTO_AVAILABLE:
             return None
 
-        parsed = parse_cdr_imu(data)
+        if message_encoding == "ros1":
+            parsed = parse_ros1_imu(data)
+        else:
+            parsed = parse_cdr_imu(data)
         if parsed is None:
             return None
 
-        # header.stamp 优先用 CDR 内的传感器时间戳（header.stamp），
+        # header.stamp 优先用载荷内的传感器时间戳（header.stamp），
         # publish_time 含驱动/录制侧延迟且与各传感器不一致——LIO 等
         # 消费端依赖 LiDAR/IMU 同一时钟，混用会导致时序错配。
-        sensor_t = parsed.get("timestamp")
-        stamp_ns = _ns_to_time(sensor_t) if sensor_t else timestamp_ns
+        # 优先取解析器给出的精确纳秒戳，避免浮点回转损失精度。
+        stamp_ns = parsed.get("timestamp_ns")
+        if not stamp_ns:
+            sensor_t = parsed.get("timestamp")
+            stamp_ns = _ns_to_time(sensor_t) if sensor_t else timestamp_ns
 
         imu_msg = Imu_pb2.Imu()
         imu_msg.header.stamp.sec     = int(stamp_ns) // 1_000_000_000

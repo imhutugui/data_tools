@@ -1,9 +1,22 @@
 """
-datatools.source.rosbag_source — rosbag2 文件数据源。
+datatools.source.rosbag_source — rosbag 文件数据源（按容器格式分派）。
 
-rosbag2 文件通常就是 MCAP 容器格式。此数据源自动嗅探文件类型：
-- MCAP 容器 → 委托给 McapSource
-- 旧版 SQLite 容器 → 通过 rosbag2 Python API 读取（需要 ROS 环境）
+``datatools`` 支持两类 "rosbag" 文件，本数据源通过嗅探文件头自动分派：
+
+- **ROS1 bag (rosbag v2.0)**，``.bag`` → :class:`Ros1BagSource`
+- **rosbag2 / MCAP 容器** → :class:`McapSource`
+- rosbag2 旧版 SQLite (``.db3``) 容器尚未支持
+
+用法::
+
+    from datatools.source import RosbagSource
+
+    src = RosbagSource("data.bag")     # 或 "data.mcap"
+    src.open()
+    topics = src.discover()
+    for raw in src.iter_messages():
+        ...
+    src.close()
 """
 
 from __future__ import annotations
@@ -12,50 +25,59 @@ from typing import Iterator, List, Optional, Set
 
 from datatools.source.base import DataSource, RawMessage, TopicInfo
 from datatools.source.mcap_source import McapSource
+from datatools.source.rosbag1_source import BAG_MAGIC, Ros1BagSource
 
-# MCAP 文件魔术数字: "MAGIC" 开头的 8 字节
-_MCAP_MAGIC = b"MAGIC"
-_SQLITE_MAGIC = b"\x00\x10\x1f\x00"  # SQLite database header prefix
+# MCAP 文件魔术: b"\x89MCAP0\r\n"
+_MCAP_MAGIC = b"\x89MCAP0"
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_HEADER_PROBE = 16  # 足以区分上述三种容器
 
 
 def _detect_container_format(path: str) -> str:
-    """嗅探文件头，返回容器格式: 'mcap', 'sqlite', 'unknown'。"""
+    """嗅探文件头，返回 'mcap' / 'rosbag1' / 'sqlite' / 'unknown'。"""
     try:
         with open(path, "rb") as f:
-            header = f.read(8)
-        if header[:5] == _MCAP_MAGIC:
-            return "mcap"
-        # rosbag2 SQLite 容器通常是 .db3 后缀但内容不同
+            header = f.read(_HEADER_PROBE)
+    except OSError:
         return "unknown"
-    except (FileNotFoundError, OSError):
-        return "unknown"
+
+    if header.startswith(BAG_MAGIC):
+        return "rosbag1"
+    if header.startswith(_MCAP_MAGIC) or b"MCAP0" in header:
+        return "mcap"
+    if header.startswith(_SQLITE_MAGIC):
+        return "sqlite"
+    return "unknown"
 
 
 class RosbagSource(DataSource):
     """
-    rosbag2 文件数据源。
+    rosbag 文件数据源。
 
-    自动识别容器格式并委托给对应的底层读取器。
+    自动识别容器格式并委托给对应的底层读取器：
+    ROS1 bag (v2.0) → Ros1BagSource；其余 → McapSource（rosbag2 默认容器）。
     """
 
     def __init__(self, path: str):
         self._path = path
         self._format = _detect_container_format(path)
-        self._mcap: Optional[McapSource] = None
-
-        if self._format == "mcap":
-            self._mcap = McapSource(path)
+        if self._format == "rosbag1":
+            self._impl: DataSource = Ros1BagSource(path)
         else:
-            # 回退：假设是 MCAP (ROS2 默认)
-            # 如果不是 MCAP，open 时会报错
-            self._mcap = McapSource(path)
+            # 回退：按 MCAP 处理（rosbag2 默认容器）；格式不符时 open() 会报错
+            self._impl = McapSource(path)
             self._format = "mcap"
 
+    @property
+    def format(self) -> str:
+        """实际使用的容器格式：``"mcap"`` / ``"rosbag1"``。"""
+        return self._format
+
     def open(self) -> None:
-        self._mcap.open()
+        self._impl.open()
 
     def discover(self) -> List[TopicInfo]:
-        return self._mcap.discover()
+        return self._impl.discover()
 
     def iter_messages(
         self,
@@ -64,7 +86,7 @@ class RosbagSource(DataSource):
         end_time_ns: Optional[int] = None,
         max_frames: int = -1,
     ) -> Iterator[RawMessage]:
-        yield from self._mcap.iter_messages(
+        yield from self._impl.iter_messages(
             topic_filter=topic_filter,
             start_time_ns=start_time_ns,
             end_time_ns=end_time_ns,
@@ -72,4 +94,4 @@ class RosbagSource(DataSource):
         )
 
     def close(self) -> None:
-        self._mcap.close()
+        self._impl.close()

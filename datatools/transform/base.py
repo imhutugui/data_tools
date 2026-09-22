@@ -35,14 +35,22 @@ class TopicConverter(ABC):
         ...
 
     @abstractmethod
-    def convert(self, topic: str, data: bytes, timestamp_ns: int) -> Optional[ConvertedMessage]:
+    def convert(
+        self,
+        topic: str,
+        data: bytes,
+        timestamp_ns: int,
+        message_encoding: str = "cdr",
+    ) -> Optional[ConvertedMessage]:
         """
-        将 CDR 二进制转为 protobuf 二进制。
+        将序列化二进制转为 protobuf 二进制。
 
         Args:
-            topic:        消息 topic 名称
-            data:         CDR 序列化字节
-            timestamp_ns: 原始时间戳 (纳秒)
+            topic:            消息 topic 名称
+            data:             序列化字节 (ROS2 CDR / ROS1 / protobuf)
+            timestamp_ns:     原始时间戳 (纳秒)
+            message_encoding: 容器内消息编码:
+                              "cdr" (ROS2, 默认) / "ros1" / "protobuf"
 
         Returns:
             ConvertedMessage, 或 None 表示无法转换 (跳过)

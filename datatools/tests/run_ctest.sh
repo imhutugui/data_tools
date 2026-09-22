@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # datatools Python 测试套件 → CTest 入口。
 #
-# 运行 datatools/tests/test_e2e.py 的四个子命令套件（e2e/node/cross/ws），
+# 运行 datatools/tests 下的 Python 测试套件：
+#   test_e2e.py 的四个子命令（e2e/node/cross/ws）
+#   test_converters.py / test_ros1_parser.py / test_source_ros1.py / test_rosbag1_source.py
 # 任一失败即整体失败。缺 Python 依赖时以退出码 77 跳过（CTest 显示 Skipped）。
 #
 # 环境变量：
@@ -73,6 +75,30 @@ for s in $SUITES; do
         FAILED="$FAILED $s"
     fi
 done
+
+echo ""
+echo "===== datatools py suite: converters ====="
+if ! "$PYTHON" "$HERE/test_converters.py"; then
+    FAILED="$FAILED converters"
+fi
+
+echo ""
+echo "===== datatools py suite: ros1_parser ====="
+if ! "$PYTHON" "$HERE/test_ros1_parser.py"; then
+    FAILED="$FAILED ros1_parser"
+fi
+
+echo ""
+echo "===== datatools py suite: source_ros1 ====="
+if ! "$PYTHON" "$HERE/test_source_ros1.py"; then
+    FAILED="$FAILED source_ros1"
+fi
+
+echo ""
+echo "===== datatools py suite: rosbag1 ====="
+if ! "$PYTHON" "$HERE/test_rosbag1_source.py"; then
+    FAILED="$FAILED rosbag1"
+fi
 
 if [ -n "$FAILED" ]; then
     echo ""

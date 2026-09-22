@@ -56,6 +56,7 @@ class McapSource(DataSource):
                 topic_map[tname] = {
                     "schema_name": schema.name if schema else "",
                     "encoding": channel.message_encoding if channel else "",
+                    "definition": schema.data if schema else b"",
                     "count": 0,
                 }
             topic_map[tname]["count"] += 1
@@ -66,6 +67,7 @@ class McapSource(DataSource):
                 schema_name=info["schema_name"],
                 schema_encoding=info["encoding"],
                 message_count=info["count"],
+                schema_definition=info["definition"],
             )
             for t, info in topic_map.items()
         ]
@@ -111,6 +113,8 @@ class McapSource(DataSource):
                 timestamp_ns=message.publish_time,
                 log_time_ns=message.log_time,
                 data=message.data,
+                message_encoding=channel.message_encoding if channel else "cdr",
+                schema_definition=schema.data if schema else b"",
             )
             count += 1
 

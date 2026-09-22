@@ -17,7 +17,7 @@ kinematic_topic: ""
 # =============================================================================
 min_range: 0.1                # Minimum range (meters)
 max_range: 100.0              # Maximum range (meters)
-time_scale: 1.0e-9            # Time scale (nanoseconds to seconds for Livox)
+time_scale: 1.0               # Time scale (datatools 转换器已把 offset_time 由 ns 换算为秒)
 filter_num: 1                 # Point downsampling factor (1=use all points)
 
 # =============================================================================

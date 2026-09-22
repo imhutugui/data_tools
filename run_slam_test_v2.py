@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 run_slam_test_v2.py — Standalone Odometry Test with Standard ROS2 Proto
 
@@ -40,12 +40,22 @@ import datatools.proto  # noqa: F401
 MCAP_FILE = os.environ.get("DATATOOLS_MCAP_FILE", "/home/admins/projects/temp/ZF0701.mcap")
 ODOMETRY_BIN = os.environ.get("DATATOOLS_ODOMETRY_BIN") or next(
     (p for p in [
+        os.path.join(SCRIPT_DIR, "standalone_odometry/build/windows/x64/release/standalone_odometry.exe"),
         os.path.join(SCRIPT_DIR, "standalone_odometry/build_lnx/standalone_odometry"),
         os.path.join(SCRIPT_DIR, "standalone_odometry/build/standalone_odometry"),
     ] if os.path.exists(p)),
     os.path.join(SCRIPT_DIR, "standalone_odometry/build/standalone_odometry"),
 )
-CONFIG_FILE = os.path.join(SCRIPT_DIR, "standalone_odometry/config/config_vanjee.yaml")
+
+def kill_odometry():
+    """跨平台清理旧 odometry 进程（Windows 无 pkill）。"""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/IM", "standalone_odometry.exe"],
+                       capture_output=True)
+    else:
+        subprocess.run(["pkill", "-f", "standalone_odometry"], capture_output=True)
+CONFIG_FILE = os.environ.get("DATATOOLS_CONFIG_FILE") or os.path.join(
+    SCRIPT_DIR, "standalone_odometry/config/config_vanjee.yaml")
 RESULT_DIR = os.path.join(SCRIPT_DIR, "standalone_odometry/result")
 WS_PORT = 8765
 
@@ -62,21 +72,30 @@ def build_stream_gen(mcap_path: str, max_frames: int = -1):
     内存占用有界（同一时刻只保留一条消息的 protobuf）。
     Yields (msg_type, proto_bytes) tuples, ready for WebSocket streaming.
     """
-    from datatools.source.mcap_source import McapSource
+    # RosbagSource 自动嗅探容器：MCAP / ROS1 bag(.bag) 都可直接喂入
+    from datatools.source.rosbag_source import RosbagSource
     from datatools.transform.registry import ConverterRegistry
 
     registry = ConverterRegistry()
     registry.register_standard_types()
 
-    source = McapSource(mcap_path)
+    source = RosbagSource(mcap_path)
     source.open()
     lidar_count = 0
+    # 达到 LiDAR 帧数上限后，超过最后帧结束时刻（+200ms 余量）的后续消息
+    # （主要是 IMU）不再发送——否则 quick/medium 模式仍会推完全部 IMU，
+    # 白白拖到超时。尾部 IMU 对 SLAM 无用（syncPackage 只消费 lidar_end 之前的）。
+    cutoff_ns = None
     try:
         for raw in source.iter_messages():
+            if cutoff_ns is not None and raw.timestamp_ns > cutoff_ns:
+                break
+
             # Identify which message type
             if "Imu" in raw.schema_name:
                 msg_type = MSG_IMU_DATA
-            elif "PointCloud2" in raw.schema_name:
+            elif "PointCloud2" in raw.schema_name or "CustomMsg" in raw.schema_name:
+                # CustomMsg (livox) 由 LivoxCustomMsgConverter 转为标准 PointCloud2 proto
                 msg_type = MSG_LIDAR_FRAME
             else:
                 continue
@@ -91,6 +110,8 @@ def build_stream_gen(mcap_path: str, max_frames: int = -1):
 
             if msg_type == MSG_LIDAR_FRAME:
                 lidar_count += 1
+                if max_frames > 0 and lidar_count >= max_frames:
+                    cutoff_ns = raw.timestamp_ns + 200_000_000  # +200ms
             yield msg_type, converted.payload
     finally:
         source.close()
@@ -217,7 +238,7 @@ def main():
         sys.exit(1)
 
     # Clean up old processes
-    subprocess.run(["pkill", "-f", "standalone_odometry"], capture_output=True)
+    kill_odometry()
     time.sleep(1)
 
     # Clean old results
@@ -231,19 +252,20 @@ def main():
 
     # Phase 1: Discover topics (流式转换在发送时进行，不预载数据)
     print("\n" + "=" * 60)
-    print("PHASE 1: MCAP data via datatools (standard ROS2 proto)")
+    print("PHASE 1: input data via datatools (standard ROS2 proto)")
     print("=" * 60)
     print(f"File: {MCAP_FILE}")
     sys.stdout.flush()
 
-    from datatools.source.mcap_source import McapSource
-    src = McapSource(MCAP_FILE)
+    from datatools.source.rosbag_source import RosbagSource
+    src = RosbagSource(MCAP_FILE)
     src.open()
+    print(f"  Container   : {src.format}")
     topics = src.discover()
     lidar_count = imu_count = 0
     for t in topics:
         print(f"  {t.name}: {t.schema_name} (count={t.message_count})")
-        if "PointCloud2" in t.schema_name:
+        if "PointCloud2" in t.schema_name or "CustomMsg" in t.schema_name:
             lidar_count = t.message_count
         elif "Imu" in t.schema_name:
             imu_count = t.message_count
@@ -329,7 +351,7 @@ def main():
             print(f"⏹️  Terminated after {time.time()-t0:.0f}s", flush=True)
 
     # Cleanup
-    subprocess.run(["pkill", "-f", "standalone_odometry"], capture_output=True)
+    kill_odometry()
     time.sleep(1)
 
     # Phase 4: Check results

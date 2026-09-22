@@ -29,6 +29,11 @@ void LidarProcessing::processRaw(const CloudConstPtr& raw_cloud, double stamp, c
         case common::LidarType::KITTI:
             processKitti(raw_cloud, stamp, lidar_scan);
             break;
+        case common::LidarType::LIVOX:
+            // Livox (CustomMsg) 的每点时间为相对扫描起点的偏移，与机械式雷达一致，
+            // 直接复用 Velodyne 的相对时间处理（time_scale 负责单位换算）。
+            processVelodyne(raw_cloud, stamp, config_.time_scale_, lidar_scan);
+            break;
         default:
             LOG(ERROR) << "Lidar Type is Not Currently Available: " << static_cast<int>(config_.lidar_type_);
             break;
