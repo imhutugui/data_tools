@@ -631,7 +631,6 @@ def _run_ws_suite(args) -> bool:
 def _ws_subscriber_impl() -> bool:
     import asyncio
     import json
-    from datatools.proto.ros2_std.std_msgs.msg import Header_pb2
     from datatools.subscriber.base import SubConfig
     from datatools.subscriber import create_sub_backend
     from datatools.subscriber.ws_subscriber import WsSubBackend
@@ -652,7 +651,7 @@ def _ws_subscriber_impl() -> bool:
         async def handle_client(ws):
             for i in range(20):
                 msg = Imu_pb2.Imu()
-                h = Header_pb2.Header()
+                h = type(msg.header)()
                 h.stamp.sec = 100 + i // 100
                 h.stamp.nanosec = (i % 100) * 10_000_000
                 h.frame_id = "imu"
@@ -716,7 +715,7 @@ def _ws_subscriber_impl() -> bool:
 
         for i in range(30):
             msg = Imu_pb2.Imu()
-            h = Header_pb2.Header()
+            h = type(msg.header)()
             h.stamp.sec = 200 + i // 100
             h.stamp.nanosec = (i % 100) * 10_000_000
             h.frame_id = "imu"

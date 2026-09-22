@@ -56,6 +56,18 @@ class WsSubBackend(SubBackend):
         # 用于 raw 模式下把 msg_type byte 关联到 topic
         self._type_to_topic: Dict[int, str] = {}
 
+        # 服务端是不是真正的 foxglove-websocket（由 serverInfo 自动判定）。
+        # 真正的 foxglove-websocket 与本项目 raw 回退实现（ws_backend.py 的
+        # _start_raw_ws）协议细节不同：
+        #   subscribe   foxglove: {"subscriptions":[{"id":N,"channelId":N}]}
+        #               raw     : {"channels":[N]}
+        #   advertise   foxglove: {"channels":[{...},{...}]}   (数组)
+        #               raw     : {"id":N,"channel":{...}}     (单条)
+        #   binary      foxglove: <B IQ> = 1B opcode + 4B subId + 8B ts (小端)
+        #               raw     : 8B ts (大端) + payload，前面还有个 JSON 头帧
+        # 两者必须分开解析，否则握手建不起来，一帧都收不到。
+        self._foxglove_server: bool = False
+
     @property
     def name(self) -> str:
         return "ws"
@@ -176,20 +188,38 @@ class WsSubBackend(SubBackend):
                 self._ready_event.set()
             self._loop.close()
 
+    def _subscribe_payload(self) -> Optional[dict]:
+        """按服务端种类生成 subscribe 消息体；没有已 advertise 的 channel 时返回 None。
+
+        channel id 必须是 int：foxglove 服务端用它在 _channels dict 里查表，
+        传字符串会命中 "Channel X is not available" 而静默不订阅。
+        这里让 subscription id 与 channel id 同值，便于二进制帧直接反查 topic。
+        """
+        if not self._handles:
+            return None
+        ch_ids = []
+        for cid in self._topic_by_channel:
+            try:
+                ch_ids.append(int(cid))
+            except (TypeError, ValueError):
+                continue
+        if not ch_ids:
+            # 若还没有 advertise 过来的 channel，暂不发；收到 advertise 后补发
+            return None
+        if self._foxglove_server:
+            return {
+                "op": "subscribe",
+                "subscriptions": [{"id": c, "channelId": c} for c in ch_ids],
+            }
+        return {"op": "subscribe", "channels": ch_ids}
+
     async def _send_initial_subscribe(self) -> None:
         """Foxglove 协议：向 server 发送 subscribe 请求。"""
-        if not self._handles:
+        payload = self._subscribe_payload()
+        if payload is None:
             return
-        ch_list = list(self._topic_by_channel.keys())
-        if not ch_list:
-            # 若还没有 advertise 过来的 channel，发一个空 subscribe 触发 server
-            # 在收到 advertise 后补发
-            return
-        await self._ws.send(json.dumps({
-            "op": "subscribe",
-            "channels": ch_list,
-        }))
-        _logger.debug("Sent subscribe for channels %s", ch_list)
+        await self._ws.send(json.dumps(payload))
+        _logger.debug("Sent subscribe: %s", payload)
 
     async def _on_ws_message(self, raw: Any) -> None:
         """处理单条 WS 消息（JSON 或 binary）。"""
@@ -201,26 +231,36 @@ class WsSubBackend(SubBackend):
                 msg = json.loads(raw)
             except Exception:
                 return
-            op = msg.get("op", "")
-            if op == "advertise":
-                ch = msg.get("channel", {})
-                ch_id = str(msg.get("id", ""))
-                topic = ch.get("topic", "")
-                if ch_id and topic:
-                    self._topic_by_channel[ch_id] = topic
-                    _logger.debug("Advertised channel %s → %s", ch_id, topic)
-                    # 收到 advertise 后补发 subscribe
-                    if self._handles and not self._raw_prefix:
-                        ch_list = list(self._topic_by_channel.keys())
+            op = msg.get("op", "") or msg.get("type", "")
+            if op == "serverInfo":
+                # 真正的 foxglove-websocket 会带 supportedEncodings；
+                # 本项目 raw 回退实现只发 {"type":"serverInfo","name","time"}。
+                self._foxglove_server = "supportedEncodings" in msg
+                _logger.debug("Received serverInfo: %s (foxglove=%s)",
+                              msg.get("name", ""), self._foxglove_server)
+            elif op == "advertise":
+                # foxglove: {"channels":[{id,topic,...},...]}；raw: {"id","channel":{...}}
+                channels = msg.get("channels")
+                if not channels:
+                    one = msg.get("channel")
+                    if one:
+                        channels = [dict(one, id=msg.get("id"))]
+                for ch in channels or []:
+                    cid = ch.get("id")
+                    topic = ch.get("topic", "")
+                    if cid is None or not topic:
+                        continue
+                    self._topic_by_channel[str(cid)] = topic
+                    _logger.debug("Advertised channel %s → %s", cid, topic)
+                # 收到 advertise 后补发 subscribe
+                if self._handles and not self._raw_prefix:
+                    payload = self._subscribe_payload()
+                    if payload is not None:
                         try:
-                            await self._ws.send(json.dumps({
-                                "op": "subscribe",
-                                "channels": ch_list,
-                            }))
+                            await self._ws.send(json.dumps(payload))
+                            _logger.debug("Re-sent subscribe: %s", payload)
                         except Exception:
                             pass
-            elif op == "serverInfo":
-                _logger.debug("Received serverInfo: %s", msg.get("name", ""))
 
     def _on_binary(self, data: bytes) -> None:
         """解析 binary frame 并分发（同步，运行在 recv 协程线程中）。"""
@@ -232,8 +272,25 @@ class WsSubBackend(SubBackend):
             payload = data[1:]
             topic = self._type_to_topic.get(type_byte, f"raw:{type_byte}")
             self._dispatch(topic, payload)
+        elif self._foxglove_server:
+            # 真正的 foxglove-websocket：
+            #   [1B opcode][4B subscriptionId][8B timestamp]（全部小端）+ payload
+            #   opcode 1 = MESSAGE_DATA，2 = TIME（无 payload，直接丢）
+            if len(data) < 13:
+                return
+            opcode = data[0]
+            if opcode != 1:  # MESSAGE_DATA 之外的帧（TIME 等）不投递
+                return
+            sub_id, ts_ns = struct.unpack_from("<IQ", data, 1)
+            payload = data[13:]
+            # subscribe 时让 subscription id 与 channel id 同值，可直接反查
+            targets = [self._topic_by_channel[str(sub_id)]] \
+                if str(sub_id) in self._topic_by_channel else []
+            for topic in targets:
+                self._dispatch(topic, payload)
+            return
         else:
-            # 标准 Foxglove WS：[8B_ts_ns(signed big-endian)] + [payload]
+            # raw 回退实现：[8B_ts_ns(signed big-endian)] + [payload]
             if len(data) < 9:
                 return
             # 兼容说明：Python WsBackend 把 {"op":"binary"} JSON 头经

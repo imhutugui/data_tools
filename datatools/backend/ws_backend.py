@@ -37,6 +37,7 @@ class WsBackend(Backend):
 
         # foxglove-websocket 模式
         self._foxglove_channel_ids: Dict[ChannelId, int] = {}
+        self._fgl_loop: Optional[asyncio.AbstractEventLoop] = None
 
         # 纯 websockets 模式
         self._ws_server = None
@@ -59,30 +60,89 @@ class WsBackend(Backend):
     # ------------------------------------------------------------------
 
     def start(self) -> None:
-        """启动 WebSocket 服务器。在 asyncio 事件循环中调用。"""
+        """启动 WebSocket 服务器。"""
         if self._started:
             return
 
         # 尝试 foxglove-websocket
         try:
-            from foxglove_websocket.server import FoxgloveServer
-            self._mode = "foxglove"
-            self._server = FoxgloveServer(
-                self._config.ws_host,
-                self._config.ws_port,
-                supported_encodings=["protobuf", "json"],
-            )
-            self._server.start()
-            self._started = True
-            _logger.info("WS backend started (foxglove-websocket) on %s:%d",
-                         self._config.ws_host, self._config.ws_port)
-            return
+            from foxglove_websocket.server import FoxgloveServer  # noqa: F401
         except ImportError:
-            pass
+            # 回退到纯 websockets 实现
+            self._mode = "raw"
+            self._start_raw_ws()
+            return
 
-        # 回退到纯 websockets 实现
-        self._mode = "raw"
-        self._start_raw_ws()
+        self._mode = "foxglove"
+        import threading
+        t = threading.Thread(target=self._run_foxglove_loop, daemon=True)
+        t.start()
+
+        # 等待后台 loop 内 server 就绪
+        import time
+        for _ in range(50):
+            if self._server is not None and self._fgl_loop is not None:
+                break
+            time.sleep(0.1)
+        if self._server is None:
+            raise RuntimeError("foxglove-websocket server failed to start")
+
+        self._started = True
+        _logger.info("WS backend started (foxglove-websocket) on %s:%d",
+                     self._config.ws_host, self._config.ws_port)
+
+    def _run_foxglove_loop(self) -> None:
+        """在后台线程运行 foxglove-websocket 的事件循环。"""
+        from foxglove_websocket.server import FoxgloveServer
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._fgl_loop = loop
+        try:
+
+            async def _bootstrap():
+                self._server = FoxgloveServer(
+                    self._config.ws_host,
+                    self._config.ws_port,
+                    "datatools",
+                    supported_encodings=["protobuf", "json"],
+                )
+                self._server.start()
+
+            loop.run_until_complete(_bootstrap())
+
+            async def _keepalive():
+                try:
+                    while True:
+                        await asyncio.sleep(0.5)
+                except asyncio.CancelledError:
+                    pass
+
+            keepalive = loop.create_task(_keepalive())
+            loop.run_forever()
+            keepalive.cancel()
+            loop.close()
+        except Exception as e:
+            _logger.warning("WS foxglove loop error: %s", e)
+        finally:
+            self._fgl_loop = None
+
+    def _fgl_call(self, coro, timeout: float = 10.0):
+        """把协程调度到 foxglove 后台 loop，阻塞等待结果。"""
+        if self._fgl_loop is None:
+            raise RuntimeError("foxglove loop not running")
+        fut = asyncio.run_coroutine_threadsafe(coro, self._fgl_loop)
+        return fut.result(timeout=timeout)
+
+    def _fgl_submit(self, coro):
+        """把协程调度到 foxglove 后台 loop，不阻塞（fire-and-forget）。"""
+        if self._fgl_loop is None:
+            _logger.warning("foxglove loop not running; msg dropped")
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, self._fgl_loop)
+            fut.add_done_callback(_swallow_future_exception)
+        except RuntimeError:
+            pass
 
     def _start_raw_ws(self) -> None:
         """启动纯 websockets WebSocket 服务器（Foxglove 协议 v1）。"""
@@ -205,8 +265,22 @@ class WsBackend(Backend):
             pass
 
     def stop(self) -> None:
-        if self._mode == "foxglove" and self._server:
-            self._server.stop()
+        if self._mode == "foxglove" and self._server is not None:
+            try:
+                async def _close():
+                    try:
+                        self._server.close()
+                        await self._server.wait_closed()
+                    except Exception:
+                        pass
+                self._fgl_call(_close(), timeout=3.0)
+            except Exception:
+                pass
+            if self._fgl_loop is not None:
+                try:
+                    self._fgl_loop.call_soon_threadsafe(self._fgl_loop.stop)
+                except Exception:
+                    pass
             self._server = None
         elif self._mode == "raw" and self._ws_server:
             try:
@@ -237,7 +311,7 @@ class WsBackend(Backend):
                 encoding="protobuf",
                 schema=schema_desc or None,
             )
-            fid = self._server.add_channel(ch)
+            fid = self._fgl_call(self._server.add_channel(ch))
             self._foxglove_channel_ids[ch_id] = fid
         else:
             # 纯 websockets 模式：存储 channel 元信息
@@ -257,7 +331,7 @@ class WsBackend(Backend):
                         self._broadcast_advertise(ch_id, info), self._ws_loop
                     )
                     # 不阻塞等待，但保留引用防止 GC 回收
-                    fut.add_done_callback(lambda f: f.exception() or None)
+                    fut.add_done_callback(_swallow_future_exception)
                 except RuntimeError:
                     pass
 
@@ -289,7 +363,10 @@ class WsBackend(Backend):
             if fid is None:
                 _logger.warning("Publish to unknown foxglove channel %d", channel_id)
                 return
-            self._server.send_message(fid, timestamp_ns, payload)
+            # send_message 是协程，必须调度到 foxglove 后台 loop 才真正发出去。
+            # 同一个 loop 的回调队列严格 FIFO，stop() 的 close 排在最后，
+            # 因此 fire-and-forget 不会丢最后几帧。
+            self._fgl_submit(self._server.send_message(fid, timestamp_ns, payload))
         else:
             # 纯 websockets 模式：向所有客户端广播
             # run_coroutine_threadsafe 把协程调度到后台 loop，避免 coroutine never awaited
@@ -300,7 +377,7 @@ class WsBackend(Backend):
                         self._ws_loop,
                     )
                     # 不阻塞等待，但保留引用防止 GC 回收
-                    fut.add_done_callback(lambda f: f.exception() or None)
+                    fut.add_done_callback(_swallow_future_exception)
                 except RuntimeError:
                     # loop 已关闭，忽略
                     pass
@@ -331,6 +408,16 @@ class WsBackend(Backend):
 def _now_ns() -> int:
     import time
     return int(time.time() * 1e9)
+
+
+def _swallow_future_exception(fut) -> None:
+    """消费 fire-and-forget future 的异常，避免 'exception was never retrieved' 噪音。
+
+    发送失败在这里只是告警：发布端不该因为单个客户端断开而抛异常。
+    """
+    exc = fut.exception()
+    if exc is not None:
+        _logger.warning("WS async send failed: %s", exc)
 
 
 def _extract_schema_name(schema_desc: str) -> str:
