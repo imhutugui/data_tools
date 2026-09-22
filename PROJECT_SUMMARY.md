@@ -24,7 +24,7 @@
 |---|---|---|
 | **Python**（`datatools`） | e2e / node / cross / ws / converters / ros1_parser / source_ros1 / rosbag1 / rosbag2 | **9/9 PASS** |
 | **C++**（`datatools_cpp`） | unit / proto / source / ws / ws_sub / ecal / xlang | **7/7 PASS** |
-| **`tf2_zmq`** | 5 个 `*_test` 二进制（`xmake e2e`） | ⚠️ **task 已写，未验证** |
+| **`tf2_zmq`** | 5 个 `*_test` 二进制（`xmake e2e`） | ⚠️ task 已写，**API 逐个验证过，完整 e2e 未跑通**（详见下） |
 | **`standalone_odometry`** | 无自动化测试 | ⚠️ 见 0.4 |
 
 跑法见 [6.6](#66-自动化测试)。
@@ -608,10 +608,23 @@ C:/Python314/python.exe tests/run_tests.py ws_sub     # 单个套件
 cd tf2_zmq && xmake e2e
 ```
 
-跑 5 个 `examples/*_test` 二进制。⚠️ **该 task 于 2026-09-23 新增，尚未完成首次验证**
-（本机 `xmake f` 因无网卡住，见 [0.4](#04-已知限制动手前先读)）。
+跑 5 个 `examples/*_test` 二进制。⚠️ **该 task 于 2026-09-23 新增，完整 e2e 尚未跑通**：
+本机沙箱无外网，`xmake f` 静默卡在下载包（实测进程存在但 15 分钟零文件活动），
+见 [0.4](#04-已知限制动手前先读)。
+
+不过**用到的 API 已用最小项目逐个验证过**，不是"写完没碰过"：
+
+| API | 结论 |
+|---|---|
+| `try { } catch { }` | task 域可用（返回值会丢，需用闭包变量接） |
+| `os.iorunv` | 可用；子进程非零退出**会 raise**，能被 catch 捕获 |
+| `process.openv():wait()` | 能拿到真实退出码（实测 0 / 3 / 77 均正确） |
+| `cprint` | 颜色可用 |
+
 `subprocess_integration_test` 用 fork/exec，Windows 上按约定返回 **77 = SKIP**
-（与 `run_tests.py` 的 skip 约定一致），e2e 里不会被误判成失败。
+（与 `run_tests.py` 的 skip 约定一致）。这也是 e2e 里必须用
+`process.openv + wait()` 而不能图省事用 `os.runv` 的原因 —— `os.runv` 遇到
+非零退出直接 raise，77 同样非零，会被误判成失败。
 
 ---
 
