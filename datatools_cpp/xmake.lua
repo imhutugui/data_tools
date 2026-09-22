@@ -117,8 +117,26 @@ local PROTO_ROOT_FOR_RULE = PROTO_SRC_REL:gsub("%.%.", "__")
 --                    LNK2019/2001（pb.cc 用 A 版头文件编译、链到 B 版运行时，
 --                    internal 符号全对不上），所以 eCAL 开启时不引入 xrepo 版。
 if not has_config("ecal") then
+    -- ⚠️ 这里**故意不** add_requires("protoc")。
+    --
+    -- 背景：protobuf-cpp 从 22.0 起依赖 abseil
+    --   （packages/p/protobuf-cpp/xmake.lua:108-112），装机上已成功装好
+    --   abseil 20260107.1（两个 installdir，被 protobuf-cpp 36.0 的两个实例复用）。
+    --   但 `protoc` 包是 set_kind("binary") 的**空壳包**（on_install 为空），
+    --   它靠 `add_deps("protobuf-cpp")` 拿 protoc 可执行文件 —— 这会另起
+    --   **第三个** protobuf-cpp 实例，连带要装第三个 abseil（实例名 abseil#1），
+    --   而该实例的 CMake configure 在本机失败：
+    --       CMake Error at CMakeLists.txt:26 (project): CMAKE_CXX_COMPILER not found
+    --   失败发生在 configure 阶段，是 `--ws=y` 套件**唯一的阻塞点**。
+    --   （此前误记为"websockets API 变更 / 沙箱无网"——实测与 Python 侧无关，
+    --    tarball 也是已缓存的，根因就是这个多余实例。）
+    --
+    -- 解法：protoc 直接从已装好的 protobuf-cpp 的 installdir/bin 取
+    --   （tools 配置默认 ON，36.0 的 installdir 里确实有 protoc.exe），
+    --   在库 target 的 on_load 里用 target:data_set("protobuf.protoc", <path>) 传给
+    --   内置 rule（rules/protobuf/proto.lua:34 优先读这个 data key）。
+    --   好处：不新增包实例、不需要网络、protoc 与 runtime 版本天然一致。
     add_requires("protobuf-cpp", {system = false})
-    add_requires("protoc",       {system = false})
 end
 
 if has_config("zmq") then
@@ -240,7 +258,25 @@ target("datatools_cpp")
     -- eCAL 开启时 protobuf 头/lib/protoc 由 ecal 包提供（见顶部依赖注释）。
     if not has_config("ecal") then
         add_packages("protobuf-cpp", {public = true})
-        add_packages("protoc")
+        -- 不再 add_packages("protoc")：protoc 是空壳 binary 包，会另起一个
+        -- protobuf-cpp + abseil 实例（abseil#1），而该实例的 CMake configure
+        -- 在本机必然失败（CMAKE_CXX_COMPILER not found）——详见顶部依赖注释。
+        --
+        -- 改为把 protoc 可执行文件直接钉到**已装好的** protobuf-cpp installdir，
+        -- 并通过 target:data_set("protobuf.protoc", ...) 交给内置 rule
+        -- （rules/protobuf/proto.lua:34 优先读这个 key，读不到才 find_tool）。
+        -- 这样 protoc 与 protobuf runtime 天然同版本，也不会新增包实例。
+        on_load(function (target)
+            local pkg = target:pkg("protobuf-cpp")
+            if not pkg then return end
+            local protoc = path.join(pkg:installdir(), "bin",
+                                     is_plat("windows") and "protoc.exe" or "protoc")
+            if os.isfile(protoc) then
+                target:data_set("protobuf.protoc", protoc)
+            else
+                wprint("protobuf-cpp 未提供 protoc（%s），将回退到 PATH 查找", protoc)
+            end
+        end)
     end
 
     if has_config("proto_autogen") then
@@ -357,7 +393,9 @@ local function datatools_add_target(name, kind, files, extra_packages)
             add_packages(extra_packages)
         end
         if not has_config("ecal") then
-            add_packages("protobuf-cpp", "protoc")
+            -- 只声明运行时；protoc 由库 target 通过 data 传给内置 rule，
+            -- 这里不需要（也不能）再引用已移除的 protoc 包。
+            add_packages("protobuf-cpp")
         end
         -- 与库保持一致地声明后端依赖（非 public）：这些 target 的源码本身可能
         -- 直接 include 后端头文件，例如 tests/test_ws_subscriber.cpp 用了

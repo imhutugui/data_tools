@@ -416,10 +416,15 @@ def suite_ws(args) -> int:
     frames = args.frames
 
     # 场景 A: Foxglove 协议，单 topic
-    # 发布端用法: [count] [topics] [protocol] [port]
+    # 发布端用法: [count] [topics_csv] [protocol] [port]
+    # ⚠️ 第 2 参是 **topic 名（逗号分隔列表）**，不是 topic 数量。
+    #    这里曾误传 "1"，发布端于是广告出一个名叫 "1" 的 channel
+    #    （日志: advertised 1 → channel 1），而订阅端订的是 /sensor_msgs/Imu，
+    #    永远匹配不上 → 收到 0 帧。raw 协议因为订阅端不做 topic 过滤才侥幸通过，
+    #    掩盖了这个 bug。
     port = free_port()
     pub = subprocess.Popen(
-        [str(pub_exe), str(frames), "1", "foxglove", str(port)],
+        [str(pub_exe), str(frames), "/sensor_msgs/Imu", "foxglove", str(port)],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     time.sleep(1.5)  # 等服务器监听就绪（无显式 ready 信号）
     p = run([sub_exe, "--url", f"ws://127.0.0.1:{port}",
@@ -437,7 +442,7 @@ def suite_ws(args) -> int:
     # 场景 B: raw 协议（与 Python WsBackend 兼容格式）
     port = free_port()
     pub = subprocess.Popen(
-        [str(pub_exe), str(frames), "1", "raw", str(port)],
+        [str(pub_exe), str(frames), "/sensor_msgs/Imu", "raw", str(port)],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     time.sleep(1.5)
     p = run([sub_exe, "--url", f"ws://127.0.0.1:{port}",

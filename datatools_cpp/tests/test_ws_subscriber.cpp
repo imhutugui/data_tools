@@ -406,35 +406,87 @@ int main(int argc, char* argv[]) {
                                  "", "");
     }
 
+    // 两套参数约定都支持：
+    //   1) flag 形式 —— tests/run_tests.py 的 ws / ws_sub 套件用这套
+    //      （--url/--protocol/--topic/--expect/--timeout），与 examples/
+    //      ws_subscriber_example.cpp 的 --protocol 风格保持一致。
+    //   2) 位置参数 —— 手工调试时的老用法，继续保留。
+    //
+    // 为什么必须支持 flag：此前这里只认位置参数，而 run_tests.py 传的是 flag，
+    // 于是 "--url" 被塞进 positional[0]、URL 落到 positional[1] 被当成 protocol，
+    // 报 "unknown protocol 'ws://127.0.0.1:PORT'" —— 看起来像协议/网络问题，
+    // 实际纯粹是参数解析没对齐。
     std::vector<std::string> positional;
     bool tls_insecure = false;
     bool reconnect = false;
+    std::string flag_url, flag_protocol, flag_topics;
+    int flag_expect = -1;
+    double flag_timeout = -1.0;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        auto next = [&]() -> std::string {
+            return (i + 1 < argc) ? std::string(argv[++i]) : std::string();
+        };
         if (arg == "--tls-insecure") {
             tls_insecure = true;
         } else if (arg == "--reconnect") {
             reconnect = true;
+        } else if (arg == "--url") {
+            flag_url = next();
+        } else if (arg == "--protocol") {
+            flag_protocol = next();
+        } else if (arg == "--topic" || arg == "--topics") {
+            // 可重复传入，按逗号拼接成 run_client 期望的 topics_csv
+            const std::string v = next();
+            if (!flag_topics.empty()) flag_topics += ",";
+            flag_topics += v;
+        } else if (arg == "--expect") {
+            flag_expect = std::atoi(next().c_str());
+        } else if (arg == "--timeout") {
+            flag_timeout = std::atof(next().c_str());
+        } else if (arg == "--selftest") {
+            // ⚠️ 未实现：run_tests.py 的 ws_sub 套件期望"内嵌服务端 + 同进程
+            // 客户端"自检，本文件目前只有跨进程的 --serve-* 服务端与 run_client。
+            // 需要先起一个后台线程跑 run_prefix_server，再本线程跑 run_client。
+            std::printf("[sub-test] FAIL: --selftest not implemented yet\n");
+            return 2;
         } else {
             positional.push_back(arg);
         }
     }
 
-    if (positional.size() < 4) {
+    std::string url, protocol_arg, topics_arg;
+    int expected = 0;
+    double timeout_s = 15.0;
+    const bool have_flags = !flag_url.empty() && !flag_protocol.empty() &&
+                            !flag_topics.empty() && flag_expect >= 0;
+    if (have_flags) {
+        url = flag_url;
+        protocol_arg = flag_protocol;
+        topics_arg = flag_topics;
+        expected = flag_expect;
+        if (flag_timeout > 0) timeout_s = flag_timeout;
+    } else if (positional.size() >= 4) {
+        url = positional[0];
+        protocol_arg = positional[1];
+        topics_arg = positional[2];
+        expected = std::atoi(positional[3].c_str());
+        if (positional.size() > 4) timeout_s = std::atof(positional[4].c_str());
+    } else {
         std::printf(
             "usage:\n"
             "  %s <url> <foxglove|raw|rawprefix> <topics_csv> <expected> "
             "[timeout_s] [--tls-insecure] [--reconnect]\n"
+            "  %s --url <url> --protocol <foxglove|raw|rawprefix> "
+            "--topic <t> [--topic <t2>] --expect <n> [--timeout <s>] "
+            "[--tls-insecure] [--reconnect]\n"
             "  %s --serve-prefix          <port> <frames>\n"
             "  %s --serve-tls-prefix      <port> <frames> <cert> <key>\n"
             "  %s --serve-restart-prefix  <port> <frames1> <frames2>\n"
             "  %s --caps\n",
-            argv[0], argv[0], argv[0], argv[0], argv[0]);
+            argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
-    const double timeout_s =
-        positional.size() > 4 ? std::atof(positional[4].c_str()) : 15.0;
-    return run_client(positional[0], positional[1], positional[2],
-                      std::atoi(positional[3].c_str()), timeout_s, tls_insecure,
-                      reconnect);
+    return run_client(url, protocol_arg, topics_arg, expected, timeout_s,
+                      tls_insecure, reconnect);
 }
