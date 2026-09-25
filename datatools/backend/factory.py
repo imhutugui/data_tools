@@ -11,6 +11,7 @@ from typing import Optional
 
 from datatools.backend.base import Backend, BackendConfig
 from datatools.backend.zmq_backend import ZmqBackend
+from datatools.platform_compat import require_platform
 
 _logger = get_logger(__name__)
 
@@ -46,7 +47,16 @@ class BackendFactory:
 
 
 def _create_ecal(config: BackendConfig) -> Backend:
-    """延迟导入 eCAL 后端。"""
+    """延迟导入 eCAL 后端。
+
+    先在平台层拦截：macOS 上直接拒绝并指向 zmq/ws，避免退化成
+    "pip install ecal5" —— eCAL 没有 macOS 构建，那条提示是无解的。
+    """
+    require_platform(
+        "eCAL 后端",
+        blocked=("macos",),
+        hint="请改用 zmq 或 ws 后端",
+    )
     try:
         from datatools.backend.ecal_backend import EcalBackend
         return EcalBackend(config)

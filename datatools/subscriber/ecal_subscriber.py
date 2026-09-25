@@ -30,6 +30,7 @@ import threading
 from typing import Callable, Dict, List, Optional
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
+from datatools.platform_compat import describe_platform, require_platform
 
 _logger = get_logger(__name__)
 
@@ -81,6 +82,12 @@ class EcalSubBackend(SubBackend):
     def start(self) -> None:
         if self._started:
             return
+        # 与发布端对称：macOS 上显式拒绝，而不是等 import 失败。
+        require_platform(
+            "eCAL 订阅端",
+            blocked=("macos",),
+            hint="请改用 zmq 或 ws 订阅端",
+        )
         try:
             ecal = _import_ecal_core()
         except ImportError:
@@ -97,8 +104,9 @@ class EcalSubBackend(SubBackend):
         self._started = True
         self._running = True
         _logger.info(
-            "[ecal-sub] eCAL sub started (process=%s)",
+            "[ecal-sub] eCAL sub started (process=%s, %s)",
             self._config.ecal_process_name,
+            describe_platform(),
         )
 
     def stop(self) -> None:

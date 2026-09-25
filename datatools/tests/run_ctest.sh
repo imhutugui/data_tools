@@ -107,6 +107,12 @@ if ! "$PYTHON" "$HERE/test_rosbag2_source.py"; then
 fi
 
 echo ""
+echo "===== datatools py suite: platform_compat ====="
+if ! "$PYTHON" "$HERE/test_platform_compat.py"; then
+    FAILED="$FAILED platform_compat"
+fi
+
+echo ""
 echo "===== datatools py suite: lpp_log ====="
 if ! "$PYTHON" "$HERE/test_lpp_log.py"; then
     FAILED="$FAILED lpp_log"

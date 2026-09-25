@@ -22,17 +22,36 @@
 
 | 侧 | 套件 | 状态 |
 |---|---|---|
-| **Python**（`datatools`） | e2e / node / cross / ws / converters / ros1_parser / source_ros1 / rosbag1 / rosbag2 | **9/9 PASS** |
-| **C++**（`datatools_cpp`） | unit / proto / source / ws / ws_sub / ecal / xlang | **7/7 PASS** |
+| **Python**（`datatools`） | e2e / node / cross / ws / converters / ros1_parser / source_ros1 / rosbag1 / rosbag2 / platform_compat / lpp_log | **11/11 PASS**（2026-09-26 在 macOS/arm64 重跑亦 11/11） |
+| **C++**（`datatools_cpp`） | unit / proto / **logging** / source / ws / ws_sub / ecal / xlang | **7/7 PASS**（logging 为 2026-09-26 新增，见 [0.6](#06-统一日志规范-lpp)） |
 | **`tf2_zmq`** | 5 个 `*_test` 二进制（`xmake e2e`） | ⚠️ task 已写，**API 逐个验证过，完整 e2e 未跑通**（详见下） |
 | **`standalone_odometry`** | 无自动化测试 | ⚠️ 见 0.4 |
 
 跑法见 [6.6](#66-自动化测试)。
 
-### 0.3 ⚠️ 平台验证：只有 Windows 验过
+### 0.3 ⚠️ 平台验证：Windows 全通过，macOS 只验了 Python 侧
 
-**这是当前最大的风险敞口。** 项目定位是 Ubuntu/macOS 优先，但三份 `xmake.lua` 与全部测试
-**只在 Windows/MSVC 上实测通过**，Linux 侧一次都没跑过。
+**C++ 侧的 Linux/macOS 验证仍是空白 —— 这是当前最大的风险敞口。**
+项目定位是 Ubuntu/macOS 优先，但三份 `xmake.lua` 与全部 C++ 测试**只在 Windows/MSVC 上实测通过**。
+
+**2026-09-26 macOS（arm64）实况**：
+
+| 侧 | 结果 |
+|---|---|
+| Python（`datatools`） | ✅ **11/11 通过**（首次在非 Windows 平台验证） |
+| C++（`datatools_cpp` / `tf2_zmq` / `standalone_odometry`） | ❌ **未能构建**：见下 |
+
+C++ 侧卡在网络 —— `github.com` 在本机完全不可达（`curl` 返回 000，代理 `127.0.0.1:49812`），
+而 boost / protobuf-cpp / cppzmq 都从 github 拉。`codeload.github.com` 可达，
+但 boost 发布包在 `github.com/.../releases/download/...`，取不到。
+已试：把 `add_requires` 锁到本机缓存里的 boost 1.86.0 / protobuf-cpp 28.1 ——
+xmake 仍因配置 hash 不匹配要求重新下载源码（abseil 也缺 20250127.0），无解。
+**→ 必须在能访问 github 的环境里做 C++ 侧验证。**
+
+> macOS 机器上 xmake **已装但不在 PATH**：`/Users/wenbow/.local/bin/xmake`（v3.0.9），
+> `~/.xmake/profile` 里导出 PATH 的那行被注释掉了。
+> Python 用 `/Users/wenbow/.workbuddy/binaries/python/envs/datatools/bin/python`。
+> 数据集在本机：`/Users/wenbow/ZF0701/ZF0701.mcap`（1.0 GB）+ `ZF0701_0.db3`。
 
 已固化的验证脚本：`tools/verify_linux.sh`（5 个阶段 + vcpkg 污染回潮检查）。
 拿到 Linux 机器后：
@@ -55,7 +74,8 @@ bash tools/verify_linux.sh --skip-odometry  # 跳过最重的 standalone_odometr
 | **C++ MCAP zstd** | ⚠️ **代码写了但从未编译过** | `--zstd` 选项默认关闭。无网机器上装不了 zstd；有网机器上 `xmake f --zstd=y` 后需实跑一次确认 |
 | **rosbag2 `.db3`** | 已支持，有硬限制 | db3 里**没有消息定义文本**，只有 type 名 → `schema_definition` 恒为 `b""`。要真解码得自己按 type 名拿 `.msg` 定义，与 MCAP 内嵌定义是完全不同的用法 |
 | **`standalone_odometry`** | 无自动化测试 | 依赖极重（PCL/Ceres/TBB），且完整 SLAM 端到端需要数据集（如 `E:\dataset` 下的 .mcap），目前没有无人值守的自动化验证 |
-| **本机 Python** | 必须用 `C:/Python314/python.exe` | PATH 上的 `python`（workbuddy 3.13.12）**没装 zmq/websockets/mcap 等依赖**，跑测试会 ModuleNotFoundError |
+| **本机 Python** | Windows 用 `C:/Python314/python.exe`；macOS 用 `/Users/wenbow/.workbuddy/binaries/python/envs/datatools/bin/python` | PATH 上的 `python`（workbuddy 3.13.12）**没装 zmq/websockets/mcap 等依赖**，跑测试会 ModuleNotFoundError。macOS 的 Homebrew python 是 PEP 668 externally-managed，装包会被拒 |
+| **protobuf gencode** | 已重新生成（2026-09-26） | `datatools/proto/ros2_std/**/*_pb2.py` 原来是 protoc 3.8 产物，在 protobuf ≥4 下报 `Descriptors cannot be created directly`，**9 个套件全挂**。已重新生成，**现为 gencode 5.28.1**（runtime 要求 ≥5.28）。**刻意选旧生成器**：本机 protoc 36.2 产的是 7.36.2，会要求 runtime ≥7.36.2，在 Windows 旧环境跑不起来；用 `grpcio-tools==1.68.1` 生成可把下限压到最低。**重生成时必须带 `-I.`**，否则报 "does not reside within any path" |
 | **`.sh` 行尾** | 已修 | 仓库 `core.autocrlf=true`，`.sh` 在 Linux 检出会变 CRLF → `bash: $'\r': command not found`。已加 `.gitattributes` 锁 `*.sh text eol=lf` |
 | **文档时效性** | 部分过时 | 第 3/4/5/7/8 章仍是 2026-07 的内容。最明显的一处：文中多处写 `run_slam_test.py`，而顶层实际只有 **`run_slam_test_v2.py`**。8.x 的指标来自当时的 ZF0701.mcap 全量跑，本轮未重新验证 |
 
@@ -69,6 +89,62 @@ e662491  feat: rosbag2 SQLite(.db3) 容器；C++ MCAP zstd 走可选编译
 b55f75e  feat(tools): 新增 Linux/WSL 侧全量验证脚本
 f9e0d1e  chore: 加 .gitattributes，锁死 .sh 用 LF
 ```
+
+### 0.6 统一日志规范（lpp）
+
+**2026-09-26 引入。** 此前各模块各写各的：`datatools_cpp` 库本体**一行日志都不打**，
+examples/tests 用 `printf`；`tf2_zmq` 在库代码里直接 `std::cerr`；Python 侧 13 个
+`logging.getLogger()` **完全没有配置**（INFO/DEBUG 被静默丢弃，WARNING+ 只有裸消息），
+CLI 又用 `basicConfig` 自建了另一套格式。结果是日志无法过滤、无法按时间定位。
+
+现在统一走 **lpp**（Log++，ETHZ ASL，BSD-3，header-only），来源与兄弟项目
+`~/projects/slam_common` 同一份（那边是 SLAM 侧），**格式逐字符对齐**：
+
+```text
+2026-09-26 01:03:11.007 INFO  [source] 打开 mcap: /data/a.mcap
+2026-09-26 01:03:11.008 ERROR 绑定失败: Address already in use
+```
+
+三件事：**时间戳**（到毫秒）、**级别名宽度对齐**（`INFO ` / `WARN ` 带尾空格）、
+**ERROR/FATAL 走 stderr**（其余 stdout，可 `2>err.log` 单独捞）。
+
+| 文件 | 作用 |
+|---|---|
+| `thirdparty/lpp/log++.h` | 上游副本（含一处去 `static` 改动，见该目录 README） |
+| `thirdparty/lpp/datatools_logging.hpp` | C++ 封装：`#include` 后用 `LOG(I, ...)` / `LOGF(I, "fmt", ...)` |
+| `datatools/lpp_log.py` | Python 侧同格式实现（标准库 logging + Formatter） |
+
+环境变量 **`LPP_LOG_LEVEL`**（`DEBUG|INFO|WARN|ERROR|FATAL`，也认单字母
+`D/I/W/E/F`，大小写不敏感）两侧都读；**未设置时 C++ 不过滤、Python 默认 INFO**
+（差异原因写在各自文件头）。
+
+| 子项目 | 状态 | 说明 |
+|---|---|---|
+| `datatools`（Python） | ✅ 已接入 | 12 个模块改用 `get_logger()`；CLI 的 `basicConfig` 换成 `install()` |
+| `datatools_cpp` | ✅ 已接入 | 113 处 `printf` → `LOGF`；库里 3 处被静默吞掉的异常补了日志 |
+| `tf2_zmq` | ✅ 已接入 | 库内 11 处 `std::cerr` → `LOG(E/W)`，examples 154 处一并改 |
+| `standalone_odometry` | ❌ **不接入** | 深度使用 glog 的 `LOG(INFO)` 流式语法，与 lpp 的 `LOG` 宏按参数个数重载**会打架**；且该子项目在本机（依赖拉不到）无法编译验证。保留 glog。 |
+
+自检：`xmake e2e` 默认先跑 `logging` 套件（`datatools_cpp/tests/test_logging.cpp`，
+26 项）；Python 侧 `datatools/tests/test_lpp_log.py` 已进 `run_ctest.sh`。
+两边都有测试钉住"级别名不漂移"与"`%.1f` 精度不退化"。
+
+新代码怎么写：
+
+```cpp
+#include "datatools_logging.hpp"
+LOG(I, "[ws] 客户端已连接");          // 流式，等同 std::cout 习惯
+LOGF(E, "绑定失败: %s", what.c_str()); // printf 风格（注意 std::string 要 .c_str()）
+```
+
+```python
+from datatools.lpp_log import get_logger
+log = get_logger("zmq")
+log.info("[zmq] 已发布 %d 帧", n)
+```
+
+**CLI 的表格/列表输出不是日志**，继续用 `print()`。判断标准：这条信息是"程序的结果"
+（用户要的数据）还是"程序的状态"（排障用的旁白）。
 
 ---
 

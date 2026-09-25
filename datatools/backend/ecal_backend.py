@@ -12,6 +12,7 @@ import sys
 from typing import Dict, Optional
 
 from datatools.backend.base import Backend, BackendConfig, ChannelId
+from datatools.platform_compat import describe_platform, require_platform
 
 _logger = get_logger(__name__)
 
@@ -47,6 +48,13 @@ class EcalBackend(Backend):
         return "ecal"
 
     def start(self) -> None:
+        # macOS 无 eCAL 官方构建（共享内存 IPC 不可用）—— 显式拒绝，
+        # 不要退化成 "pip install ecal5" 这种在 macOS 上无解的提示。
+        require_platform(
+            "eCAL 发布端",
+            blocked=("macos",),
+            hint="请改用 zmq 或 ws 后端",
+        )
         try:
             self._ecal = _import_ecal_core()
         except ImportError:
@@ -57,9 +65,12 @@ class EcalBackend(Backend):
         ecal.initialize(sys.argv, self._config.ecal_process_name)
         ecal.mon_initialize()
         self._started = True
+        # 版本 + 平台写进日志：Windows/Linux 的 eCAL 版本可能不一致，
+        # 且 eCAL 与它自带的 protobuf 运行时强绑定，出符号错时靠这条日志定位。
         _logger.info(
-            "[ecal] eCAL backend started (process=%s)",
+            "[ecal] eCAL backend started (process=%s, %s)",
             self._config.ecal_process_name,
+            describe_platform(),
         )
 
     def stop(self) -> None:
