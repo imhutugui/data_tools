@@ -6,13 +6,13 @@ datatools.backend.factory — 后端工厂。
 
 from __future__ import annotations
 
-import logging
+from datatools.lpp_log import get_logger
 from typing import Optional
 
 from datatools.backend.base import Backend, BackendConfig
 from datatools.backend.zmq_backend import ZmqBackend
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 
 class BackendFactory:

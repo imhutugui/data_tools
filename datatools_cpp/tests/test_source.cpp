@@ -39,6 +39,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "datatools_logging.hpp"
 
 namespace {
 
@@ -49,13 +50,13 @@ int g_failures = 0;
 
 void check(const std::string& name, bool ok, const std::string& detail = "") {
     if (ok) {
-        std::printf("    OK   %s\n", name.c_str());
+        LOGF(I, "    OK   %s", name.c_str());
         return;
     }
     if (detail.empty()) {
-        std::printf("    FAIL %s\n", name.c_str());
+        LOGF(E, "    FAIL %s", name.c_str());
     } else {
-        std::printf("    FAIL %s  (%s)\n", name.c_str(), detail.c_str());
+        LOGF(E, "    FAIL %s  (%s)", name.c_str(), detail.c_str());
     }
     ++g_failures;
 }
@@ -306,7 +307,7 @@ void write_bag(const std::string& path) {
 int run_builtin() {
     const std::string path = temp_path("datatools_cpp_source_builtin.bag");
     write_bag(path);
-    std::printf("\n[内置合成 bag] %s\n", path.c_str());
+    LOGF(I, "\n[内置合成 bag] %s", path.c_str());
 
     datatools::source::Ros1BagReader reader(path);
     reader.open();
@@ -509,7 +510,7 @@ struct RealOptions {
 
 template <typename Reader>
 int run_real(const std::string& path, const RealOptions& opt, const char* kind) {
-    std::printf("\n[真实文件 · %s] %s\n", kind, path.c_str());
+    LOGF(I, "\n[真实文件 · %s] %s", kind, path.c_str());
     Reader reader(path);
     reader.open();
 
@@ -519,7 +520,7 @@ int run_real(const std::string& path, const RealOptions& opt, const char* kind) 
     std::string first_lidar_topic, first_imu_topic;
 
     for (const auto& t : reader.discover()) {
-        std::printf("    topic=%s type=%s count=%lld definition=%zuB encoding=%s\n",
+        LOGF(I, "    topic=%s type=%s count=%lld definition=%zuB encoding=%s",
                     t.name.c_str(), t.schema_name.c_str(),
                     static_cast<long long>(t.message_count),
                     t.schema_definition.size(), t.schema_encoding.c_str());
@@ -562,11 +563,11 @@ int run_real(const std::string& path, const RealOptions& opt, const char* kind) 
     });
     reader.close();
 
-    std::printf("    iterated: total=%zu lidar=%zu imu=%zu decode_failures=%zu\n", total,
+    LOGF(I, "    iterated: total=%zu lidar=%zu imu=%zu decode_failures=%zu", total,
                 lidar_frames, imu_frames, convert_failures);
-    std::printf("    first lidar frame: topic=%s width(points)=%lld\n",
+    LOGF(I, "    first lidar frame: topic=%s width(points)=%lld",
                 first_lidar_topic.c_str(), static_cast<long long>(first_points));
-    std::printf("    first imu |a| = %.6f (m/s^2 或 g，取决于上游)\n", first_accel);
+    LOGF(I, "    first imu |a| = %.6f (m/s^2 或 g，取决于上游)", first_accel);
 
     check("真实数据: 无解码/转换失败", convert_failures == 0, std::to_string(convert_failures));
     check("真实数据: 至少解出一帧 LiDAR 点云", first_points > 0);
@@ -592,9 +593,9 @@ int run_real(const std::string& path, const RealOptions& opt, const char* kind) 
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::printf("================================================================\n");
-    std::printf("  datatools_cpp source layer test (ROS1 bag / MCAP)\n");
-    std::printf("================================================================\n");
+    LOGF(I, "================================================================");
+    LOGF(I, "  datatools_cpp source layer test (ROS1 bag / MCAP)");
+    LOGF(I, "================================================================");
 
     if (argc <= 1) {
         run_builtin();
@@ -616,8 +617,8 @@ int main(int argc, char** argv) {
             run_builtin();
         } else if (mode == "bag" || mode == "mcap") {
             if (argc < 3) {
-                std::printf("用法: %s %s <file> [--expect-lidar N] [--expect-imu M] "
-                            "[--expect-points P]\n", argv[0], mode.c_str());
+                LOGF(I, "用法: %s %s <file> [--expect-lidar N] [--expect-imu M] "
+                            "[--expect-points P]", argv[0], mode.c_str());
                 return 2;
             }
             try {
@@ -628,20 +629,20 @@ int main(int argc, char** argv) {
                     run_real<datatools::source::McapReader>(file, opt, "MCAP");
                 }
             } catch (const std::exception& e) {
-                std::printf("    FAIL 异常: %s\n", e.what());
+                LOGF(E, "    FAIL 异常: %s", e.what());
                 return 1;
             }
         } else {
-            std::printf("未知子命令: %s\n", mode.c_str());
+            LOGF(I, "未知子命令: %s", mode.c_str());
             return 2;
         }
     }
 
-    std::printf("----------------------------------------------------------------\n");
+    LOGF(I, "----------------------------------------------------------------");
     if (g_failures > 0) {
-        std::printf("FAILED: %d check(s)\n", g_failures);
+        LOGF(E, "FAILED: %d check(s)", g_failures);
         return 1;
     }
-    std::printf("ALL SOURCE LAYER TESTS PASSED\n");
+    LOGF(I, "ALL SOURCE LAYER TESTS PASSED");
     return 0;
 }

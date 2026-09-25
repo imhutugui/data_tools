@@ -42,14 +42,14 @@ rosbag2 在 Foxy / Galactic 时代默认用 SQLite 存储插件，产物是单�
 
 from __future__ import annotations
 
-import logging
+from datatools.lpp_log import get_logger
 import os
 import sqlite3
 from typing import Dict, Iterator, List, Optional, Set
 
 from datatools.source.base import DataSource, RawMessage, TopicInfo
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 # SQLite 文件头，用于容器嗅探（与 rosbag_source._SQLITE_MAGIC 一致）
 DB3_MAGIC = b"SQLite format 3\x00"
@@ -105,7 +105,7 @@ class Ros2BagSource(DataSource):
                 f"不是 rosbag2 SQLite 容器（缺 topics/messages 表）: {self._path} [{e}]"
             ) from e
         self._opened = True
-        _logger.info("Opened rosbag2 db3 %s: %d topics, %d messages",
+        _logger.info("[source] Opened rosbag2 db3 %s: %d topics, %d messages",
                      self._path, len(self._topics), sum(self._counts.values()))
 
     def close(self) -> None:

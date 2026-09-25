@@ -245,6 +245,38 @@ def suite_unit(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 套件 1b: logging — 统一日志 (lpp) 格式自检
+# ---------------------------------------------------------------------------
+
+
+def suite_logging(args) -> int:
+    """统一日志格式自检：时间戳+级别、ERROR 走 stderr、LPP_LOG_LEVEL 过滤。
+
+    不依赖任何后端（与 unit 一样），所以单独成一个套件随时可跑。
+    日志格式错了在编译期看不出来，只有这个套件能兜住。
+    """
+    c = Checker("logging")
+    log("[logging] 统一日志 (lpp) 格式自检")
+
+    bdir = BUILD_ROOT / "logging"
+    opts = ["-m", "release", "--zmq=y", "--examples=n", "--tests=y"]
+    if not (xmake_config(bdir, opts) and xmake_build(bdir, ["datatools_cpp_logging_test"])):
+        c.fail("build datatools_cpp_logging_test")
+        return _finish(c)
+
+    exe = find_binary(bdir, "datatools_cpp_logging_test")
+    if not exe:
+        c.fail("locate datatools_cpp_logging_test")
+        return _finish(c)
+
+    p = run([exe], timeout=300)
+    c.check(p.returncode == 0, "logging_test",
+            f"exit={p.returncode}\n{(p.stdout or '')[-800:]}")
+
+    return _finish(c)
+
+
+# ---------------------------------------------------------------------------
 # 套件 2: proto — 代码生成
 # ---------------------------------------------------------------------------
 
@@ -601,6 +633,7 @@ def suite_xlang(args) -> int:
 SUITES = {
     "unit": (suite_unit, "单元自检（json_lite + proto schema）"),
     "proto": (suite_proto, "proto 代码生成"),
+    "logging": (suite_logging, "统一日志 (lpp) 格式自检（无后端依赖）"),
     "source": (suite_source, "数据源层（ROS1 bag / MCAP + 解码 + 转换）"),
     "ws": (suite_ws, "WebSocket 往返"),
     "ws_sub": (suite_ws_sub, "WebSocket 订阅端"),

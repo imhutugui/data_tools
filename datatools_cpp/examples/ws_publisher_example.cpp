@@ -22,6 +22,7 @@
 
 #include "nav_msgs/msg/Odometry.pb.h"
 #include "sensor_msgs/msg/Imu.pb.h"
+#include "datatools_logging.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -77,7 +78,7 @@ int main(int argc, char* argv[]) {
     const bool raw = protocol_arg == "raw";
     const std::vector<std::string> topics = split_topics(topics_arg);
     if (topics.empty()) {
-        std::printf("[ws-publisher] FAIL: no topics\n");
+        LOGF(E, "[ws-publisher] FAIL: no topics");
         return 1;
     }
 
@@ -88,13 +89,13 @@ int main(int argc, char* argv[]) {
     try {
         pub.start();
     } catch (const std::exception& e) {
-        std::printf("[ws-publisher] FAIL: %s\n", e.what());
+        LOGF(E, "[ws-publisher] FAIL: %s", e.what());
         return 1;
     }
 
-    std::printf("[ws-publisher] listening on ws://0.0.0.0:%u (protocol=%s)\n",
+    LOGF(I, "[ws-publisher] listening on ws://0.0.0.0:%u (protocol=%s)",
                 static_cast<unsigned>(pub.port()), raw ? "raw" : "foxglove");
-    std::printf("[ws-publisher] publishing %d frames/topic to %zu topic(s)\n",
+    LOGF(I, "[ws-publisher] publishing %d frames/topic to %zu topic(s)",
                 count, topics.size());
 
     for (const auto& t : topics) {
@@ -110,8 +111,8 @@ int main(int argc, char* argv[]) {
         const int channel_id =
             odom ? pub.advertise_proto<nav_msgs::msg::pb::Odometry>(t)
                  : pub.advertise_proto<sensor_msgs::msg::pb::Imu>(t);
-        std::printf(
-            "[ws-publisher]   advertised %s → channel %d (schema=%s, FDS %zuB)\n",
+        LOGF(I, 
+            "[ws-publisher]   advertised %s → channel %d (schema=%s, FDS %zuB)",
             t.c_str(), channel_id, schema_name.c_str(), fds_size);
     }
     std::fflush(stdout);
@@ -122,10 +123,10 @@ int main(int argc, char* argv[]) {
     while (pub.client_count() == 0 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    std::printf("[ws-publisher] clients=%zu\n", pub.client_count());
+    LOGF(I, "[ws-publisher] clients=%zu", pub.client_count());
     std::fflush(stdout);
     if (pub.client_count() == 0) {
-        std::printf("[ws-publisher] WARN: no client connected within 15s\n");
+        LOGF(W, "[ws-publisher] WARN: no client connected within 15s");
     }
     // 留一点时间让客户端完成 subscribe 握手
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -159,7 +160,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (i % 20 == 0 || i == count - 1) {
-            std::printf("[ws-publisher] published %d/%d (t=%lldms)\n", i + 1,
+            LOGF(I, "[ws-publisher] published %d/%d (t=%lldms)", i + 1,
                         count, static_cast<long long>(ms_since_start));
             std::fflush(stdout);
         }
@@ -169,20 +170,20 @@ int main(int argc, char* argv[]) {
     // 留时间让客户端收完最后一帧
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-    std::printf("[ws-publisher] DONE published=%zu channels=%zu clients=%zu\n",
+    LOGF(I, "[ws-publisher] DONE published=%zu channels=%zu clients=%zu",
                 pub.published_count(), pub.channel_count(), pub.client_count());
 
     // 连接/慢客户端监控指标
     const auto srv = pub.stats();
-    std::printf(
+    LOGF(I, 
         "[ws-publisher] STATS accepted=%zu closed=%zu drops_total=%zu"
-        " slowest_client=%zu(%zu drops)\n",
+        " slowest_client=%zu(%zu drops)",
         srv.accepted_clients, srv.closed_clients, srv.drops_total,
         srv.slowest_client_id, srv.slowest_client_drops);
     for (const auto& cs : pub.client_stats()) {
-        std::printf(
+        LOGF(I, 
             "[ws-publisher] CLIENT id=%llu remote=%s sent=%zu/%zuB"
-            " queued=%zu maxq=%zu dropped=%zu text=%zu sub=%d\n",
+            " queued=%zu maxq=%zu dropped=%zu text=%zu sub=%d",
             static_cast<unsigned long long>(cs.client_id), cs.remote.c_str(),
             cs.sent_frames, cs.sent_bytes, cs.queued_frames,
             cs.max_queued_frames, cs.dropped_frames, cs.received_text,

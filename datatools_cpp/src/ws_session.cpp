@@ -8,6 +8,8 @@
 
 #include "ws_protocol.hpp"
 
+#include "datatools_logging.hpp"
+
 namespace datatools {
 
 namespace beast = boost::beast;
@@ -137,6 +139,9 @@ void WsSession::handle_text(const std::string& text) {
     try {
         msg = json_lite::Json::parse(text);
     } catch (const std::exception&) {
+        // 此前这里静默 return：客户端发来一段坏 JSON 时，服务端什么都不说，
+        // 订阅就是"莫名其妙没生效"。至少要能看到。
+        LOG(W, "[ws] 丢弃无法解析的文本帧: " << text.size() << " 字节");
         return;
     }
     const size_t before = subscriptions_.size();

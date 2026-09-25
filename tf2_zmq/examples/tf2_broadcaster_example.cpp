@@ -18,6 +18,7 @@
 #include "tf2_zmq/transform_broadcaster.hpp"
 
 #include "geometry_msgs/msg/TransformStamped.pb.h"
+#include "datatools_logging.hpp"
 
 int main()
 {
@@ -26,7 +27,7 @@ int main()
 
   tf2_zmq::TransformBroadcaster broadcaster;
 
-  std::cout << "Broadcasting transforms on tcp://*:5556" << std::endl;
+  LOG(I, "Broadcasting transforms on tcp://*:5556");
 
   double x = 0.0;
   while (true) {
@@ -56,7 +57,7 @@ int main()
 
     broadcaster.sendTransform(transform);
 
-    std::cout << "Published transform: map -> base_link at x=" << x << std::endl;
+    LOG(I, "Published transform: map -> base_link at x=" << x);
 
     x += 0.1;
     std::this_thread::sleep_for(std::chrono::milliseconds(100));

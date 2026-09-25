@@ -26,7 +26,7 @@ datatools.node — ROS 风格的节点封装。
 
 from __future__ import annotations
 
-import logging
+from datatools.lpp_log import get_logger
 import threading
 import time
 from dataclasses import dataclass, field
@@ -38,7 +38,7 @@ from datatools.backend.factory import BackendFactory
 from datatools.subscriber.base import SubConfig
 from datatools.subscriber import create_sub_backend
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 
 # =========================================================================
@@ -135,7 +135,7 @@ class Subscription:
             msg = self._msg_type()
             msg.ParseFromString(payload)
         except Exception as e:
-            _logger.warning("Failed to parse %s into %s: %s",
+            _logger.warning("[node] Failed to parse %s into %s: %s",
                             topic, self._msg_type.__name__ if hasattr(self._msg_type, "__name__") else type(self._msg_type).__name__, e)
             return
         self._count += 1
@@ -169,7 +169,7 @@ class _Timer:
             try:
                 self._callback()
             except Exception as e:
-                _logger.warning("Timer callback error: %s", e)
+                _logger.warning("[node] Timer callback error: %s", e)
             self._fired += 1
             elapsed = time.time() - t0
             sleep_time = max(0.0, self._period - elapsed)
@@ -289,7 +289,7 @@ class Node:
             self._sub_backend.start_thread()
 
         self._started = True
-        _logger.info("Node '%s' started (backend=%s)", self._node_name, self._backend_name)
+        _logger.info("[node] Node '%s' started (backend=%s)", self._node_name, self._backend_name)
 
     def destroy(self) -> None:
         """停止所有资源（等价 rclpy.shutdown + node.destroy）。"""
@@ -310,7 +310,7 @@ class Node:
 
         self._started = False
         self._destroyed = True
-        _logger.info("Node '%s' destroyed", self._node_name)
+        _logger.info("[node] Node '%s' destroyed", self._node_name)
 
     # ------------------------------------------------------------------
     # create_publisher
@@ -334,7 +334,7 @@ class Node:
         channel_id = backend.advertise(topic)
         pub = Publisher(backend, channel_id, topic, msg_type)
         self._publishers.append(pub)
-        _logger.debug("Created publisher for %s (backend=%s)", topic, backend.name)
+        _logger.debug("[node] Created publisher for %s (backend=%s)", topic, backend.name)
         return pub
 
     # ------------------------------------------------------------------
@@ -369,7 +369,7 @@ class Node:
         # 注册底层回调（分发解析后的 proto）
         self._sub_backend.add_callback(handle, lambda t, p: sub._on_raw(t, p))
         self._subscriptions.append(sub)
-        _logger.debug("Created subscription for %s", topic)
+        _logger.debug("[node] Created subscription for %s", topic)
         return sub
 
     # ------------------------------------------------------------------
@@ -417,12 +417,12 @@ class Node:
                 while self._started and not self._destroyed:
                     time.sleep(0.5)
             except KeyboardInterrupt:
-                _logger.info("Interrupted, stopping spin")
+                _logger.info("[node] Interrupted, stopping spin")
                 self.destroy()
         elif self._started and timeout is not None:
             time.sleep(timeout)
         else:
-            _logger.warning("Node not started, spin() is a no-op")
+            _logger.warning("[node] Node not started, spin() is a no-op")
 
     # ------------------------------------------------------------------
     # 便捷属性

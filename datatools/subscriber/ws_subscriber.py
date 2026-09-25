@@ -22,14 +22,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
+from datatools.lpp_log import get_logger
 import struct
 import threading
 from typing import Any, Callable, Dict, List, Optional
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 
 class WsSubBackend(SubBackend):
@@ -99,7 +99,7 @@ class WsSubBackend(SubBackend):
                 f"WS connection to {self._config.ws_url} not established within 10s"
             )
         self._started = True
-        _logger.info("WS sub connected to %s", self._config.ws_url)
+        _logger.info("[ws-sub] WS sub connected to %s", self._config.ws_url)
 
     def stop(self) -> None:
         self._running = False
@@ -119,7 +119,7 @@ class WsSubBackend(SubBackend):
             self._thread.join(timeout=3.0)
             self._thread = None
         self._started = False
-        _logger.info("WS sub stopped")
+        _logger.info("[ws-sub] WS sub stopped")
 
     def _close_ws_coro(self) -> None:
         async def _do_close():
@@ -149,7 +149,7 @@ class WsSubBackend(SubBackend):
             """建立连接并进入接收循环。"""
             import websockets as ws_lib
             self._ws = await ws_lib.connect(self._config.ws_url)
-            _logger.debug("WS connected to %s", self._config.ws_url)
+            _logger.debug("[ws-sub] WS connected to %s", self._config.ws_url)
             self._ready_event.set()
 
             if not self._raw_prefix:
@@ -161,7 +161,7 @@ class WsSubBackend(SubBackend):
                     break
                 await self._on_ws_message(raw)
             self._ws = None
-            _logger.debug("WS recv loop ended (connection closed or stop requested)")
+            _logger.debug("[ws-sub] WS recv loop ended (connection closed or stop requested)")
 
         try:
             # Phase 1: 建立连接 + 初始握手（run_until_complete 在此阻塞直到 ready）
@@ -173,7 +173,7 @@ class WsSubBackend(SubBackend):
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            _logger.warning("WS loop error: %s", e)
+            _logger.warning("[ws-sub] WS loop error: %s", e)
         finally:
             # 取消接收任务（若仍在运行）
             if self._recv_task is not None and not self._recv_task.done():
@@ -219,7 +219,7 @@ class WsSubBackend(SubBackend):
         if payload is None:
             return
         await self._ws.send(json.dumps(payload))
-        _logger.debug("Sent subscribe: %s", payload)
+        _logger.debug("[ws-sub] Sent subscribe: %s", payload)
 
     async def _on_ws_message(self, raw: Any) -> None:
         """处理单条 WS 消息（JSON 或 binary）。"""
@@ -236,7 +236,7 @@ class WsSubBackend(SubBackend):
                 # 真正的 foxglove-websocket 会带 supportedEncodings；
                 # 本项目 raw 回退实现只发 {"type":"serverInfo","name","time"}。
                 self._foxglove_server = "supportedEncodings" in msg
-                _logger.debug("Received serverInfo: %s (foxglove=%s)",
+                _logger.debug("[ws-sub] Received serverInfo: %s (foxglove=%s)",
                               msg.get("name", ""), self._foxglove_server)
             elif op == "advertise":
                 # foxglove: {"channels":[{id,topic,...},...]}；raw: {"id","channel":{...}}
@@ -251,14 +251,14 @@ class WsSubBackend(SubBackend):
                     if cid is None or not topic:
                         continue
                     self._topic_by_channel[str(cid)] = topic
-                    _logger.debug("Advertised channel %s → %s", cid, topic)
+                    _logger.debug("[ws-sub] Advertised channel %s → %s", cid, topic)
                 # 收到 advertise 后补发 subscribe
                 if self._handles and not self._raw_prefix:
                     payload = self._subscribe_payload()
                     if payload is not None:
                         try:
                             await self._ws.send(json.dumps(payload))
-                            _logger.debug("Re-sent subscribe: %s", payload)
+                            _logger.debug("[ws-sub] Re-sent subscribe: %s", payload)
                         except Exception:
                             pass
 
@@ -330,7 +330,7 @@ class WsSubBackend(SubBackend):
         # 在 Foxglove 模式下，channel id 在 server advertise 后才分配；
         # 这里先用 topic 占位，_topic_by_channel 会在 receive advertise 后填充。
         self._handles[h] = topic
-        _logger.debug("Subscribed to WS topic %s → handle %d", topic, self._counter)
+        _logger.debug("[ws-sub] Subscribed to WS topic %s → handle %d", topic, self._counter)
         return h
 
     def add_callback(self, handle: SubscriptionHandle, cb: Callable[[str, bytes], None]) -> None:
@@ -344,7 +344,7 @@ class WsSubBackend(SubBackend):
 
     def start_thread(self) -> None:
         """WS 连接已在 start() 时建立，后台接收循环已运行；此方法为接口对齐。"""
-        _logger.debug("WS sub recv already running (established in start())")
+        _logger.debug("[ws-sub] WS sub recv already running (established in start())")
 
     def _dispatch(self, topic: str, payload: bytes) -> None:
         with self._lock:
@@ -353,7 +353,7 @@ class WsSubBackend(SubBackend):
             try:
                 cb(topic, payload)
             except Exception as e:
-                _logger.warning("WS callback error on %s: %s", topic, e)
+                _logger.warning("[ws-sub] WS callback error on %s: %s", topic, e)
 
     def is_healthy(self) -> bool:
         return self._started and self._ws is not None

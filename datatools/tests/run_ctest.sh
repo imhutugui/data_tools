@@ -106,6 +106,12 @@ if ! "$PYTHON" "$HERE/test_rosbag2_source.py"; then
     FAILED="$FAILED rosbag2"
 fi
 
+echo ""
+echo "===== datatools py suite: lpp_log ====="
+if ! "$PYTHON" "$HERE/test_lpp_log.py"; then
+    FAILED="$FAILED lpp_log"
+fi
+
 if [ -n "$FAILED" ]; then
     echo ""
     echo "FAIL datatools_py: failed suites:$FAILED"

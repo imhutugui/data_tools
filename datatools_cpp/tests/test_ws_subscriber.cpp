@@ -31,6 +31,7 @@
 
 #include "nav_msgs/msg/Odometry.pb.h"
 #include "sensor_msgs/msg/Imu.pb.h"
+#include "datatools_logging.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -147,7 +148,7 @@ int run_prefix_server(uint16_t port, int frames, int frames2, bool tls,
             tls_ctx.use_private_key_file(key, net::ssl::context::pem);
         }
 #endif
-        std::printf("[prefix-server] listening on %u (tls=%d)\n",
+        LOGF(I, "[prefix-server] listening on %u (tls=%d)",
                     static_cast<unsigned>(port), tls ? 1 : 0);
         std::fflush(stdout);
         if (listening) {
@@ -168,7 +169,7 @@ int run_prefix_server(uint16_t port, int frames, int frames2, bool tls,
                     std::move(socket), tls_ctx);
                 ws.next_layer().handshake(net::ssl::stream_base::server);
                 ws.accept();
-                std::printf("[prefix-server] session %d: TLS client connected\n",
+                LOGF(I, "[prefix-server] session %d: TLS client connected",
                             s + 1);
                 std::fflush(stdout);
                 send_prefix_frames(ws, offset, count);
@@ -178,13 +179,13 @@ int run_prefix_server(uint16_t port, int frames, int frames2, bool tls,
 #else
                 (void)cert;
                 (void)key;
-                std::printf("[prefix-server] FAIL: TLS not compiled in\n");
+                LOGF(E, "[prefix-server] FAIL: TLS not compiled in");
                 return 1;
 #endif
             } else {
                 websocket::stream<tcp::socket> ws(std::move(socket));
                 ws.accept();
-                std::printf("[prefix-server] session %d: client connected\n",
+                LOGF(I, "[prefix-server] session %d: client connected",
                             s + 1);
                 std::fflush(stdout);
                 send_prefix_frames(ws, offset, count);
@@ -200,10 +201,10 @@ int run_prefix_server(uint16_t port, int frames, int frames2, bool tls,
             }
         }
 
-        std::printf("[prefix-server] DONE sent=%d\n", offset);
+        LOGF(I, "[prefix-server] DONE sent=%d", offset);
         return 0;
     } catch (const std::exception& e) {
-        std::printf("[prefix-server] FAIL: %s\n", e.what());
+        LOGF(E, "[prefix-server] FAIL: %s", e.what());
         return 1;
     }
 }
@@ -216,13 +217,13 @@ int run_client(const std::string& url, const std::string& protocol_arg,
                bool tls_insecure, bool reconnect) {
     datatools::WsSubProtocol protocol = datatools::WsSubProtocol::Foxglove;
     if (!parse_protocol(protocol_arg, protocol)) {
-        std::printf("[sub-test] FAIL: unknown protocol '%s'\n",
+        LOGF(E, "[sub-test] FAIL: unknown protocol '%s'",
                     protocol_arg.c_str());
         return 1;
     }
     const std::vector<std::string> topics = split_topics(topics_arg);
     if (topics.empty()) {
-        std::printf("[sub-test] FAIL: no topics\n");
+        LOGF(E, "[sub-test] FAIL: no topics");
         return 1;
     }
     const bool has_ts = protocol != datatools::WsSubProtocol::RawPrefix;
@@ -307,19 +308,19 @@ int run_client(const std::string& url, const std::string& protocol_arg,
         valid.fetch_add(1);
     });
 
-    std::printf(
+    LOGF(I, 
         "[sub-test] connecting %s (protocol=%s, topics=%zu, tls_insecure=%d, "
-        "reconnect=%d)\n",
+        "reconnect=%d)",
         url.c_str(), protocol_arg.c_str(), topics.size(), tls_insecure ? 1 : 0,
         reconnect ? 1 : 0);
     std::fflush(stdout);
     try {
         sub.start();
     } catch (const std::exception& e) {
-        std::printf("[sub-test] FAIL: %s\n", e.what());
+        LOGF(E, "[sub-test] FAIL: %s", e.what());
         return 1;
     }
-    std::printf("[sub-test] connected channels=%zu\n", sub.channel_count());
+    LOGF(I, "[sub-test] connected channels=%zu", sub.channel_count());
     std::fflush(stdout);
 
     // 收满 expected 或超时后停止（不在回调里 stop，避免依赖该行为）
@@ -346,10 +347,10 @@ int run_client(const std::string& url, const std::string& protocol_arg,
 
     const size_t malformed = sub.malformed_count();
     const size_t unknown = sub.unknown_channel_count();
-    std::printf(
+    LOGF(I, 
         "[sub-test] RESULT received=%d/%d invalid=%d wrong_topic=%d malformed=%zu "
         "unknown_channel=%zu lib_received=%zu channels=%zu topics=%zu connects=%zu "
-        "protocol=%s\n",
+        "protocol=%s",
         valid.load(), expected, invalid.load(), wrong_topic.load(), malformed,
         unknown, sub.received_count(), sub.channel_count(), stats.size(),
         sub.connect_count(), protocol_arg.c_str());
@@ -357,7 +358,7 @@ int run_client(const std::string& url, const std::string& protocol_arg,
     bool ok = true;
     for (const auto& kv : stats) {
         const TopicStats& st = kv.second;
-        std::printf("[sub-test] TOPIC %s n=%lld disc=%d ts_mono=%d last_ts=%lld\n",
+        LOGF(I, "[sub-test] TOPIC %s n=%lld disc=%d ts_mono=%d last_ts=%lld",
                     kv.first.c_str(), st.count, st.discontinuity ? 1 : 0,
                     st.ts_monotonic ? 1 : 0, st.last_ts);
         if (st.discontinuity || !st.ts_monotonic) {
@@ -367,26 +368,26 @@ int run_client(const std::string& url, const std::string& protocol_arg,
 
     if (invalid.load() > 0 || malformed > 0 || wrong_topic.load() > 0 ||
         unknown > 0) {
-        std::printf("[sub-test] FAIL: %d invalid / %zu malformed / %d wrong_topic "
-                    "/ %zu unknown channel\n",
+        LOGF(E, "[sub-test] FAIL: %d invalid / %zu malformed / %d wrong_topic "
+                    "/ %zu unknown channel",
                     invalid.load(), malformed, wrong_topic.load(), unknown);
         return 1;
     }
     if (valid.load() < expected) {
-        std::printf("[sub-test] FAIL: only %d/%d frames received\n", valid.load(),
+        LOGF(E, "[sub-test] FAIL: only %d/%d frames received", valid.load(),
                     expected);
         return 1;
     }
     if (static_cast<size_t>(valid.load()) != sub.received_count()) {
-        std::printf("[sub-test] FAIL: library counter mismatch (%d vs %zu)\n",
+        LOGF(E, "[sub-test] FAIL: library counter mismatch (%d vs %zu)",
                     valid.load(), sub.received_count());
         return 1;
     }
     if (!ok) {
-        std::printf("[sub-test] FAIL: per-topic validation failed\n");
+        LOGF(E, "[sub-test] FAIL: per-topic validation failed");
         return 1;
     }
-    std::printf("[sub-test] PASS\n");
+    LOGF(I, "[sub-test] PASS");
     return 0;
 }
 
@@ -412,8 +413,8 @@ int run_selftest(const std::string& protocol_arg, const std::string& topics_arg,
     // 内嵌服务端只会发 1B 前缀流，跟 foxglove/raw 的帧格式不兼容。
     // 不拦住的话会拿到一个"协议不匹配"的假失败，很难定位。
     if (protocol_arg != "rawprefix") {
-        std::printf(
-            "[sub-test] FAIL: --selftest supports only rawprefix, got '%s'\n",
+        LOGF(E, 
+            "[sub-test] FAIL: --selftest supports only rawprefix, got '%s'",
             protocol_arg.c_str());
         return 2;
     }
@@ -432,14 +433,14 @@ int run_selftest(const std::string& protocol_arg, const std::string& topics_arg,
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     if (!listening->load()) {
-        std::printf("[sub-test] FAIL: inline server did not start within 5s\n");
+        LOGF(E, "[sub-test] FAIL: inline server did not start within 5s");
         return 1;
     }
 
     char url[64];
     std::snprintf(url, sizeof(url), "ws://127.0.0.1:%u",
                   static_cast<unsigned>(port));
-    std::printf("[sub-test] selftest: inline server on %s, expect %d frames\n",
+    LOGF(I, "[sub-test] selftest: inline server on %s, expect %d frames",
                 url, frames);
     std::fflush(stdout);
     return run_client(url, protocol_arg, topics_arg, frames, timeout_s,
@@ -451,9 +452,9 @@ int run_selftest(const std::string& protocol_arg, const std::string& topics_arg,
 int main(int argc, char* argv[]) {
     if (argc >= 2 && std::string(argv[1]) == "--caps") {
 #ifdef DATATOOLS_CPP_HAS_TLS
-        std::printf("tls=1\n");
+        LOGF(I, "tls=1");
 #else
-        std::printf("tls=0\n");
+        LOGF(I, "tls=0");
 #endif
         return 0;
     }
@@ -549,7 +550,7 @@ int main(int argc, char* argv[]) {
         expected = std::atoi(positional[3].c_str());
         if (positional.size() > 4) timeout_s = std::atof(positional[4].c_str());
     } else {
-        std::printf(
+        LOGF(I, 
             "usage:\n"
             "  %s <url> <foxglove|raw|rawprefix> <topics_csv> <expected> "
             "[timeout_s] [--tls-insecure] [--reconnect]\n"
@@ -560,7 +561,7 @@ int main(int argc, char* argv[]) {
             "  %s --serve-tls-prefix      <port> <frames> <cert> <key>\n"
             "  %s --serve-restart-prefix  <port> <frames1> <frames2>\n"
             "  %s --selftest --protocol rawprefix [--topic <t>] [--expect <n>]\n"
-            "  %s --caps\n",
+            "  %s --caps",
             argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }

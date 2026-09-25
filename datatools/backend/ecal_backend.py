@@ -7,13 +7,13 @@ datatools.backend.ecal_backend — eCAL 5 发布端。
 
 from __future__ import annotations
 
-import logging
+from datatools.lpp_log import get_logger
 import sys
 from typing import Dict, Optional
 
 from datatools.backend.base import Backend, BackendConfig, ChannelId
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 
 def _import_ecal_core():
@@ -57,7 +57,10 @@ class EcalBackend(Backend):
         ecal.initialize(sys.argv, self._config.ecal_process_name)
         ecal.mon_initialize()
         self._started = True
-        _logger.info("eCAL backend started (process=%s)", self._config.ecal_process_name)
+        _logger.info(
+            "[ecal] eCAL backend started (process=%s)",
+            self._config.ecal_process_name,
+        )
 
     def stop(self) -> None:
         for pub in self._publishers.values():
@@ -74,7 +77,7 @@ class EcalBackend(Backend):
                 pass
         self._started = False
         self._ecal = None
-        _logger.info("eCAL backend stopped")
+        _logger.info("[ecal] eCAL backend stopped")
 
     def advertise(self, topic: str, schema_desc: str = "") -> ChannelId:
         if self._ecal is None:
@@ -84,7 +87,7 @@ class EcalBackend(Backend):
         self._counter += 1
         self._publishers[self._counter] = pub
         self._topics[self._counter] = topic
-        _logger.debug("Advertised eCAL topic %s", ecal_topic)
+        _logger.debug("[ecal] Advertised eCAL topic %s", ecal_topic)
         return ChannelId(self._counter)
 
     def publish(self, channel_id: ChannelId, payload: bytes, timestamp_ns: int) -> None:

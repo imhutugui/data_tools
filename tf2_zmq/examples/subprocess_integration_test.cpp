@@ -33,8 +33,8 @@
 
 int main()
 {
-    std::printf("[subprocess_integration] SKIP: POSIX-only test "
-                "(fork/exec/waitpid/sigaction)\n");
+    LOGF(I, "[subprocess_integration] SKIP: POSIX-only test "
+                "(fork/exec/waitpid/sigaction)");
     return 77;
 }
 
@@ -43,6 +43,7 @@ int main()
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "datatools_logging.hpp"
 
 // Paths to example executables (relative to build/ directory root)
 static const char * BROADCASTER = "./examples/tf2_broadcaster_example";
@@ -84,18 +85,18 @@ int main()
 
   auto check = [&](bool condition, const std::string & name) {
     if (condition) {
-      std::cout << "  PASS: " << name << std::endl;
+      LOG(I, "  PASS: " << name);
       passed++;
     } else {
-      std::cout << "  FAIL: " << name << std::endl;
+      LOG(E, "  FAIL: " << name);
       failed++;
     }
   };
 
-  std::cout << "\n============================================" << std::endl;
-  std::cout << "Subprocess ZMQ Integration Test" << std::endl;
-  std::cout << "(fork+exec: separate OS processes)" << std::endl;
-  std::cout << "============================================" << std::endl;
+  LOG(I, "============================================");
+  LOG(I, "Subprocess ZMQ Integration Test");
+  LOG(I, "(fork+exec: separate OS processes)");
+  LOG(I, "============================================");
 
   // Verify executables exist before trying to launch them
   check(executableExists(BROADCASTER),
@@ -104,19 +105,19 @@ int main()
         std::string("Listener executable exists: ") + LISTENER);
 
   if (!executableExists(BROADCASTER) || !executableExists(LISTENER)) {
-    std::cerr << "\nERROR: Missing executables. Build the project first." << std::endl;
-    std::cerr << "  cd build && make -j$(nproc)" << std::endl;
+    LOG(E, "\nERROR: Missing executables. Build the project first.");
+    LOG(E, "  cd build && make -j$(nproc)");
     return 1;
   }
 
   // ==============================================================
   // Launch broadcaster as a separate process
   // ==============================================================
-  std::cout << "\n--- Launching broadcaster process ---" << std::endl;
+  LOG(I, "--- Launching broadcaster process ---");
 
   pid_t broadcaster_pid = fork();
   if (broadcaster_pid == -1) {
-    std::cerr << "FATAL: fork() failed for broadcaster" << std::endl;
+    LOG(E, "FATAL: fork() failed for broadcaster");
     return 1;
   }
 
@@ -130,12 +131,12 @@ int main()
     execlp(BROADCASTER, BROADCASTER, static_cast<char *>(nullptr));
 
     // If exec returns, it failed
-    std::cerr << "FATAL: Failed to exec broadcaster: " << strerror(errno) << std::endl;
+    LOG(E, "FATAL: Failed to exec broadcaster: " << strerror(errno));
     _exit(1);
   }
 
-  std::cout << "  Broadcaster PID: " << broadcaster_pid << std::endl;
-  std::cout << "  Waiting for broadcaster to bind ZMQ socket..." << std::endl;
+  LOG(I, "  Broadcaster PID: " << broadcaster_pid);
+  LOG(I, "  Waiting for broadcaster to bind ZMQ socket...");
 
   // Give the broadcaster time to bind its PUB socket before starting listener
   // (child sleeps 200ms then execs; parent gives 500ms total)
@@ -146,25 +147,24 @@ int main()
     int bcast_status = 0;
     pid_t bcast_result = waitpid(broadcaster_pid, &bcast_status, WNOHANG);
     if (bcast_result == broadcaster_pid) {
-      std::cerr << "ERROR: Broadcaster process exited prematurely (status="
-                << bcast_status << ")" << std::endl;
+      LOG(E, "ERROR: Broadcaster process exited prematurely (status=" << bcast_status << ")");
       // The listener hasn't been launched yet, no cleanup needed for it
       kill(broadcaster_pid, SIGKILL);
       waitpid(broadcaster_pid, nullptr, 0);
       return 1;
     }
-    std::cout << "  Broadcaster process is alive" << std::endl;
+    LOG(I, "  Broadcaster process is alive");
   }
 
   // ==============================================================
   // Launch listener as a separate process with stdout captured
   // ==============================================================
-  std::cout << "\n--- Launching listener process ---" << std::endl;
+  LOG(I, "--- Launching listener process ---");
 
   // Create a pipe to capture listener's stdout
   int listener_stdout[2];
   if (pipe(listener_stdout) == -1) {
-    std::cerr << "FATAL: pipe() failed" << std::endl;
+    LOG(E, "FATAL: pipe() failed");
     kill(broadcaster_pid, SIGTERM);
     waitpid(broadcaster_pid, nullptr, 0);
     return 1;
@@ -172,7 +172,7 @@ int main()
 
   pid_t listener_pid = fork();
   if (listener_pid == -1) {
-    std::cerr << "FATAL: fork() failed for listener" << std::endl;
+    LOG(E, "FATAL: fork() failed for listener");
     close(listener_stdout[0]);
     close(listener_stdout[1]);
     kill(broadcaster_pid, SIGTERM);
@@ -192,13 +192,12 @@ int main()
     execlp(LISTENER, LISTENER, static_cast<char *>(nullptr));
 
     // If exec returns, it failed
-    std::cerr << "FATAL: Failed to exec listener: " << strerror(errno) << std::endl;
+    LOG(E, "FATAL: Failed to exec listener: " << strerror(errno));
     _exit(1);
   }
 
-  std::cout << "  Listener PID: " << listener_pid << std::endl;
-  std::cout << "  Waiting up to " << LISTENER_TIMEOUT_SEC
-            << "s for listener to finish..." << std::endl;
+  LOG(I, "  Listener PID: " << listener_pid);
+  LOG(I, "  Waiting up to " << LISTENER_TIMEOUT_SEC << "s for listener to finish...");
 
   // ---- PARENT PROCESS ----
   // Close write end of pipe (only children should write)
@@ -222,7 +221,7 @@ int main()
 
   bool listener_timed_out = false;
   if (wait_result == -1 && timeout_expired) {
-    std::cout << "  Listener timed out after " << LISTENER_TIMEOUT_SEC << "s" << std::endl;
+    LOG(I, "  Listener timed out after " << LISTENER_TIMEOUT_SEC << "s");
     listener_timed_out = true;
     kill(listener_pid, SIGTERM);
     // Give it a moment, then force kill
@@ -239,24 +238,24 @@ int main()
   // ==============================================================
   // Clean up: kill broadcaster (it runs forever)
   // ==============================================================
-  std::cout << "\n--- Cleaning up ---" << std::endl;
-  std::cout << "  Killing broadcaster (PID " << broadcaster_pid << ")..." << std::endl;
+  LOG(I, "--- Cleaning up ---");
+  LOG(I, "  Killing broadcaster (PID " << broadcaster_pid << ")...");
   kill(broadcaster_pid, SIGTERM);
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   kill(broadcaster_pid, SIGKILL);
   waitpid(broadcaster_pid, nullptr, 0);
-  std::cout << "  Broadcaster terminated." << std::endl;
+  LOG(I, "  Broadcaster terminated.");
 
   // ==============================================================
   // Verify listener output
   // ==============================================================
-  std::cout << "\n--- Listener Output ---" << std::endl;
-  std::cout << listener_output << std::endl;
-  std::cout << "--- End Listener Output ---" << std::endl;
+  LOG(I, "--- Listener Output ---");
+  LOG(I, listener_output);
+  LOG(I, "--- End Listener Output ---");
 
-  std::cout << "\n--------------------------------------------" << std::endl;
-  std::cout << "Test Results" << std::endl;
-  std::cout << "--------------------------------------------" << std::endl;
+  LOG(I, "--------------------------------------------");
+  LOG(I, "Test Results");
+  LOG(I, "--------------------------------------------");
 
   // Test 1: Listener should have exited normally (not timed out)
   check(!listener_timed_out,
@@ -297,7 +296,7 @@ int main()
       size_t line_end = listener_output.find('\n', pos);
       if (line_end == std::string::npos) line_end = listener_output.length();
       std::string line = listener_output.substr(line_start, line_end - line_start);
-      std::cout << "  [debug] Translation line: \"" << line << "\"" << std::endl;
+      LOG(I, "  [debug] Translation line: \"" << line << "\"");
 
       // Find the first number in the line (skip leading whitespace \n and spaces)
       size_t colon_pos = line.find(':');
@@ -308,7 +307,7 @@ int main()
         if (num_end == std::string::npos) num_end = line.length();
         std::string x_str = line.substr(num_start, num_end - num_start);
         double x_val = std::stod(x_str);
-        std::cout << "  [debug] x value: " << x_val << std::endl;
+        LOG(I, "  [debug] x value: " << x_val);
         // The lookupTransform returns the inverse, so x can be negative.
         // Check that the absolute value is non-zero (i.e., transform was updated).
         found_positive_x = (std::abs(x_val) > 0.001);
@@ -326,10 +325,9 @@ int main()
   // ==============================================================
   // Summary
   // ==============================================================
-  std::cout << "\n============================================" << std::endl;
-  std::cout << "Subprocess Integration Test Results: "
-            << passed << " passed, " << failed << " failed" << std::endl;
-  std::cout << "============================================" << std::endl;
+  LOG(I, "============================================");
+  LOG(I, "Subprocess Integration Test Results: " << passed << " passed, " << failed << " failed");
+  LOG(I, "============================================");
 
   return failed > 0 ? 1 : 0;
 }

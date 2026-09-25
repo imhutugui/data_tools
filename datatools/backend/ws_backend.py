@@ -12,13 +12,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import logging
+from datatools.lpp_log import get_logger
 import struct
 from typing import Any, Dict, Optional
 
 from datatools.backend.base import Backend, BackendConfig, ChannelId
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 
 class WsBackend(Backend):
@@ -88,7 +88,7 @@ class WsBackend(Backend):
             raise RuntimeError("foxglove-websocket server failed to start")
 
         self._started = True
-        _logger.info("WS backend started (foxglove-websocket) on %s:%d",
+        _logger.info("[ws] WS backend started (foxglove-websocket) on %s:%d",
                      self._config.ws_host, self._config.ws_port)
 
     def _run_foxglove_loop(self) -> None:
@@ -122,7 +122,7 @@ class WsBackend(Backend):
             keepalive.cancel()
             loop.close()
         except Exception as e:
-            _logger.warning("WS foxglove loop error: %s", e)
+            _logger.warning("[ws] WS foxglove loop error: %s", e)
         finally:
             self._fgl_loop = None
 
@@ -136,7 +136,7 @@ class WsBackend(Backend):
     def _fgl_submit(self, coro):
         """把协程调度到 foxglove 后台 loop，不阻塞（fire-and-forget）。"""
         if self._fgl_loop is None:
-            _logger.warning("foxglove loop not running; msg dropped")
+            _logger.warning("[ws] foxglove loop not running; msg dropped")
             return
         try:
             fut = asyncio.run_coroutine_threadsafe(coro, self._fgl_loop)
@@ -168,7 +168,7 @@ class WsBackend(Backend):
             time.sleep(0.1)
 
         self._started = True
-        _logger.info("WS backend started (raw websockets) on %s:%d",
+        _logger.info("[ws] WS backend started (raw websockets) on %s:%d",
                      self._config.ws_host, self._config.ws_port)
 
     def _run_ws_loop(self) -> None:
@@ -205,14 +205,14 @@ class WsBackend(Backend):
             keepalive_task.cancel()
             loop.close()
         except Exception as e:
-            _logger.warning("WS raw loop error: %s", e)
+            _logger.warning("[ws] WS raw loop error: %s", e)
 
     async def _ws_handler(self, websocket, path=None) -> None:
         """Foxglove 协议 v1 处理器。"""
         client_id = id(websocket)
         self._ws_clients.add(client_id)
         self._ws_connections[client_id] = websocket
-        _logger.debug("WS client connected: %s (%d clients)",
+        _logger.debug("[ws] WS client connected: %s (%d clients)",
                       websocket.remote_address, len(self._ws_clients))
         try:
             # 发送 serverInfo
@@ -244,7 +244,7 @@ class WsBackend(Backend):
         finally:
             self._ws_clients.discard(client_id)
             self._ws_connections.pop(client_id, None)
-            _logger.debug("WS client disconnected: %s (%d clients)",
+            _logger.debug("[ws] WS client disconnected: %s (%d clients)",
                           websocket.remote_address, len(self._ws_clients))
 
     async def _handle_ws_message(self, msg: dict) -> None:
@@ -258,7 +258,7 @@ class WsBackend(Backend):
                     continue
                 ch = self._ws_channels.get(channel_id)
                 if ch:
-                    _logger.debug("Client subscribed to channel %d (%s)", channel_id, ch.get("topic"))
+                    _logger.debug("[ws] Client subscribed to channel %d (%s)", channel_id, ch.get("topic"))
         elif op == "unsubscribe":
             pass
         elif op == "time":
@@ -291,7 +291,7 @@ class WsBackend(Backend):
                 pass
             self._ws_server = None
         self._started = False
-        _logger.info("WS backend stopped")
+        _logger.info("[ws] WS backend stopped")
 
     # ------------------------------------------------------------------
     # advertise / publish
@@ -335,7 +335,7 @@ class WsBackend(Backend):
                 except RuntimeError:
                     pass
 
-        _logger.debug("Advertised WS topic '%s' → channel %d", topic, ch_id)
+        _logger.debug("[ws] Advertised WS topic '%s' → channel %d", topic, ch_id)
         return ch_id
 
     async def _broadcast_advertise(self, ch_id: ChannelId, info: dict) -> None:
@@ -361,7 +361,7 @@ class WsBackend(Backend):
         if self._mode == "foxglove":
             fid = self._foxglove_channel_ids.get(channel_id)
             if fid is None:
-                _logger.warning("Publish to unknown foxglove channel %d", channel_id)
+                _logger.warning("[ws] Publish to unknown foxglove channel %d", channel_id)
                 return
             # send_message 是协程，必须调度到 foxglove 后台 loop 才真正发出去。
             # 同一个 loop 的回调队列严格 FIFO，stop() 的 close 排在最后，
@@ -417,7 +417,7 @@ def _swallow_future_exception(fut) -> None:
     """
     exc = fut.exception()
     if exc is not None:
-        _logger.warning("WS async send failed: %s", exc)
+        _logger.warning("[ws] WS async send failed: %s", exc)
 
 
 def _extract_schema_name(schema_desc: str) -> str:

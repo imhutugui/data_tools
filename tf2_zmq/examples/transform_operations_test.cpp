@@ -22,6 +22,7 @@
 #include "geometry_msgs/msg/Twist.pb.h"
 #include "builtin_interfaces/msg/Time.pb.h"
 #include "builtin_interfaces/msg/Duration.pb.h"
+#include "datatools_logging.hpp"
 
 int main()
 {
@@ -31,10 +32,10 @@ int main()
 
   auto check = [&](bool condition, const std::string & name) {
     if (condition) {
-      std::cout << "  PASS: " << name << std::endl;
+      LOG(I, "  PASS: " << name);
       passed++;
     } else {
-      std::cout << "  FAIL: " << name << std::endl;
+      LOG(E, "  FAIL: " << name);
       failed++;
     }
   };
@@ -77,9 +78,9 @@ int main()
   // ============================================================
   // Test 1: doTransform - Point
   // ============================================================
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 1: doTransform - Point" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 1: doTransform - Point");
+  LOG(I, "========================================");
 
   geometry_msgs::msg::pb::Point point_in;
   point_in.set_x(10.0);
@@ -103,9 +104,9 @@ int main()
   // ============================================================
   // Test 2: doTransform - Vector3 (no translation applied)
   // ============================================================
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 2: doTransform - Vector3 (no translation)" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 2: doTransform - Vector3 (no translation)");
+  LOG(I, "========================================");
 
   geometry_msgs::msg::pb::Vector3 vec_in;
   vec_in.set_x(10.0);
@@ -129,9 +130,9 @@ int main()
   // ============================================================
   // Test 3: doTransform - Quaternion
   // ============================================================
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 3: doTransform - Quaternion" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 3: doTransform - Quaternion");
+  LOG(I, "========================================");
 
   geometry_msgs::msg::pb::Quaternion quat_in;
   quat_in.set_x(0.0);
@@ -155,9 +156,9 @@ int main()
   // ============================================================
   // Test 4: doTransform - Pose
   // ============================================================
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 4: doTransform - Pose" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 4: doTransform - Pose");
+  LOG(I, "========================================");
 
   geometry_msgs::msg::pb::Pose pose_in;
   pose_in.mutable_position()->set_x(10.0);
@@ -181,9 +182,9 @@ int main()
   // ============================================================
   // Test 5: doTransform - Twist
   // ============================================================
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 5: doTransform - Twist" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 5: doTransform - Twist");
+  LOG(I, "========================================");
 
   geometry_msgs::msg::pb::Twist twist_in;
   twist_in.mutable_linear()->set_x(1.0);
@@ -207,9 +208,9 @@ int main()
   // ============================================================
   // Test 6: Stamped<T> datatype
   // ============================================================
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 6: Stamped<T>" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 6: Stamped<T>");
+  LOG(I, "========================================");
 
   tf2_zmq::Stamped<geometry_msgs::msg::pb::Point> stamped_point;
   stamped_point.data_.set_x(5.0);
@@ -228,9 +229,9 @@ int main()
   // ============================================================
   // Test 7: getTimestamp / getFrameId for Stamped<T>
   // ============================================================
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 7: getTimestamp/getFrameId" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 7: getTimestamp/getFrameId");
+  LOG(I, "========================================");
 
   auto ts = tf2_zmq::getTimestamp(stamped_point);
   auto fid = tf2_zmq::getFrameId(stamped_point);
@@ -241,9 +242,9 @@ int main()
   // ============================================================
   // Test 8: toMsg / fromMsg (TimePoint <-> pb::Time)
   // ============================================================
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 8: toMsg/fromMsg Time" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 8: toMsg/fromMsg Time");
+  LOG(I, "========================================");
 
   tf2_zmq::TimePoint original_time = tf2_zmq::timeFromSec(123.456);
   auto pb_time = tf2_zmq::toMsg(original_time);
@@ -257,9 +258,9 @@ int main()
   // ============================================================
   // Test 9: toMsg / fromMsg (Duration)
   // ============================================================
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 9: toMsg/fromMsg Duration" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 9: toMsg/fromMsg Duration");
+  LOG(I, "========================================");
 
   tf2_zmq::Duration original_dur = tf2_zmq::durationFromSec(5.5);
   auto pb_dur = tf2_zmq::toMsg(original_dur);
@@ -273,9 +274,9 @@ int main()
   // ============================================================
   // Test 10: convert (identity copy)
   // ============================================================
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 10: convert (identity copy)" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 10: convert (identity copy)");
+  LOG(I, "========================================");
 
   geometry_msgs::msg::pb::Point p1;
   p1.set_x(1.0);
@@ -289,9 +290,9 @@ int main()
   // ============================================================
   // Test 11: Covariance helpers
   // ============================================================
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 11: Covariance helpers" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 11: Covariance helpers");
+  LOG(I, "========================================");
 
   std::array<double, 36> row_major = {};
   for (int i = 0; i < 36; i++) row_major[i] = static_cast<double>(i);
@@ -305,9 +306,9 @@ int main()
   check(roundtrip_rm[0] == 0.0 && roundtrip_rm[35] == 35.0,
         "covarianceNestedToRowMajor preserves values");
 
-  std::cout << "\n==========================================" << std::endl;
-  std::cout << "Results: " << passed << " passed, " << failed << " failed" << std::endl;
-  std::cout << "==========================================" << std::endl;
+  LOG(I, "==========================================");
+  LOG(I, "Results: " << passed << " passed, " << failed << " failed");
+  LOG(I, "==========================================");
 
   google::protobuf::ShutdownProtobufLibrary();
   return failed > 0 ? 1 : 0;

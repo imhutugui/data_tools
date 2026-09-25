@@ -20,15 +20,16 @@
 #include "tf2_zmq/static_transform_broadcaster.hpp"
 
 #include "geometry_msgs/msg/TransformStamped.pb.h"
+#include "datatools_logging.hpp"
 
 int main()
 {
   GOOGLE_PROTOBUF_VERIFY_VERSION;
 
   // ---- Test 1: BufferCore static transforms (without ZMQ) ----
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 1: Static transforms in BufferCore" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 1: Static transforms in BufferCore");
+  LOG(I, "========================================");
 
   tf2_zmq::BufferCore buffer;
   int passed = 0;
@@ -36,10 +37,10 @@ int main()
 
   auto check = [&](bool condition, const std::string & name) {
     if (condition) {
-      std::cout << "  PASS: " << name << std::endl;
+      LOG(I, "  PASS: " << name);
       passed++;
     } else {
-      std::cout << "  FAIL: " << name << std::endl;
+      LOG(E, "  FAIL: " << name);
       failed++;
     }
   };
@@ -83,7 +84,7 @@ int main()
   }
 
   // Lookup static transform at different times - should work at any time
-  std::cout << "\n--- Static transform available at any time ---" << std::endl;
+  LOG(I, "--- Static transform available at any time ---");
   {
     try {
       auto t1 = buffer.lookupTransform("odom", "map", tf2_zmq::TimePointZero);
@@ -121,9 +122,9 @@ int main()
   }
 
   // ---- Test 2: StaticTransformBroadcaster accumulation ----
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 2: StaticTransformBroadcaster accumulation (no ZMQ)" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 2: StaticTransformBroadcaster accumulation (no ZMQ)");
+  LOG(I, "========================================");
 
   // We can't fully test ZMQ in a unit test, but we can verify the
   // accumulation logic by checking that BufferCore's StaticCache works
@@ -139,9 +140,9 @@ int main()
   }
 
   // ---- Test 3: Overwrite static transform ----
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 3: Overwrite static transform" << std::endl;
-  std::cout << "========================================" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 3: Overwrite static transform");
+  LOG(I, "========================================");
   {
     // Overwrite odom->base_footprint with new z value
     geometry_msgs::msg::pb::TransformStamped ts;
@@ -168,9 +169,9 @@ int main()
   }
 
   // ---- Test 4: Static + Dynamic transform interaction ----
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 4: Static + Dynamic transform interaction" << std::endl;
-  std::cout << "========================================\n" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 4: Static + Dynamic transform interaction");
+  LOG(I, "========================================\n");
 
   // Dynamic transform: base_footprint -> laser at time 100
   {
@@ -208,9 +209,9 @@ int main()
   }
 
   // ---- Test 5: Static transform from non-existent parent should fail ----
-  std::cout << "\n========================================" << std::endl;
-  std::cout << "Test 5: Static parent frame not required to exist at set time" << std::endl;
-  std::cout << "========================================\n" << std::endl;
+  LOG(I, "========================================");
+  LOG(I, "Test 5: Static parent frame not required to exist at set time");
+  LOG(I, "========================================\n");
   {
     geometry_msgs::msg::pb::TransformStamped ts;
     ts.mutable_header()->mutable_stamp()->set_sec(0);
@@ -235,9 +236,9 @@ int main()
     check(!can, "Lookup with non-existent parent fails (no connection between trees)");
   }
 
-  std::cout << "\n==========================================" << std::endl;
-  std::cout << "Static Transform Results: " << passed << " passed, " << failed << " failed" << std::endl;
-  std::cout << "==========================================" << std::endl;
+  LOG(I, "==========================================");
+  LOG(I, "Static Transform Results: " << passed << " passed, " << failed << " failed");
+  LOG(I, "==========================================");
 
   google::protobuf::ShutdownProtobufLibrary();
   return failed > 0 ? 1 : 0;

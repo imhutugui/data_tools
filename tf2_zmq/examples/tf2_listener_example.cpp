@@ -19,6 +19,7 @@
 #include "tf2_zmq/transform_listener.hpp"
 
 #include "geometry_msgs/msg/TransformStamped.pb.h"
+#include "datatools_logging.hpp"
 
 int main()
 {
@@ -27,7 +28,7 @@ int main()
   tf2_zmq::Buffer buffer;
   // Buffer automatically creates a TransformListener in a dedicated thread
 
-  std::cout << "Listening for transforms on tcp://localhost:5556" << std::endl;
+  LOG(I, "Listening for transforms on tcp://localhost:5556");
 
   // Wait a bit for data to arrive
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -38,18 +39,14 @@ int main()
       auto transform = buffer.lookupTransform(
         "base_link", "map", tf2_zmq::TimePointZero);
 
-      std::cout << "Got transform: map -> base_link" << std::endl;
-      std::cout << "  Translation: "
-                << transform.transform().translation().x() << ", "
-                << transform.transform().translation().y() << ", "
-                << transform.transform().translation().z() << std::endl;
-      std::cout << "  Rotation: "
-                << transform.transform().rotation().x() << ", "
-                << transform.transform().rotation().y() << ", "
-                << transform.transform().rotation().z() << ", "
-                << transform.transform().rotation().w() << std::endl;
+      LOG(I, "Got transform: map -> base_link");
+      const auto & t = transform.transform();
+      LOG(I, "  Translation: " << t.translation().x() << ", "
+           << t.translation().y() << ", " << t.translation().z());
+      LOG(I, "  Rotation: " << t.rotation().x() << ", " << t.rotation().y() << ", "
+           << t.rotation().z() << ", " << t.rotation().w());
     } catch (const tf2_zmq::TransformException & ex) {
-      std::cout << "Transform not available yet: " << ex.what() << std::endl;
+      LOG(I, "Transform not available yet: " << ex.what());
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(200));

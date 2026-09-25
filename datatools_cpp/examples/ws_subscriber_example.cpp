@@ -27,6 +27,7 @@
 
 #include "nav_msgs/msg/Odometry.pb.h"
 #include "sensor_msgs/msg/Imu.pb.h"
+#include "datatools_logging.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -84,13 +85,13 @@ public:
     }
 
     int run() {
-        std::printf("[ws-subscriber] connecting ws://%s:%s (protocol=%s, target=%d)\n",
+        LOGF(I, "[ws-subscriber] connecting ws://%s:%s (protocol=%s, target=%d)",
                     host_.c_str(), port_.c_str(), raw_ ? "raw" : "foxglove",
                     target());
         if (!topics_.empty()) {
-            std::printf("[ws-subscriber] topics:");
-            for (const auto& t : topics_) std::printf(" %s", t.c_str());
-            std::printf("\n");
+            LOGF(I, "[ws-subscriber] topics:");
+            for (const auto& t : topics_) LOGF(I, " %s", t.c_str());
+            LOGF(I, "");
         }
         std::fflush(stdout);
 
@@ -114,9 +115,9 @@ private:
     int target() const { return expected_; }
 
     int report() {
-        std::printf("[ws-subscriber] RESULT received=%d/%d invalid=%d wrong_topic=%d "
+        LOGF(I, "[ws-subscriber] RESULT received=%d/%d invalid=%d wrong_topic=%d "
                     "unknown_channel=%d discontinuity=%d ts_nonzero=%d "
-                    "ts_monotonic=%d topics=%zu protocol=%s\n",
+                    "ts_monotonic=%d topics=%zu protocol=%s",
                     total_valid_, target(), total_invalid_, total_wrong_,
                     total_unknown_, saw_discontinuity_ ? 1 : 0,
                     ts_nonzero_ ? 1 : 0, ts_monotonic_ ? 1 : 0, stats_.size(),
@@ -124,44 +125,44 @@ private:
         bool per_topic_ok = true;
         for (const auto& kv : stats_) {
             const TopicStats& st = kv.second;
-            std::printf("[ws-subscriber] TOPIC %s n=%lld disc=%d ts_mono=%d\n",
+            LOGF(I, "[ws-subscriber] TOPIC %s n=%lld disc=%d ts_mono=%d",
                         kv.first.c_str(), st.count, st.discontinuity ? 1 : 0,
                         st.ts_monotonic ? 1 : 0);
             if (st.discontinuity || !st.ts_monotonic) per_topic_ok = false;
         }
         if (failed_) {
-            std::printf("[ws-subscriber] FAIL: connection error\n");
+            LOGF(E, "[ws-subscriber] FAIL: connection error");
             return 1;
         }
         if (timed_out_) {
-            std::printf("[ws-subscriber] FAIL: timed out after %.1fs\n", timeout_s_);
+            LOGF(E, "[ws-subscriber] FAIL: timed out after %.1fs", timeout_s_);
             return 1;
         }
         if (total_invalid_ > 0) {
-            std::printf("[ws-subscriber] FAIL: %d malformed frames\n", total_invalid_);
+            LOGF(E, "[ws-subscriber] FAIL: %d malformed frames", total_invalid_);
             return 1;
         }
         if (total_wrong_ > 0) {
-            std::printf("[ws-subscriber] FAIL: %d frames with unexpected frame_id\n",
+            LOGF(E, "[ws-subscriber] FAIL: %d frames with unexpected frame_id",
                         total_wrong_);
             return 1;
         }
         if (!ts_nonzero_ || !ts_monotonic_) {
-            std::printf("[ws-subscriber] FAIL: timestamp not decoded correctly "
-                        "(nonzero=%d monotonic=%d)\n",
+            LOGF(E, "[ws-subscriber] FAIL: timestamp not decoded correctly "
+                        "(nonzero=%d monotonic=%d)",
                         ts_nonzero_ ? 1 : 0, ts_monotonic_ ? 1 : 0);
             return 1;
         }
         if (total_valid_ < target()) {
-            std::printf("[ws-subscriber] FAIL: only %d/%d frames received\n",
+            LOGF(E, "[ws-subscriber] FAIL: only %d/%d frames received",
                         total_valid_, target());
             return 1;
         }
         if (!per_topic_ok) {
-            std::printf("[ws-subscriber] FAIL: per-topic validation failed\n");
+            LOGF(E, "[ws-subscriber] FAIL: per-topic validation failed");
             return 1;
         }
-        std::printf("[ws-subscriber] PASS\n");
+        LOGF(I, "[ws-subscriber] PASS");
         return 0;
     }
 
@@ -198,7 +199,7 @@ private:
 
     void fail(const char* what, beast::error_code ec) {
         if (ec == net::error::operation_aborted) return;
-        std::printf("[ws-subscriber] FAIL: %s: %s\n", what, ec.message().c_str());
+        LOGF(E, "[ws-subscriber] FAIL: %s: %s", what, ec.message().c_str());
         failed_ = true;
         done_ = true;
         ioc_.stop();
@@ -213,7 +214,7 @@ private:
     void on_read(beast::error_code ec, std::size_t) {
         if (ec) {
             if (ec != websocket::error::closed) {
-                std::printf("[ws-subscriber] read: %s\n", ec.message().c_str());
+                LOGF(I, "[ws-subscriber] read: %s", ec.message().c_str());
             }
             done_ = true;
             ioc_.stop();
@@ -268,7 +269,7 @@ private:
         auto it = channel_topic_.find(id);
         if (it != channel_topic_.end()) return false;
         channel_topic_[id] = topic;
-        std::printf("[ws-subscriber]   advertise channel %d -> %s\n", id,
+        LOGF(I, "[ws-subscriber]   advertise channel %d -> %s", id,
                     topic.c_str());
         std::fflush(stdout);
         return true;
@@ -416,7 +417,7 @@ private:
         ++st.count;
         const int n = ++total_valid_;
         if (n % 20 == 0 || n >= target()) {
-            std::printf("[ws-subscriber] #%d topic='%s' seq=%lld ts=%lld\n", n,
+            LOGF(I, "[ws-subscriber] #%d topic='%s' seq=%lld ts=%lld", n,
                         topic.c_str(), seq, static_cast<long long>(ts));
             std::fflush(stdout);
         }

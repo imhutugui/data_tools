@@ -9,6 +9,7 @@
 #include <csignal>
 #include <chrono>
 #include <thread>
+#include "datatools_logging.hpp"
 
 static std::atomic<bool> g_stop{false};
 
@@ -26,19 +27,19 @@ int main(int argc, char* argv[]) {
     consumer.on_message([&count](const datatools::TopicMessage& msg) {
         count.fetch_add(1);
         if (count.load() % 100 == 1) {
-            std::printf("[consumer] #%d  topic=%s  payload_size=%zu\n",
+            LOGF(I, "[consumer] #%d  topic=%s  payload_size=%zu",
                         count.load(), msg.topic.c_str(), msg.payload.size());
         }
     });
 
     std::signal(SIGINT, on_signal);
     consumer.start();
-    std::printf("Waiting for messages on %s ... (Ctrl+C to stop)\n", endpoint.c_str());
+    LOGF(I, "Waiting for messages on %s ... (Ctrl+C to stop)", endpoint.c_str());
 
     while (!g_stop.load())
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     consumer.stop();
-    std::printf("\nReceived %d messages total.\n", count.load());
+    LOGF(I, "\nReceived %d messages total.", count.load());
     return 0;
 }

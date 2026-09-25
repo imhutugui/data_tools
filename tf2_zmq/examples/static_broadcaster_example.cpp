@@ -20,6 +20,7 @@
 #include "tf2_zmq/static_transform_broadcaster.hpp"
 
 #include "geometry_msgs/msg/TransformStamped.pb.h"
+#include "datatools_logging.hpp"
 
 int main()
 {
@@ -27,7 +28,7 @@ int main()
 
   tf2_zmq::StaticTransformBroadcaster broadcaster;
 
-  std::cout << "Broadcasting static transforms on tcp://*:5557" << std::endl;
+  LOG(I, "Broadcasting static transforms on tcp://*:5557");
 
   // Static transform: map -> odom (fixed offset)
   {
@@ -44,7 +45,7 @@ int main()
     transform.mutable_transform()->mutable_rotation()->set_z(0.0);
     transform.mutable_transform()->mutable_rotation()->set_w(1.0);
     broadcaster.sendTransform(transform);
-    std::cout << "Published static transform: map -> odom" << std::endl;
+    LOG(I, "Published static transform: map -> odom");
   }
 
   // Static transform: odom -> base_footprint (fixed offset)
@@ -62,15 +63,14 @@ int main()
     transform.mutable_transform()->mutable_rotation()->set_z(0.0);
     transform.mutable_transform()->mutable_rotation()->set_w(1.0);
     broadcaster.sendTransform(transform);
-    std::cout << "Published static transform: odom -> base_footprint" << std::endl;
+    LOG(I, "Published static transform: odom -> base_footprint");
   }
 
-  std::cout << "Static transforms published. Listeners connecting later will still receive them."
-            << std::endl;
+  LOG(I, "Static transforms published. Listeners connecting later will still receive them.");
 
   // Keep the process alive so late-joining subscribers can connect
   // and receive the accumulated static transforms
-  std::cout << "Press Ctrl+C to exit." << std::endl;
+  LOG(I, "Press Ctrl+C to exit.");
 
   // Loop and republish static transforms periodically (like ROS2 behavior)
   int count = 0;

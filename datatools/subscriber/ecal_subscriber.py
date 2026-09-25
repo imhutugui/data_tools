@@ -24,14 +24,14 @@ eCAL Python 通用（非 String）订阅 API 形如：
 
 from __future__ import annotations
 
-import logging
+from datatools.lpp_log import get_logger
 import sys
 import threading
 from typing import Callable, Dict, List, Optional
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 
 def _import_ecal_core():
@@ -96,7 +96,10 @@ class EcalSubBackend(SubBackend):
             pass
         self._started = True
         self._running = True
-        _logger.info("eCAL sub started (process=%s)", self._config.ecal_process_name)
+        _logger.info(
+            "[ecal-sub] eCAL sub started (process=%s)",
+            self._config.ecal_process_name,
+        )
 
     def stop(self) -> None:
         self._running = False
@@ -114,7 +117,7 @@ class EcalSubBackend(SubBackend):
                 pass
         self._started = False
         self._ecal = None
-        _logger.info("eCAL sub stopped")
+        _logger.info("[ecal-sub] eCAL sub stopped")
 
     def subscribe(self, topic: str, schema_desc: str = "") -> SubscriptionHandle:
         if self._ecal is None:
@@ -134,12 +137,12 @@ class EcalSubBackend(SubBackend):
             sub.set_callback(cb)
         else:
             _logger.warning(
-                "eCAL subscriber %s has neither set_callback nor set_receive_callback; "
+                "[ecal-sub] eCAL subscriber %s has neither set_callback nor set_receive_callback; "
                 "relying on manual poll() is unavailable — messages will not be delivered.",
                 ecal_topic,
             )
 
-        _logger.debug("Subscribed to eCAL topic %s → handle %d", ecal_topic, self._counter)
+        _logger.debug("[ecal-sub] Subscribed to eCAL topic %s → handle %d", ecal_topic, self._counter)
         return h
 
     def add_callback(self, handle: SubscriptionHandle, cb: Callable[[str, bytes], None]) -> None:
@@ -155,7 +158,7 @@ class EcalSubBackend(SubBackend):
         这里仅做状态标记，确保订阅已生效。
         """
         # 占位：eCAL 回调机制已就绪，无需额外线程
-        _logger.debug("eCAL sub recv thread not needed (eCAL drives callbacks)")
+        _logger.debug("[ecal-sub] eCAL sub recv thread not needed (eCAL drives callbacks)")
 
     def _dispatch(self, topic: str, payload: bytes) -> None:
         with self._lock:
@@ -164,7 +167,7 @@ class EcalSubBackend(SubBackend):
             try:
                 cb(topic, payload)
             except Exception as e:
-                _logger.warning("Callback error on %s: %s", topic, e)
+                _logger.warning("[ecal-sub] Callback error on %s: %s", topic, e)
 
     def is_healthy(self) -> bool:
         return self._started and self._ecal is not None

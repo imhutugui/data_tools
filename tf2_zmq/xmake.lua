@@ -61,6 +61,10 @@ local PROTO_GEN_DIR = (_proto_opt and _proto_opt ~= "") and _proto_opt
 local PROTO_SRC_REL = path.relative(PROTO_SRC_DIR, os.projectdir()) or PROTO_SRC_DIR
 local PROTO_ROOT_FOR_RULE = PROTO_SRC_REL:gsub("%.%.", "__")
 
+-- 统一日志 lpp (Log++, ETHZ ASL, BSD-3, header-only) 位于仓库根 thirdparty/lpp，
+-- 与 datatools_cpp 共用同一份副本（单一事实来源）。
+local LPP_DIR = path.join(os.projectdir(), "../thirdparty/lpp")
+
 -- 本库实际使用的 proto 接口（相对 proto 根、不含扩展名）。
 -- 与 CMake 版逐一对齐，避免引入无关的生成代码造成编译量膨胀。
 local TF2_PROTO_STEMS = {
@@ -127,6 +131,15 @@ target("tf2_zmq")
 
     -- 头文件路径
     add_includedirs("include", {public = true})
+
+    -- 统一日志: lpp (Log++, ETHZ ASL, BSD-3, header-only)
+    --   头文件: <仓库根>/thirdparty/lpp/{log++.h, datatools_logging.hpp}
+    --   用法  : #include "datatools_logging.hpp"; LOG(W, "TF 超时")
+    --   MODE_LPP 必须由编译器命令行给出（早于任何 include），否则 log++.h 会
+    --   退化成 MODE_DEFAULT 并 #warning。
+    --   public: examples/ 用同一套日志，靠 add_deps 传播过去。
+    add_includedirs(LPP_DIR, {public = true})
+    add_defines("MODE_LPP", {public = true})
 
     -- public: 公开头与生成的 .pb.h 都要 include <google/protobuf/...>，
     -- 下游（examples / 使用方）必须能拿到 protobuf 的头文件路径，

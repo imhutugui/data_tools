@@ -12,7 +12,7 @@ datatools.context — 顶层控制器。
 from __future__ import annotations
 
 import asyncio
-import logging
+from datatools.lpp_log import get_logger
 import time
 from dataclasses import dataclass, field
 from typing import List, Optional, Set
@@ -26,7 +26,7 @@ from datatools.source.rosbag_source import RosbagSource
 from datatools.transform.base import ConvertedMessage
 from datatools.transform.registry import ConverterRegistry
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 
 @dataclass
@@ -170,7 +170,7 @@ class Context:
         """打开数据源 + 启动所有后端。"""
         self._ensure_source_open()
         topics = self._source.discover()
-        _logger.info("Discovered %d topics: %s", len(topics), [t.name for t in topics])
+        _logger.info("[ctx] Discovered %d topics: %s", len(topics), [t.name for t in topics])
 
         for backend in self._backends:
             backend.start()
@@ -181,7 +181,7 @@ class Context:
                     continue
                 ch = backend.advertise(t.name, t.schema_name)
                 self._channel_map[backend.name][t.name] = ch
-            _logger.info("Backend '%s' started with %d channels", backend.name, len(self._channel_map[backend.name]))
+            _logger.info("[ctx] Backend '%s' started with %d channels", backend.name, len(self._channel_map[backend.name]))
 
     def stop(self) -> None:
         """停止所有后端 + 关闭数据源。"""
@@ -191,7 +191,7 @@ class Context:
             self._source.close()
         self._source_opened = False
         self._stopped = True
-        _logger.info("Context stopped")
+        _logger.info("[ctx] Context stopped")
 
     def run(self, stop_event: Optional[asyncio.Event] = None) -> RunStats:
         """
@@ -246,7 +246,7 @@ class Context:
                     self._stats.messages_published += 1
 
         self._stats.end_time = time.time()
-        _logger.info("Run complete: %s", self._stats.summary())
+        _logger.info("[ctx] Run complete: %s", self._stats.summary())
         return self._stats
 
     @property
@@ -291,7 +291,7 @@ class Context:
         仅在数据源支持 seek 时有效，否则重置 playback 状态。
         """
         self._playback.request_seek(target_ns)
-        _logger.info("Seek requested → %d ns", target_ns)
+        _logger.info("[ctx] Seek requested → %d ns", target_ns)
 
     def _ensure_source_open(self) -> None:
         """幂等地确保数据源已打开（start() 与 discover_topics() 共用）。"""

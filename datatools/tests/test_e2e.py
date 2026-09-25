@@ -205,13 +205,24 @@ def start_zmq_consumer(
     results: Dict[str, CollectedMsg],
     expected_counts: Dict[str, int],
     timeout_s: float = 10.0,
+    ready_event: "threading.Event | None" = None,
 ) -> None:
-    """ZMQ SUB socket 消费线程。"""
+    """ZMQ SUB socket 消费线程。
+
+    ready_event: 订阅设置完成后置位，供发布端同步。
+        ZMQ PUB/SUB 存在 slow-joiner 问题 —— SUB 端 setsockopt(SUBSCRIBE)
+        之后，订阅要异步传播到 PUB 端才会生效。若发布端不等这个信号就发，
+        消息会被静默丢弃（实测 macOS 上 15 条全丢，Windows 上靠时序侥幸收到）。
+        调用方拿到该事件后仍应留出少量传播余量。
+    """
     ctx = zmq.Context()
     sub = ctx.socket(zmq.SUB)
     sub.connect(connect_addr)
     for t in topics:
         sub.setsockopt_string(zmq.SUBSCRIBE, t)
+
+    if ready_event is not None:
+        ready_event.set()
 
     poller = zmq.Poller()
     poller.register(sub, zmq.POLLIN)
@@ -310,7 +321,24 @@ def run_e2e_test(mcap_path: str, max_frames: int = 20,
         ch_map[topic_name] = ch
 
     # 启动消费者 (需要等 backend bind 完成)
+    ready_event = threading.Event()
+    consumer_thread = threading.Thread(
+        target=start_zmq_consumer,
+        args=(connect_addr, list(target_topics), stop_event, results, expected),
+        kwargs={"ready_event": ready_event},
+        daemon=True,
+    )
     consumer_thread.start()
+
+    # 必须等订阅真正生效再发，否则 PUB/SUB slow-joiner 会静默丢掉全部消息
+    if not ready_event.wait(timeout=5):
+        print("  ERROR: consumer 订阅未在 5s 内就绪")
+        stop_event.set()
+        consumer_thread.join(timeout=5)
+        backend.stop()
+        source.close()
+        return False
+    time.sleep(0.5)  # 订阅从 SUB 传播到 PUB 的余量
 
     # 转换器
     registry = ConverterRegistry()

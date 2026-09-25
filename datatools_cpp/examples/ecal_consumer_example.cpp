@@ -27,6 +27,7 @@
 
 #include "nav_msgs/msg/Odometry.pb.h"
 #include "sensor_msgs/msg/Imu.pb.h"
+#include "datatools_logging.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -97,15 +98,15 @@ int main(int argc, char* argv[]) {
 
     const std::vector<std::string> topics = split_topics(topics_arg);
     if (topics.empty()) {
-        std::printf("[ecal-consumer] FAIL: no topics\n");
+        LOGF(E, "[ecal-consumer] FAIL: no topics");
         return 1;
     }
     const int target = exit_after > 0 ? exit_after : expected;
 
-    std::printf("[ecal-consumer] subscribing %zu topic(s) (target=%d, timeout=%.1fs)\n",
+    LOGF(I, "[ecal-consumer] subscribing %zu topic(s) (target=%d, timeout=%.1fs)",
                 topics.size(), target, timeout_s);
     for (const auto& t : topics) {
-        std::printf("[ecal-consumer]   %s -> eCAL '%s'\n",
+        LOGF(I, "[ecal-consumer]   %s -> eCAL '%s'",
                     t.c_str(), datatools::to_ecal_topic(t).c_str());
     }
 
@@ -193,7 +194,7 @@ int main(int argc, char* argv[]) {
         st.count += 1;
         const int n = total_valid.fetch_add(1) + 1;
         if (n % 20 == 0 || n == target) {
-            std::printf("[ecal-consumer] #%d topic='%s' seq=%lld ts=%lld\n", n,
+            LOGF(I, "[ecal-consumer] #%d topic='%s' seq=%lld ts=%lld", n,
                         msg.topic.c_str(), seq,
                         static_cast<long long>(msg.timestamp_ns));
             std::fflush(stdout);
@@ -212,9 +213,9 @@ int main(int argc, char* argv[]) {
     const int got = total_valid.load();
     sub.stop();
 
-    std::printf("[ecal-consumer] RESULT received=%d/%d invalid=%d wrong_topic=%d "
+    LOGF(I, "[ecal-consumer] RESULT received=%d/%d invalid=%d wrong_topic=%d "
                 "discontinuity=%d counter=%zu first_ts=%lld ts_nonzero=%d "
-                "ts_monotonic=%d max_payload=%zu topics=%zu\n",
+                "ts_monotonic=%d max_payload=%zu topics=%zu",
                 got, target, total_invalid.load(), total_wrong.load(),
                 saw_discontinuity.load() ? 1 : 0, sub.received_count(),
                 static_cast<long long>(first_ts.load()),
@@ -224,8 +225,8 @@ int main(int argc, char* argv[]) {
     bool per_topic_ok = true;
     for (const auto& kv : stats) {
         const TopicStats& st = kv.second;
-        std::printf("[ecal-consumer] TOPIC %s n=%lld disc=%d ts_mono=%d "
-                    "invalid=%lld wrong_topic=%lld max_payload=%zu\n",
+        LOGF(I, "[ecal-consumer] TOPIC %s n=%lld disc=%d ts_mono=%d "
+                    "invalid=%lld wrong_topic=%lld max_payload=%zu",
                     kv.first.c_str(), st.count, st.discontinuity ? 1 : 0,
                     st.ts_monotonic ? 1 : 0, st.invalid, st.wrong_topic,
                     st.max_payload);
@@ -236,31 +237,31 @@ int main(int argc, char* argv[]) {
     }
 
     if (total_invalid.load() > 0) {
-        std::printf("[ecal-consumer] FAIL: %d invalid protobuf frames\n",
+        LOGF(E, "[ecal-consumer] FAIL: %d invalid protobuf frames",
                     total_invalid.load());
         return 1;
     }
     if (total_wrong.load() > 0) {
-        std::printf("[ecal-consumer] FAIL: %d frames with unexpected frame_id "
-                    "(topic/message mismatch)\n",
+        LOGF(E, "[ecal-consumer] FAIL: %d frames with unexpected frame_id "
+                    "(topic/message mismatch)",
                     total_wrong.load());
         return 1;
     }
     if (!ts_nonzero.load() || !ts_monotonic.load()) {
-        std::printf("[ecal-consumer] FAIL: timestamp prefix not decoded correctly "
-                    "(nonzero=%d monotonic=%d)\n",
+        LOGF(E, "[ecal-consumer] FAIL: timestamp prefix not decoded correctly "
+                    "(nonzero=%d monotonic=%d)",
                     ts_nonzero.load() ? 1 : 0, ts_monotonic.load() ? 1 : 0);
         return 1;
     }
     if (got < target) {
-        std::printf("[ecal-consumer] FAIL: only %d/%d frames received\n", got,
+        LOGF(E, "[ecal-consumer] FAIL: only %d/%d frames received", got,
                     target);
         return 1;
     }
     if (!per_topic_ok) {
-        std::printf("[ecal-consumer] FAIL: per-topic validation failed\n");
+        LOGF(E, "[ecal-consumer] FAIL: per-topic validation failed");
         return 1;
     }
-    std::printf("[ecal-consumer] PASS\n");
+    LOGF(I, "[ecal-consumer] PASS");
     return 0;
 }

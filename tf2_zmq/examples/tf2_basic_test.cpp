@@ -14,6 +14,7 @@
 #include "tf2_zmq/buffer_core.hpp"
 
 #include "geometry_msgs/msg/TransformStamped.pb.h"
+#include "datatools_logging.hpp"
 
 int main()
 {
@@ -25,16 +26,16 @@ int main()
 
   auto check = [&](bool condition, const std::string & name) {
     if (condition) {
-      std::cout << "  PASS: " << name << std::endl;
+      LOG(I, "  PASS: " << name);
       passed++;
     } else {
-      std::cout << "  FAIL: " << name << std::endl;
+      LOG(E, "  FAIL: " << name);
       failed++;
     }
   };
 
   // Test 1: Set a transform
-  std::cout << "\nTest 1: Set a simple transform" << std::endl;
+  LOG(I, "Test 1: Set a simple transform");
   {
     geometry_msgs::msg::pb::TransformStamped ts;
     ts.mutable_header()->mutable_stamp()->set_sec(100);
@@ -57,7 +58,7 @@ int main()
   // Note: lookupTransform returns the transform FROM source TO target.
   // Since base_link is at (1,2,3) in world frame, the origin of world
   // is at (-1,-2,-3) in base_link frame.
-  std::cout << "\nTest 2: Lookup transform" << std::endl;
+  LOG(I, "Test 2: Lookup transform");
   {
     try {
       auto result = buffer.lookupTransform(
@@ -74,7 +75,7 @@ int main()
   }
 
   // Test 3: canTransform
-  std::cout << "\nTest 3: canTransform" << std::endl;
+  LOG(I, "Test 3: canTransform");
   {
     bool can = buffer.canTransform("base_link", "world", tf2_zmq::TimePointZero);
     check(can, "canTransform should return true");
@@ -84,7 +85,7 @@ int main()
   }
 
   // Test 4: Multiple frame chain (world -> base_link -> laser)
-  std::cout << "\nTest 4: Frame chain" << std::endl;
+  LOG(I, "Test 4: Frame chain");
   {
     geometry_msgs::msg::pb::TransformStamped ts;
     ts.mutable_header()->mutable_stamp()->set_sec(100);
@@ -116,7 +117,7 @@ int main()
   }
 
   // Test 5: Self transform
-  std::cout << "\nTest 5: Self transform" << std::endl;
+  LOG(I, "Test 5: Self transform");
   {
     try {
       auto result = buffer.lookupTransform("base_link", "base_link", tf2_zmq::TimePointZero);
@@ -129,7 +130,7 @@ int main()
   }
 
   // Test 6: Static transform
-  std::cout << "\nTest 6: Static transform" << std::endl;
+  LOG(I, "Test 6: Static transform");
   {
     geometry_msgs::msg::pb::TransformStamped ts;
     ts.mutable_header()->mutable_stamp()->set_sec(50);
@@ -160,7 +161,7 @@ int main()
   }
 
   // Test 7: getAllFrameNames
-  std::cout << "\nTest 7: getAllFrameNames" << std::endl;
+  LOG(I, "Test 7: getAllFrameNames");
   {
     auto frame_names = buffer.getAllFrameNames();
     check(
@@ -177,16 +178,16 @@ int main()
   }
 
   // Test 8: allFramesAsString
-  std::cout << "\nTest 8: allFramesAsString" << std::endl;
+  LOG(I, "Test 8: allFramesAsString");
   {
     std::string frames = buffer.allFramesAsString();
-    std::cout << "  Frame tree:\n" << frames;
+    LOG(I, "  Frame tree:\n" << frames);
     check(!frames.empty(), "Frame string should not be empty");
   }
 
-  std::cout << "\n==========================================" << std::endl;
-  std::cout << "Results: " << passed << " passed, " << failed << " failed" << std::endl;
-  std::cout << "==========================================" << std::endl;
+  LOG(I, "==========================================");
+  LOG(I, "Results: " << passed << " passed, " << failed << " failed");
+  LOG(I, "==========================================");
 
   google::protobuf::ShutdownProtobufLibrary();
   return failed > 0 ? 1 : 0;

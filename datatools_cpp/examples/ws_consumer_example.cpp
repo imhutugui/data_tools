@@ -25,6 +25,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "datatools_logging.hpp"
 
 namespace {
 
@@ -89,8 +90,7 @@ int main(int argc, char* argv[]) {
 
     datatools::WsSubProtocol protocol = datatools::WsSubProtocol::Foxglove;
     if (!parse_protocol(protocol_arg, protocol)) {
-        std::fprintf(stderr, "[ws-consumer] unknown protocol '%s'\n",
-                     protocol_arg.c_str());
+        LOGF(E, "[ws-consumer] unknown protocol '%s'", protocol_arg.c_str());
         return 2;
     }
 
@@ -121,7 +121,7 @@ int main(int argc, char* argv[]) {
         }
         const size_t n = count.fetch_add(1) + 1;
         if (n <= 10) {
-            std::printf("[ws-consumer] #%zu topic='%s' ts=%lld payload=%zuB\n", n,
+            LOGF(I, "[ws-consumer] #%zu topic='%s' ts=%lld payload=%zuB", n,
                         msg.topic.c_str(),
                         static_cast<long long>(msg.timestamp_ns),
                         msg.payload.size());
@@ -132,17 +132,17 @@ int main(int argc, char* argv[]) {
         }
     });
 
-    std::printf("[ws-consumer] connecting %s (protocol=%s, topics=%zu)\n",
+    LOGF(I, "[ws-consumer] connecting %s (protocol=%s, topics=%zu)",
                 url.c_str(), protocol_name(protocol), topics.size());
     std::fflush(stdout);
 
     try {
         sub.start();
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "[ws-consumer] FAIL: %s\n", e.what());
+        LOGF(E, "[ws-consumer] FAIL: %s", e.what());
         return 1;
     }
-    std::printf("[ws-consumer] connected (channels=%zu)\n", sub.channel_count());
+    LOGF(I, "[ws-consumer] connected (channels=%zu)", sub.channel_count());
     std::fflush(stdout);
 
     // 收到足够的消息或超时后停止。注意不要在 on_message 回调里直接 stop()，
@@ -167,9 +167,9 @@ int main(int argc, char* argv[]) {
     finished.store(true);
     watchdog.join();
 
-    std::printf(
+    LOGF(I, 
         "[ws-consumer] RESULT received=%zu malformed=%zu unknown_channel=%zu "
-        "channels=%zu protocol=%s healthy=%d\n",
+        "channels=%zu protocol=%s healthy=%d",
         sub.received_count(), sub.malformed_count(),
         sub.unknown_channel_count(), sub.channel_count(), protocol_name(protocol),
         sub.is_healthy() ? 1 : 0);

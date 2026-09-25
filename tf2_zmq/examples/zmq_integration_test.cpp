@@ -27,6 +27,7 @@
 #include "tf2_zmq/transform_broadcaster.hpp"
 
 #include "geometry_msgs/msg/TransformStamped.pb.h"
+#include "datatools_logging.hpp"
 
 // Test endpoints - use unique ports per run to avoid conflicts
 static const char * DYNAMIC_ENDPOINT = "tcp://127.0.0.1:15556";
@@ -47,19 +48,19 @@ int main()
 
   auto check = [&](bool condition, const std::string & name) {
     if (condition) {
-      std::cout << "  PASS: " << name << std::endl;
+      LOG(I, "  PASS: " << name);
       passed++;
     } else {
-      std::cout << "  FAIL: " << name << std::endl;
+      LOG(E, "  FAIL: " << name);
       failed++;
     }
   };
 
-  std::cout << "\n============================================" << std::endl;
-  std::cout << "ZMQ Integration Test Suite" << std::endl;
-  std::cout << "============================================" << std::endl;
-  std::cout << "Dynamic endpoint: " << DYNAMIC_ENDPOINT << std::endl;
-  std::cout << "Static endpoint:  " << STATIC_ENDPOINT << std::endl;
+  LOG(I, "============================================");
+  LOG(I, "ZMQ Integration Test Suite");
+  LOG(I, "============================================");
+  LOG(I, "Dynamic endpoint: " << DYNAMIC_ENDPOINT);
+  LOG(I, "Static endpoint:  " << STATIC_ENDPOINT);
 
   // ============================================================
   // Start a persistent broadcaster FIRST (to avoid slow joiner problem)
@@ -89,7 +90,7 @@ int main()
 
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    std::cout << "  [broadcaster] Finished publishing" << std::endl;
+    LOG(I, "  [broadcaster] Finished publishing");
   });
 
   // Give the broadcaster time to bind before starting the listener
@@ -108,14 +109,14 @@ int main()
   // ============================================================
   // Phase 1: Dynamic transform integration test
   // ============================================================
-  std::cout << "\n--------------------------------------------" << std::endl;
-  std::cout << "Phase 1: Dynamic Transform via ZMQ" << std::endl;
-  std::cout << "--------------------------------------------" << std::endl;
+  LOG(I, "--------------------------------------------");
+  LOG(I, "Phase 1: Dynamic Transform via ZMQ");
+  LOG(I, "--------------------------------------------");
 
-  std::cout << "  [listener] Looking up transforms..." << std::endl;
+  LOG(I, "  [listener] Looking up transforms...");
 
   // Test 1a: Simple lookup (odom -> base_link)
-  std::cout << "\n  --- Test 1a: Direct transform lookup ---" << std::endl;
+  LOG(I, "  --- Test 1a: Direct transform lookup ---");
   {
     bool found = false;
     for (int retry = 0; retry < 50 && !found; ++retry) {
@@ -143,7 +144,7 @@ int main()
   }
 
   // Test 1b: Chained lookup (map -> laser via odom and base_link)
-  std::cout << "\n  --- Test 1b: Chained transform lookup ---" << std::endl;
+  LOG(I, "  --- Test 1b: Chained transform lookup ---");
   {
     bool found = false;
     for (int retry = 0; retry < 30 && !found; ++retry) {
@@ -168,7 +169,7 @@ int main()
   }
 
   // Test 1c: canTransform
-  std::cout << "\n  --- Test 1c: canTransform ---" << std::endl;
+  LOG(I, "  --- Test 1c: canTransform ---");
   {
     bool can = buffer.canTransform("laser", "map", tf2_zmq::TimePointZero);
     check(can, "Dynamic: canTransform laser -> map");
@@ -180,9 +181,9 @@ int main()
   // ============================================================
   // Phase 2: Static transform integration test
   // ============================================================
-  std::cout << "\n--------------------------------------------" << std::endl;
-  std::cout << "Phase 2: Static Transform via ZMQ" << std::endl;
-  std::cout << "--------------------------------------------" << std::endl;
+  LOG(I, "--------------------------------------------");
+  LOG(I, "Phase 2: Static Transform via ZMQ");
+  LOG(I, "--------------------------------------------");
 
   // Start a static broadcaster in a separate thread
   std::thread static_broadcaster_thread([&]() {
@@ -200,13 +201,13 @@ int main()
                        0.0, 0.0, 0.0, 1.0);
     static_broadcaster.sendTransform(ts);
 
-    std::cout << "  [static_broadcaster] Published 2 static transforms" << std::endl;
+    LOG(I, "  [static_broadcaster] Published 2 static transforms");
   });
 
   static_broadcaster_thread.join();
 
   // Test 2a: Static transform lookup at various times
-  std::cout << "\n  --- Test 2a: Static transform at various times ---" << std::endl;
+  LOG(I, "  --- Test 2a: Static transform at various times ---");
   {
     // Wait for the static data to arrive (the Buffer is already listening)
     bool found = false;
@@ -243,9 +244,9 @@ int main()
   // ============================================================
   // Phase 3: Dynamic + Static combined chain
   // ============================================================
-  std::cout << "\n--------------------------------------------" << std::endl;
-  std::cout << "Phase 3: Dynamic + Static combined chain" << std::endl;
-  std::cout << "--------------------------------------------" << std::endl;
+  LOG(I, "--------------------------------------------");
+  LOG(I, "Phase 3: Dynamic + Static combined chain");
+  LOG(I, "--------------------------------------------");
 
   // We have:
   //   DYNAMIC: odom -> base_link -> laser
@@ -278,13 +279,13 @@ int main()
   // We use a separate port for the update to avoid TCP TIME_WAIT issues
   // that occur when trying to rebind a recently-closed port.
   // A second TransformListener subscribes to the update endpoint.
-  std::cout << "\n--------------------------------------------" << std::endl;
-  std::cout << "Phase 4: Update dynamic transform via ZMQ" << std::endl;
-  std::cout << "--------------------------------------------" << std::endl;
+  LOG(I, "--------------------------------------------");
+  LOG(I, "Phase 4: Update dynamic transform via ZMQ");
+  LOG(I, "--------------------------------------------");
 
   // Wait for the original broadcaster to finish (bounded loop)
   broadcaster_thread.join();
-  std::cout << "  [info] Original broadcaster finished" << std::endl;
+  LOG(I, "  [info] Original broadcaster finished");
 
   // Use a separate port to avoid TCP TIME_WAIT from port reuse
   static const char * UPDATE_ENDPOINT = "tcp://127.0.0.1:15558";
@@ -311,7 +312,7 @@ int main()
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
-    std::cout << "  [updater] Published updated odom->base_link on separate port" << std::endl;
+    LOG(I, "  [updater] Published updated odom->base_link on separate port");
 
     // Verify the update was received
     bool found = false;
@@ -339,10 +340,9 @@ int main()
   // ============================================================
   // Summary
   // ============================================================
-  std::cout << "\n==========================================" << std::endl;
-  std::cout << "ZMQ Integration Test Results: "
-            << passed << " passed, " << failed << " failed" << std::endl;
-  std::cout << "==========================================" << std::endl;
+  LOG(I, "==========================================");
+  LOG(I, "ZMQ Integration Test Results: " << passed << " passed, " << failed << " failed");
+  LOG(I, "==========================================");
 
   google::protobuf::ShutdownProtobufLibrary();
   return failed > 0 ? 1 : 0;

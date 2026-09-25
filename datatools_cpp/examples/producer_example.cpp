@@ -16,6 +16,7 @@
 #include "sensor_msgs/msg/Imu.pb.h"
 #include "std_msgs/msg/Header.pb.h"
 #include "geometry_msgs/msg/Vector3.pb.h"
+#include "datatools_logging.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -30,7 +31,7 @@ int main(int argc, char* argv[]) {
         endpoint = argv[1];
     }
 
-    printf("Publisher starting on %s...\n", endpoint.c_str());
+    LOGF(I, "Publisher starting on %s...", endpoint.c_str());
 
     MessagePublisher pub(endpoint);
 
@@ -61,13 +62,13 @@ int main(int argc, char* argv[]) {
         pub.publish_proto("/sensor_msgs/Imu", imu);
 
         if (i % 20 == 0) {
-            printf("Published %d/100 frames...\n", i + 1);
-            std::flush(std::cout);
+            LOGF(I, "Published %d/100 frames...", i + 1);
         }
 
-        // 模拟 50ms 间隔        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // 模拟 50ms 间隔（原先这行被前面的 // 注释吞掉了，等于没有节流）
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
-    printf("Published 100 frames. Done.\n");
+    LOGF(I, "Published 100 frames. Done.");
     return 0;
 }

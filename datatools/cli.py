@@ -39,8 +39,9 @@ import time
 from typing import Any, Dict, Optional, Tuple
 
 from datatools.context import Context, Config
+from datatools.lpp_log import get_logger, install
 
-_logger = logging.getLogger("datatools")
+_logger = get_logger("datatools")
 
 
 def main() -> None:
@@ -136,14 +137,14 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    # 设置日志级别
+    # 统一日志格式：与 C++ 侧（thirdparty/lpp/datatools_logging.hpp）及
+    # slam_common 完全一致 —— "YYYY-MM-DD HH:MM:SS.mmm LEVEL 消息"。
+    # 此前这里是 logging.basicConfig 自建的 "%H:%M:%S [%(name)s] LEVEL: ..."，
+    # 没有日期与毫秒、级别写法也不同，回放几百秒的数据时无法定位时间点，
+    # 也无法和 C++ 侧的日志混合排序。
+    # -v/--verbose 显式开 DEBUG；否则听 LPP_LOG_LEVEL（未设 = INFO）。
     verbose = getattr(args, "verbose", False)
-    level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    install(level=logging.DEBUG if verbose else None)
 
     if args.command == "list":
         _cmd_list(args.file, args.filter, args.definitions)

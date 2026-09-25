@@ -11,7 +11,7 @@ datatools.subscriber.zmq_subscriber — ZMQ SUB 订阅端。
 
 from __future__ import annotations
 
-import logging
+from datatools.lpp_log import get_logger
 import threading
 from typing import Callable, Dict, List, Optional
 
@@ -19,7 +19,7 @@ import zmq
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 
 class ZmqSubBackend(SubBackend):
@@ -62,7 +62,7 @@ class ZmqSubBackend(SubBackend):
         self._poller = zmq.Poller()
         self._poller.register(self._sub, zmq.POLLIN)
         self._started = True
-        _logger.info("ZMQ sub connected to %s", connect_addr)
+        _logger.info("[zmq-sub] ZMQ sub connected to %s", connect_addr)
 
     def stop(self) -> None:
         self._running = False
@@ -78,7 +78,7 @@ class ZmqSubBackend(SubBackend):
             self._ctx.term()
             self._ctx = None
         self._started = False
-        _logger.info("ZMQ sub stopped")
+        _logger.info("[zmq-sub] ZMQ sub stopped")
 
     def subscribe(self, topic: str, schema_desc: str = "") -> SubscriptionHandle:
         if not self._started:
@@ -86,7 +86,7 @@ class ZmqSubBackend(SubBackend):
         self._counter += 1
         h = SubscriptionHandle(self._counter)
         self._handles[h] = topic
-        _logger.debug("Subscribed to %s → handle %d", topic, self._counter)
+        _logger.debug("[zmq-sub] Subscribed to %s → handle %d", topic, self._counter)
         return h
 
     def add_callback(self, handle: SubscriptionHandle, cb: Callable[[str, bytes], None]) -> None:
@@ -102,7 +102,7 @@ class ZmqSubBackend(SubBackend):
         self._running = True
         self._thread = threading.Thread(target=self._recv_loop, daemon=True)
         self._thread.start()
-        _logger.info("ZMQ sub recv thread started")
+        _logger.info("[zmq-sub] ZMQ sub recv thread started")
 
     def _recv_loop(self) -> None:
         """后台轮询 recv，解析多帧消息，分发回调。"""
@@ -111,7 +111,7 @@ class ZmqSubBackend(SubBackend):
             try:
                 events = dict(self._poller.poll(timeout=100))
             except Exception as e:
-                _logger.debug("Poller error: %s", e)
+                _logger.debug("[zmq-sub] Poller error: %s", e)
                 break
             if self._sub in events:
                 try:
@@ -134,7 +134,7 @@ class ZmqSubBackend(SubBackend):
             try:
                 cb(topic, payload)
             except Exception as e:
-                _logger.warning("Callback error on %s: %s", topic, e)
+                _logger.warning("[zmq-sub] Callback error on %s: %s", topic, e)
 
     def is_healthy(self) -> bool:
         return self._started and self._sub is not None

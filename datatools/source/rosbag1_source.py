@@ -57,14 +57,14 @@ from __future__ import annotations
 
 import bz2
 import io
-import logging
+from datatools.lpp_log import get_logger
 import struct
 from dataclasses import dataclass
 from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 from datatools.source.base import DataSource, RawMessage, TopicInfo
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 BAG_MAGIC = b"#ROSBAG V2.0"
 
@@ -257,7 +257,7 @@ class Ros1BagSource(DataSource):
         self._compute_counts()
         self._opened = True
         _logger.info(
-            "Opened ROS1 bag %s: %d connections, %d segments",
+            "[source] Opened ROS1 bag %s: %d connections, %d segments",
             self._path, len(self._connections), len(self._segments),
         )
 
@@ -309,18 +309,18 @@ class Ros1BagSource(DataSource):
                 ))
             elif op == _OP_BAG_HEADER:
                 _logger.debug(
-                    "BAG_HEADER: conn=%d chunk=%d",
+                    "[source] BAG_HEADER: conn=%d chunk=%d",
                     _u32(header.get("conn_count")), _u32(header.get("chunk_count")),
                 )
             else:
-                _logger.debug("忽略记录 op=0x%02x (%s)", op, _OP_NAMES.get(op, "?"))
+                _logger.debug("[source] 忽略记录 op=0x%02x (%s)", op, _OP_NAMES.get(op, "?"))
 
         if not self._connections:
             _logger.warning(
-                "bag 顶层未发现 CONNECTION 记录，将在读取 chunk 时惰性补全"
+                "[source] bag 顶层未发现 CONNECTION 记录，将在读取 chunk 时惰性补全"
             )
         if n_chunks and not chunk_infos:
-            _logger.warning("bag 缺少 CHUNK_INFO 记录，消息计数将不可用")
+            _logger.warning("[source] bag 缺少 CHUNK_INFO 记录，消息计数将不可用")
 
     def _compute_counts(self) -> None:
         """由 CHUNK_INFO 统计每 topic 消息数；顶层消息直接计数。"""
@@ -445,7 +445,7 @@ class Ros1BagSource(DataSource):
     ) -> Optional[RawMessage]:
         conn = self._connections.get(conn_id)
         if conn is None:
-            _logger.warning("未知连接号 %d，跳过该消息", conn_id)
+            _logger.warning("[source] 未知连接号 %d，跳过该消息", conn_id)
             return None
         if topic_filter is not None and conn.topic not in topic_filter:
             return None

@@ -55,6 +55,8 @@ option("proto_prebuilt_dir", {default = "", showmenu = true,
                    description = "Directory holding pre-generated .pb.cc/.pb.h (used when --proto_autogen=n)"})
 option("zstd",    {default = false, showmenu = true,
                    description = "Enable zstd-compressed MCAP chunks (needs xrepo package zstd)"})
+option("ecal_version", {default = "auto", showmenu = true,
+                   description = "eCAL version to build against (e.g. 5.12.7); auto = do not define version macros"})
 option("examples", {default = true, showmenu = true,
                    description = "Build the examples/ targets"})
 option("tests",    {default = true, showmenu = true,
@@ -86,6 +88,11 @@ local PROTO_PREBUILT_DIR = (_prebuilt_opt and _prebuilt_opt ~= "") and _prebuilt
 -- 两者必须落到同一个目录，所以这里传的值也得是「同样消毒后」的形式。
 local PROTO_SRC_REL = path.relative(PROTO_SRC_DIR, os.projectdir()) or PROTO_SRC_DIR
 local PROTO_ROOT_FOR_RULE = PROTO_SRC_REL:gsub("%.%.", "__")
+
+-- 统一日志 lpp (Log++, ETHZ ASL, BSD-3, header-only) 位于仓库根 thirdparty/lpp，
+-- 与 standalone_odometry / tf2_zmq 共用同一份副本（单一事实来源）。
+-- 同样用 os.projectdir() 配置期求值，理由同上。
+local LPP_DIR = path.join(os.projectdir(), "../thirdparty/lpp")
 
 -- ============================================================================
 -- 依赖
@@ -225,6 +232,18 @@ target("datatools_cpp")
     add_includedirs("include", {public = true})
 
     -- ----------------------------------------------------------------
+    -- 统一日志: lpp (Log++, ETHZ ASL, BSD-3, header-only)
+    --   头文件: <仓库根>/thirdparty/lpp/{log++.h, datatools_logging.hpp}
+    --   用法  : #include "datatools_logging.hpp"; LOG(I, "[ws] 客户端已连接")
+    --   MODE_LPP 必须由编译器命令行给出（早于任何 include），否则 log++.h 会
+    --   退化成 MODE_DEFAULT 并 #warning —— 所以写在这里而不是头文件里。
+    --   public: examples/ 与 tests/ 用同一套日志，靠 add_deps 传播过去，
+    --           避免每个 target 各写一遍。
+    -- ----------------------------------------------------------------
+    add_includedirs(LPP_DIR, {public = true})
+    add_defines("MODE_LPP", {public = true})
+
+    -- ----------------------------------------------------------------
     -- 符号导出（Windows DLL 的硬性要求）
     -- 静态库: 定义 DATATOOLS_CPP_STATIC → export.hpp 里 API 宏展开为空
     -- 共享库: 库自身定义 DATATOOLS_CPP_EXPORTS → dllexport
@@ -320,6 +339,21 @@ target("datatools_cpp")
     end
 
     -- ----------------------------------------------------------------
+    -- 平台宏
+    -- ----------------------------------------------------------------
+    -- 跨平台代码一律用这三个宏限定平台，不要在 .cpp/.hpp 里裸写
+    -- __linux__ / _WIN32 / __APPLE__（各编译器宏名不一致，且容易漏分支）。
+    -- 典型场景：eCAL 只在 Windows/Linux 可用且两端版本常不一致，
+    -- 凡是要区分平台的代码，先 #ifdef 到对应平台宏里再写。
+    if is_plat("windows") then
+        add_defines("DATATOOLS_CPP_PLATFORM_WINDOWS=1", {public = true})
+    elseif is_plat("macosx") then
+        add_defines("DATATOOLS_CPP_PLATFORM_MACOS=1", {public = true})
+    else
+        add_defines("DATATOOLS_CPP_PLATFORM_LINUX=1", {public = true})
+    end
+
+    -- ----------------------------------------------------------------
     -- 数据源层（ROS1 bag / MCAP 容器读取 + ROS1 解码 + 转标准 proto）
     -- ----------------------------------------------------------------
     -- 依赖 lz4：两种容器的 chunk 压缩 "lz4" 都是 LZ4 Frame 格式。
@@ -358,6 +392,20 @@ target("datatools_cpp")
         -- 会条件包含 <ecal/...> 和 eCAL 自带的 protobuf 头，必须一起传播。
         add_packages("ecal", {public = true})
         add_defines("DATATOOLS_CPP_HAS_ECAL=1", {public = true})
+
+        -- eCAL 版本宏：Windows 与 Linux 上的 eCAL 版本常不一致，且 eCAL 与它
+        -- 自带的 protobuf 运行时强绑定，版本一变 API/符号都可能变。
+        -- 跨平台代码按这三个宏做条件编译，不要写死某一个版本的 eCAL API。
+        -- 未显式传 --ecal_version= 时不定义（代码用 #ifdef 判断"版本未知"）。
+        local ecal_ver = get_config("ecal_version")
+        if ecal_ver and ecal_ver ~= "auto" then
+            local maj, min, pat = tostring(ecal_ver):match("^(%d+)%.?(%d*)%.?(%d*)")
+            if maj then
+                add_defines("DATATOOLS_CPP_ECAL_VERSION_MAJOR=" .. maj, {public = true})
+                add_defines("DATATOOLS_CPP_ECAL_VERSION_MINOR=" .. (min ~= "" and min or "0"), {public = true})
+                add_defines("DATATOOLS_CPP_ECAL_VERSION_PATCH=" .. (pat ~= "" and pat or "0"), {public = true})
+            end
+        end
     end
 
     -- ----------------------------------------------------------------
@@ -433,6 +481,13 @@ if has_config("tests") then
     datatools_add_target("datatools_cpp_unit_test", "binary", "tests/test_unit.cpp")
 end
 
+-- 统一日志 (lpp) 格式自检: 时间戳+级别+消息、ERROR 走 stderr、LPP_LOG_LEVEL 过滤。
+-- 日志是排障依据，格式错了在编译期看不出来，必须有测试兜住；且不依赖任何后端，
+-- 所以无条件注册（与 unit 一样）。
+if has_config("tests") then
+    datatools_add_target("datatools_cpp_logging_test", "binary", "tests/test_logging.cpp")
+end
+
 -- 数据源层自检: datatools_cpp_source_test [builtin | bag <f> | mcap <f>]
 if has_config("tests") and has_config("source") then
     datatools_add_target("datatools_cpp_source_test", "binary", "tests/test_source.cpp", "lz4")
@@ -484,6 +539,9 @@ task("e2e")
     }
     on_run(function ()
         local argv = {path.join(os.projectdir(), "tests", "run_tests.py")}
+        -- 日志格式自检不依赖任何中间件后端，永远能跑，所以无条件加入。
+        -- 放最前面：它最便宜，先跑能最早暴露"日志格式被人改坏"这类问题。
+        table.insert(argv, "logging")
         -- 只挑当前构建配置下后端已启用的套件，避免误报"缺依赖"。
         -- ⚠️ 用 get_config 而不是 has_config（xmake 3.x 实测 has_config 在
         -- task 域/纯内省命令下对未显式写入配置的选项一律返回 false）。

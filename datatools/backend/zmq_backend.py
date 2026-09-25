@@ -10,14 +10,14 @@ datatools.backend.zmq_backend — ZMQ PUB/SUB 发布端。
 
 from __future__ import annotations
 
-import logging
+from datatools.lpp_log import get_logger
 from typing import Dict, Optional
 
 import zmq
 
 from datatools.backend.base import Backend, BackendConfig, ChannelId
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 _SCHEMA_VERSION = 0x01  # 1 字节 schema 版本前缀
 
@@ -58,10 +58,10 @@ class ZmqBackend(Backend):
         # 选择传输方式
         if self._config.zmq_ipc:
             bind_addr = "ipc:///tmp/datatools_pub.ipc"
-            _logger.info("ZMQ backend bound to %s (IPC)", bind_addr)
+            _logger.info("[zmq] backend bound to %s (IPC)", bind_addr)
         else:
             bind_addr = self._config.zmq_bind_addr
-            _logger.info("ZMQ backend bound to %s (TCP)", bind_addr)
+            _logger.info("[zmq] backend bound to %s (TCP)", bind_addr)
 
         self._pub.bind(bind_addr)
         self._started = True
@@ -74,12 +74,12 @@ class ZmqBackend(Backend):
             self._ctx.term()
             self._ctx = None
         self._started = False
-        _logger.info("ZMQ backend stopped")
+        _logger.info("[zmq] backend stopped")
 
     def advertise(self, topic: str, schema_desc: str = "") -> ChannelId:
         self._counter += 1
         self._channels[self._counter] = topic
-        _logger.debug("Advertised topic %s → channel %d", topic, self._counter)
+        _logger.debug("[zmq] Advertised topic %s → channel %d", topic, self._counter)
         return ChannelId(self._counter)
 
     def publish(self, channel_id: ChannelId, payload: bytes, timestamp_ns: int) -> None:
@@ -88,7 +88,7 @@ class ZmqBackend(Backend):
 
         topic = self._channels.get(channel_id, "")
         if not topic:
-            _logger.warning("Publish to unknown channel %d", channel_id)
+            _logger.warning("[zmq] Publish to unknown channel %d", channel_id)
             return
 
         # 多帧: [topic, version+payload]

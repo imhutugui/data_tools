@@ -8,6 +8,8 @@
 
 #include "ws_protocol.hpp"  // kOpMessageData / kFoxgloveSubprotocol（与发布端共用）
 
+#include "datatools_logging.hpp"
+
 namespace datatools {
 namespace ws_sub_proto {
 
@@ -59,6 +61,9 @@ ParsedText parse_text(const std::string& text) {
         msg = Json::parse(text);
     } catch (const std::exception&) {
         out.kind = TextKind::Malformed;
+        // 每帧都可能走到这里（热路径），用 D 级：默认不刷屏，需要时
+        // 设 LPP_LOG_LEVEL=DEBUG 就能看到是哪些帧坏了。
+        LOG(D, "[ws-sub] 坏帧: JSON 解析失败, " << text.size() << " 字节");
         return out;
     }
 
@@ -105,6 +110,8 @@ DecodedFrame decode_frame(WsSubProtocol protocol, const std::string& data,
             try {
                 msg = Json::parse(data);
             } catch (const std::exception&) {
+                LOG(D, "[ws-sub] 坏帧: Raw 二进制头 JSON 解析失败, "
+                           << data.size() << " 字节");
                 return out;  // 坏帧
             }
             if (msg.at("op").as_string() == "binary") {

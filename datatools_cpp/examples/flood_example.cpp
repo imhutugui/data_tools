@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include "datatools_logging.hpp"
 
 namespace {
 
@@ -49,11 +50,11 @@ int main(int argc, char* argv[]) {
     try {
         pub.start();
     } catch (const std::exception& e) {
-        std::printf("[flood] FAIL: %s\n", e.what());
+        LOGF(E, "[flood] FAIL: %s", e.what());
         return 1;
     }
     const int channel_id = pub.advertise_proto<sensor_msgs::msg::pb::Imu>(topic);
-    std::printf("[flood] listening on port %u, channel=%d, pad=%d (%zu B/帧)\n",
+    LOGF(I, "[flood] listening on port %u, channel=%d, pad=%d (%zu B/帧)",
                 static_cast<unsigned>(pub.port()), channel_id, pad,
                 datatools::schema_bytes<sensor_msgs::msg::pb::Imu>().size() + pad * 8);
     std::fflush(stdout);
@@ -66,7 +67,7 @@ int main(int argc, char* argv[]) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    std::printf("[flood] clients=%zu, start flooding %d frames\n",
+    LOGF(I, "[flood] clients=%zu, start flooding %d frames",
                 pub.client_count(), count);
     std::fflush(stdout);
 
@@ -90,18 +91,18 @@ int main(int argc, char* argv[]) {
     // 给写队列一点时间消化/暴露水位
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-    std::printf("[flood] DONE published=%zu in %lldms\n",
+    LOGF(I, "[flood] DONE published=%zu in %lldms",
                 pub.published_count(), static_cast<long long>(elapsed_ms));
     const auto srv = pub.stats();
-    std::printf(
+    LOGF(I, 
         "[flood] STATS accepted=%zu closed=%zu drops_total=%zu"
-        " slowest_client=%zu(%zu drops)\n",
+        " slowest_client=%zu(%zu drops)",
         srv.accepted_clients, srv.closed_clients, srv.drops_total,
         srv.slowest_client_id, srv.slowest_client_drops);
     for (const auto& cs : pub.client_stats()) {
-        std::printf(
+        LOGF(I, 
             "[flood] CLIENT id=%llu remote=%s sent=%zu/%zuB queued=%zu"
-            " maxq=%zu dropped=%zu text=%zu sub=%d\n",
+            " maxq=%zu dropped=%zu text=%zu sub=%d",
             static_cast<unsigned long long>(cs.client_id), cs.remote.c_str(),
             cs.sent_frames, cs.sent_bytes, cs.queued_frames,
             cs.max_queued_frames, cs.dropped_frames, cs.received_text,

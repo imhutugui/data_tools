@@ -30,6 +30,7 @@
 
 #include "nav_msgs/msg/Odometry.pb.h"
 #include "sensor_msgs/msg/Imu.pb.h"
+#include "datatools_logging.hpp"
 
 #include <google/protobuf/descriptor.pb.h>
 #include <google/protobuf/dynamic_message.h>
@@ -51,7 +52,7 @@ void check(bool ok, const std::string& what) {
     ++g_total;
     if (!ok) {
         ++g_failed;
-        std::printf("  FAIL: %s\n", what.c_str());
+        LOGF(E, "  FAIL: %s", what.c_str());
     }
 }
 
@@ -60,7 +61,7 @@ void check_eq(const std::string& got, const std::string& want,
     ++g_total;
     if (got != want) {
         ++g_failed;
-        std::printf("  FAIL: %s\n    got : %s\n    want: %s\n", what.c_str(),
+        LOGF(E, "  FAIL: %s\n    got : %s\n    want: %s", what.c_str(),
                     got.c_str(), want.c_str());
     }
 }
@@ -149,15 +150,15 @@ static int run_json_tests() {
         ++g_total;
         if (!threw) {
             ++g_failed;
-            std::printf("  FAIL: expected throw for input: '%s'\n", s.c_str());
+            LOGF(E, "  FAIL: expected throw for input: '%s'", s.c_str());
         }
     }
 
     if (g_failed == 0) {
-        std::printf("[json-selftest] PASS (%d checks)\n", g_total);
+        LOGF(I, "[json-selftest] PASS (%d checks)", g_total);
         return 0;
     }
-    std::printf("[json-selftest] FAIL (%d/%d checks failed)\n", g_failed, g_total);
+    LOGF(E, "[json-selftest] FAIL (%d/%d checks failed)", g_failed, g_total);
     return 1;
 }
 
@@ -197,7 +198,7 @@ bool build_pool(const google::protobuf::FileDescriptorSet& fds,
                 google::protobuf::DescriptorPool& pool) {
     for (int i = 0; i < fds.file_size(); ++i) {
         if (pool.BuildFile(fds.file(i)) == nullptr) {
-            std::printf("  [debug] BuildFile failed for %s\n",
+            LOGF(I, "  [debug] BuildFile failed for %s",
                         fds.file(i).name().c_str());
             return false;
         }
@@ -347,13 +348,13 @@ static int run_schema_tests() {
     check(odom_pool.FindMessageTypeByName("nav_msgs.msg.pb.Odometry") != nullptr,
           "池中可按 schemaName 找到 nav_msgs.msg.pb.Odometry");
 
-    std::printf("[proto-schema] %d/%d checks passed\n", g_total - g_failed,
+    LOGF(I, "[proto-schema] %d/%d checks passed", g_total - g_failed,
                 g_total);
     if (g_failed != 0) {
-        std::printf("[proto-schema] FAIL (%d failures)\n", g_failed);
+        LOGF(E, "[proto-schema] FAIL (%d failures)", g_failed);
         return 1;
     }
-    std::printf("[proto-schema] PASS\n");
+    LOGF(I, "[proto-schema] PASS");
     return 0;
 }
 

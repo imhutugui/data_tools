@@ -19,6 +19,7 @@
 #include "tf2_zmq/LinearMath/Vector3.hpp"
 
 #include "geometry_msgs/msg/TransformStamped.pb.h"
+#include "datatools_logging.hpp"
 
 namespace tf2_zmq
 {
@@ -58,7 +59,9 @@ void fillOrWarnMessageForInvalidFrame(
   if (error_msg != nullptr) {
     *error_msg = s;
   } else {
-    std::cerr << "Warning: " << s << std::endl;
+    // 原来是 std::cerr + "Warning: " 前缀；级别交给 LOG 表达，前缀去掉免得
+    // 出现 "WARN  Warning: ..." 这种重复。
+    LOG(W, s);
   }
 }
 
@@ -123,22 +126,22 @@ bool BufferCore::setTransformImpl(
 
   bool error_exists = false;
   if (stripped_child_frame_id == stripped_frame_id) {
-    std::cerr << "TF_SELF_TRANSFORM: Ignoring transform from authority \"" << authority
-              << "\" with frame_id and child_frame_id \"" << stripped_child_frame_id
-              << "\" because they are the same" << std::endl;
+    LOG(E, "TF_SELF_TRANSFORM: Ignoring transform from authority \"" << authority
+           << "\" with frame_id and child_frame_id \"" << stripped_child_frame_id
+           << "\" because they are the same");
     error_exists = true;
   }
 
   if (stripped_child_frame_id.empty()) {
-    std::cerr << "TF_NO_CHILD_FRAME_ID: Ignoring transform from authority \"" << authority
-              << "\" because child_frame_id not set" << std::endl;
+    LOG(E, "TF_NO_CHILD_FRAME_ID: Ignoring transform from authority \"" << authority
+           << "\" because child_frame_id not set");
     error_exists = true;
   }
 
   if (stripped_frame_id.empty()) {
-    std::cerr << "TF_NO_FRAME_ID: Ignoring transform with child_frame_id \""
-              << stripped_child_frame_id << "\" from authority \"" << authority
-              << "\" because frame_id not set" << std::endl;
+    LOG(E, "TF_NO_FRAME_ID: Ignoring transform with child_frame_id \""
+           << stripped_child_frame_id << "\" from authority \"" << authority
+           << "\" because frame_id not set");
     error_exists = true;
   }
 
@@ -147,14 +150,13 @@ bool BufferCore::setTransformImpl(
     std::isnan(transform_in.getRotation().x()) || std::isnan(transform_in.getRotation().y()) ||
     std::isnan(transform_in.getRotation().z()) || std::isnan(transform_in.getRotation().w()))
   {
-    std::cerr << "TF_NAN_INPUT: Ignoring transform for child_frame_id \""
-              << stripped_child_frame_id << "\" from authority \"" << authority
-              << "\" because of a nan value in the transform ("
-              << transform_in.getOrigin().x() << " " << transform_in.getOrigin().y() << " "
-              << transform_in.getOrigin().z() << ") ("
-              << transform_in.getRotation().x() << " " << transform_in.getRotation().y() << " "
-              << transform_in.getRotation().z() << " " << transform_in.getRotation().w() << ")"
-              << std::endl;
+    LOG(E, "TF_NAN_INPUT: Ignoring transform for child_frame_id \""
+           << stripped_child_frame_id << "\" from authority \"" << authority
+           << "\" because of a nan value in the transform ("
+           << transform_in.getOrigin().x() << " " << transform_in.getOrigin().y() << " "
+           << transform_in.getOrigin().z() << ") ("
+           << transform_in.getRotation().x() << " " << transform_in.getRotation().y() << " "
+           << transform_in.getRotation().z() << " " << transform_in.getRotation().w() << ")");
     error_exists = true;
   }
 
@@ -166,12 +168,11 @@ bool BufferCore::setTransformImpl(
     QUATERNION_NORMALIZATION_TOLERANCE;
 
   if (!valid) {
-    std::cerr << "TF_DENORMALIZED_QUATERNION: Ignoring transform for child_frame_id \""
-              << stripped_child_frame_id << "\" from authority \"" << authority
-              << "\" because of an invalid quaternion in the transform ("
-              << transform_in.getRotation().x() << " " << transform_in.getRotation().y() << " "
-              << transform_in.getRotation().z() << " " << transform_in.getRotation().w() << ")"
-              << std::endl;
+    LOG(E, "TF_DENORMALIZED_QUATERNION: Ignoring transform for child_frame_id \""
+           << stripped_child_frame_id << "\" from authority \"" << authority
+           << "\" because of an invalid quaternion in the transform ("
+           << transform_in.getRotation().x() << " " << transform_in.getRotation().y() << " "
+           << transform_in.getRotation().z() << " " << transform_in.getRotation().w() << ")");
     error_exists = true;
   }
 
@@ -202,9 +203,9 @@ bool BufferCore::setTransformImpl(
     {
       frame_authority_[frame_number] = authority;
     } else {
-      std::cerr << "TF_OLD_DATA ignoring data from the past for frame "
-                << stripped_child_frame_id << " at time " << displayTimePoint(stamp)
-                << " according to authority " << authority << std::endl;
+      LOG(E, "TF_OLD_DATA ignoring data from the past for frame "
+           << stripped_child_frame_id << " at time " << displayTimePoint(stamp)
+           << " according to authority " << authority);
       return false;
     }
   }
@@ -340,7 +341,7 @@ void BufferCore::lookupTransformImpl(
       case TF2Error::TF2_LOOKUP_ERROR:
         throw LookupException(error_string);
       default:
-        std::cerr << "Unknown error code: " << static_cast<int>(retval) << std::endl;
+        LOG(E, "Unknown error code: " << static_cast<int>(retval));
         assert(0);
     }
   }
@@ -1267,7 +1268,7 @@ void BufferCore::_chainAsVector(
       case TF2Error::TF2_EXTRAPOLATION_ERROR: throw ExtrapolationException(error_string);
       case TF2Error::TF2_LOOKUP_ERROR: throw LookupException(error_string);
       default:
-        std::cerr << "Unknown error code: " << static_cast<int>(retval) << std::endl;
+        LOG(E, "Unknown error code: " << static_cast<int>(retval));
         assert(0);
     }
   }
@@ -1283,7 +1284,7 @@ void BufferCore::_chainAsVector(
         case TF2Error::TF2_EXTRAPOLATION_ERROR: throw ExtrapolationException(error_string);
         case TF2Error::TF2_LOOKUP_ERROR: throw LookupException(error_string);
         default:
-          std::cerr << "Unknown error code: " << static_cast<int>(retval) << std::endl;
+          LOG(E, "Unknown error code: " << static_cast<int>(retval));
           assert(0);
       }
     }

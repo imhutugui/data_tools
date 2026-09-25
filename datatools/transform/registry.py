@@ -6,7 +6,7 @@ datatools.transform.registry — 转换器路由注册表。
 
 from __future__ import annotations
 
-import logging
+from datatools.lpp_log import get_logger
 from typing import List, Optional
 
 from datatools.source.base import RawMessage
@@ -20,7 +20,7 @@ from datatools.transform.converters import (
     PointCloud2Converter,
 )
 
-_logger = logging.getLogger(__name__)
+_logger = get_logger(__name__)
 
 
 class ConverterRegistry:
@@ -38,7 +38,7 @@ class ConverterRegistry:
 
     def register(self, converter: TopicConverter) -> None:
         self._converters.append(converter)
-        _logger.debug("Registered converter: %s", type(converter).__name__)
+        _logger.debug("[registry] Registered converter: %s", type(converter).__name__)
 
     def register_standard_types(self) -> None:
         """注册内置的标准类型转换器。"""
@@ -63,7 +63,7 @@ class ConverterRegistry:
                     raw.timestamp_ns,
                     getattr(raw, "message_encoding", "cdr"),
                 )
-        _logger.warning("No converter for schema '%s' (topic '%s')", raw.schema_name, raw.topic)
+        _logger.warning("[registry] No converter for schema '%s' (topic '%s')", raw.schema_name, raw.topic)
         return None
 
     def supported_schemas(self) -> List[str]:

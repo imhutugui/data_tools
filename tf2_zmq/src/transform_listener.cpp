@@ -8,6 +8,7 @@
 #include <zmq.hpp>
 #include "geometry_msgs/msg/TransformStamped.pb.h"
 #include "tf2_msgs/msg/TFMessage.pb.h"
+#include "datatools_logging.hpp"
 
 namespace tf2_zmq
 {
@@ -107,7 +108,7 @@ void TransformListener::subscriptionCallback(
 {
   tf2_msgs::msg::pb::TFMessage msg;
   if (!msg.ParseFromString(serialized_data)) {
-    std::cerr << "Failed to parse TFMessage from ZMQ data" << std::endl;
+    LOG(E, "Failed to parse TFMessage from ZMQ data");
     return;
   }
 

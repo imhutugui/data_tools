@@ -25,6 +25,7 @@
 
 #include "nav_msgs/msg/Odometry.pb.h"
 #include "sensor_msgs/msg/Imu.pb.h"
+#include "datatools_logging.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -77,14 +78,14 @@ int main(int argc, char* argv[]) {
 
     const std::vector<std::string> topics = split_topics(topics_arg);
     if (topics.empty()) {
-        std::printf("[ecal-producer] FAIL: no topics\n");
+        LOGF(E, "[ecal-producer] FAIL: no topics");
         return 1;
     }
 
-    std::printf("[ecal-producer] publishing %d frames/topic to %zu topic(s):\n",
+    LOGF(I, "[ecal-producer] publishing %d frames/topic to %zu topic(s):",
                 count, topics.size());
     for (const auto& t : topics) {
-        std::printf("[ecal-producer]   %s -> eCAL '%s'\n",
+        LOGF(I, "[ecal-producer]   %s -> eCAL '%s'",
                     t.c_str(), datatools::to_ecal_topic(t).c_str());
     }
 
@@ -111,7 +112,7 @@ int main(int argc, char* argv[]) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     for (const auto& t : topics) {
-        std::printf("[ecal-producer] connected subscribers=%zu for '%s'\n",
+        LOGF(I, "[ecal-producer] connected subscribers=%zu for '%s'",
                     pub.subscriber_count(t), t.c_str());
     }
     std::fflush(stdout);
@@ -157,7 +158,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (i % 20 == 0 || i == count - 1) {
-            std::printf("[ecal-producer] published %d/%d (t=%lldms)\n",
+            LOGF(I, "[ecal-producer] published %d/%d (t=%lldms)",
                         i + 1, count, static_cast<long long>(ms_since_start));
             std::fflush(stdout);
         }
@@ -165,7 +166,7 @@ int main(int argc, char* argv[]) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
-    std::printf("[ecal-producer] DONE published=%zu topics=%zu\n",
+    LOGF(I, "[ecal-producer] DONE published=%zu topics=%zu",
                 pub.published_count(), pub.topic_count());
     pub.stop();
     return 0;
