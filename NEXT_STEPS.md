@@ -8,14 +8,13 @@
 
 ## 0. 结论（先看这里）
 
-**框架主体已经做完了，而且是扎实的。真正的缺口只有一个半。**
+**框架主体已经做完了，而且是扎实的。真正的缺口只剩一个。**
 
-1. **`rosservice` 类服务 = 0 行实现。** 这是 `IDEA.md` 原始需求里写死的第三条，
-   从项目第一天到今天，代码、设计文档、规划清单里**一次都没出现过**。
-   不是排期靠后，是漏项。
+1. **~~`rosservice` 类服务 = 0 行实现~~** ✅ **2026-09-26 已落地（R7 三期收官）**：
+   eCAL service 双侧 SDK + 12 服务契约 + 跨语言 e2e，见 §3.1。
 2. **C++ 侧缺 rosbag2 (.db3) 数据源。** Python 侧 09-23 刚补齐（commit `e662491`），
    C++ 侧至今没有 —— 双侧能力不对称。
-3. 其余（Linux 未验证、SLAM 回环为 0、e2e 并发 flaky）属于风险与质量问题，不是功能缺口。
+3. 其余（SLAM 回环为 0、真实数据全链路 E2E）属于风险与质量问题，不是功能缺口。
 
 ---
 
@@ -28,6 +27,9 @@
 | C++ | unit / proto / source / ws / ws_sub / ecal / xlang | **7/7 PASS**（2m37s） |
 
 两侧合计 **16/16 全绿**，`PROJECT_SUMMARY.md` 0.2 节的结论成立。
+
+> 注：上表为 2026-09-25 快照。R7 落地后（2026-09-26）C++ 侧增至 **9/9**
+> （新增 service 套件），且 `xmake e2e` 全链路 9 套件实测全 PASS。
 
 ### 1.1 修正：不是"并发 flaky"，是两处真实缺陷（本轮已修）
 
@@ -94,7 +96,8 @@
 | WebSocket 发布 / 订阅 | ✅ | ✅ | `backend/ws_backend.py` / `ws_publisher.cpp` + `ws_subscriber.cpp` |
 | ROS 风格 Node API | ✅ | — | `datatools/node.py:193`（rclpy 风格） |
 | 回放控制（倍速/暂停/**真 seek**/**step**） | ✅ | — | `datatools/control/playback.py`；R8 已落地（见 §3.5a） |
-| **Service / RPC** | ❌ | ❌ | 全仓库无实现，见 §3.1 |
+| **Service / RPC** | ✅ | ✅ | R7 已落地：`datatools/service/slam_service_{client,server}.py` /
+`datatools_cpp/src/service_{server,client}.cpp`，eCAL service 传输，见 §3.1 |
 
 **已打通的关键链路**（2026-09-26 更新）：`run_slam_test_v2.py` 走
 `datatools.source` + `datatools.transform` 读 MCAP → 抽取 slam_runner 离线目录 →
@@ -106,21 +109,27 @@
 
 ## 3. 缺口清单（按严重度）
 
-### 3.1 【需求漏项】Service / RPC 层完全缺失
+### 3.1 ~~【需求漏项】Service / RPC 层完全缺失~~ ✅ **2026-09-26 已落地（R7）**
 
-- **需求原文**（`IDEA.md:1`）："...通过通信中间件发布出去，供 slam、导航等算法使用，
-  **并提供类似 rosservice 之类的服务供算法使用**"
-- **现状**：Python 侧 `datatools/` 无任何 `service/rpc` 代码；C++ 侧
-  `datatools_cpp/include|src/` 无 `Service`/`REQ`/`REP` 相关实现。
-- **规划文档也没有**：`datatools/ARCHITECTURE.md:1035` 第 12 章"后续开发建议"
-  共 10 条（P0/P1/P2），**没有一条提到 service**。
-- **为什么这件事重要（不是凑需求）**：
-  pub/sub 只能"持续推流"，而 AGV 落地真实需要的是**请求-应答**语义：
-  - 导航侧问"当前位姿是多少 / 定位置信度如何" → 需要**查一次**
-  - 上层请求"重定位到地图 A 的 P 点" → 需要**下一次指令**
-  - 参数在线调整、保存地图、切换地图 → 都是 RPC，不是流
-  这类交互 pub/sub 表达不了（要么 hack 成一堆 topic，要么做不了）。
-  **研究阶段可以没有，落地到 AGV 必须有。**
+- **交付**（三期，commits `0dc2f72`/`00f2a59`/`7eb7e6f`）：
+  - 契约：`proto/slam_common/` 12 服务（GetPose/Relocalize/SetNavGoal/GetCostmap
+    分片/SetParam/GetParam/SaveMap/Optimize/GetStatus 等），规划与排障手册
+    `docs/R7_RPC_PLAN.md`；
+  - Python：`datatools/service/slam_service_{client,server}.py`（client 内置暖机
+    等待；server 测试桩可编程故障注入）；
+  - C++：`SlamServiceServer`/`SlamServiceClient` + mock provider 与 selfcheck
+    两个 example；
+  - e2e：`datatools_cpp/tests/service_e2e.py` 双场景跨语言对拍（A：C++ server ↔
+    Python client；B：Python 桩 ↔ C++ selfcheck 24 断言），`run_tests.py` 新增
+    `service` 套件进矩阵与 `xmake e2e`，Windows + WSL 双平台 PASS。
+- **两条关键红线**（同进程单测测不出，跨进程才暴露）：`CServiceClient` 必须在
+  `eCAL::Initialize` 之后构造；eCAL 6.1 client 注册暖机 ~1-2s（双平台一致）。
+  完整排障（netstat 法 + 已排除假因）见 `docs/R7_RPC_PLAN.md` §8。
+- **剩余**（属 slam_common 侧，非本项目）：slam_runner 接线 `SlamServiceServer`
+  + 12 handler 映射（接口都在 `ILocalizer`/`INavigationManager` 上，纯适配代码；
+  data_tools 侧 SDK/example/契约文档已交付）。传输选型注：走 eCAL 原生 service
+  而非 NEXT_STEPS 早前建议的 ZMQ REQ/REP——slam_runner 侧已是 eCAL 环境，
+  原生 service 免自建超时/序列化层，且双平台验证零额外依赖。
 
 ### 3.2 【能力不对称】C++ 侧缺 rosbag2 (.db3)
 
@@ -170,25 +179,13 @@
 
 ### P0 — 必须做
 
-**P0-1　设计并实现 Service / RPC 层**（唯一的真需求缺口）
+**P0-1　~~设计并实现 Service / RPC 层~~** ✅ **2026-09-26 已完成（R7，见 §3.1）**
 
-- 范围建议（三后端分期，不要一次全上）：
-  1. **先做 ZMQ**：`REQ/REP` 或 `DEALER/ROUTER`。理由：全平台支持、语义最直接、
-     现有 `Node` API 可直接扩展成 `node.create_service()` / `node.create_client()`
-     对齐 rclpy，学习成本最低。
-  2. **再做 eCAL**：eCAL 原生有 service 机制，Linux 落地场景需要。
-  3. **WS 最后**：Foxglove 协议有 service call 扩展，但优先级最低（可视化侧用不上）。
-- 必须先定的事：**请求/应答的 proto 约定与超时语义**。
-  建议新增 `datatools/proto/datatools_msgs/srv/`，每个服务一对 `Request`/`Response`
-  （与 ROS2 `.srv` 一一对应，便于以后接 ROS 生态）。
-- 首批服务建议只做 3 个，验证机制即可：
-  - `GetPose`（查当前位姿 + 协方差）
-  - `Relocalize`（请求重定位到指定地图/位姿）
-  - `SetParam` / `GetParam`（在线调参）
-- 交付物：Python + C++ 双侧可用的 service/client，带 e2e 测试（进现有套件矩阵）。
-- 代价：**这是本清单里最重的一项**。pub/sub 与 req/rep 是不同语义，
-  不是"再加一个 backend"就完事 —— `Backend`/`SubBackend` 抽象需要新增一条
-  Service 维度，消费端也要新增阻塞式调用 API。建议预留一个完整迭代。
+落地形态与早前建议不同：单后端（eCAL）而非三后端分期——pub/sub 三后端里只有
+eCAL 是 slam_runner 部署环境的原生件，service 需求（导航查位姿/下指令/调参）
+全部发生在 SLAM 侧，WS/Foxglove 可视化侧无 service call 诉求；契约/排障文档
+`docs/R7_RPC_PLAN.md`，e2e 进矩阵。proto 约定与超时语义两条前置已按原建议落实
+（顺序字段号 + 全部调用强制有限超时 + 失败也回包）。
 
 **P0-2　~~解除 `wsl.exe` 程序黑名单，跑一次 Linux 全量验证~~** ✅ **2026-09-26 已完成**
 
@@ -232,8 +229,8 @@
 
 > **~~Flaky 已修~~ → ~~Linux 验证（2026-09-26 全绿，风险敞口已消）~~ →
 > ~~帧格式/EOF/背压/真 seek（2026-09-26 随 R1-R6/R8 落地）~~ →
-> 集中一个迭代把 Service/RPC 做出来（唯一剩余需求缺口，与 slam_common 批次三对齐）
-> → 补 C++ 的 db3 与真实数据全链路 E2E。**
+> ~~Service/RPC（2026-09-26 R7 三期落地，唯一剩余需求缺口已消）~~ →
+> 补 C++ 的 db3 与真实数据全链路 E2E（当前仅剩的两个缺口）。**
 
 ---
 

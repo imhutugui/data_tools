@@ -20,15 +20,17 @@
 
 ### 0.2 自动化测试状态
 
-**R1–R6/R8 需求实现状态（2026-09-26，全部实测）**：R1 proto 迁移 ✅ /
+**R1–R8 需求实现状态（2026-09-26，全部实测）**：R1 proto 迁移 ✅ /
 R2 slam_runner e2e ✅ / R3 帧格式统一 ✅ / R4 EOF ✅ / R5 背压 ✅ /
-R6 逐点时刻保真 ✅ / R8 真 seek + step ✅（R7 RPC 按拍板不做）。
-需求清单见 `slam_common/docs/DATATOOLS_REQUIREMENTS.md`。
+R6 逐点时刻保真 ✅ / **R7 service/RPC ✅** / R8 真 seek + step ✅。
+R7 交付 eCAL service 双侧 SDK（`proto/slam_common` 12 服务 + Python/C++ client/server）
++ 跨语言 e2e，规划/契约/排障见 `docs/R7_RPC_PLAN.md`。需求清单见
+`slam_common/docs/DATATOOLS_REQUIREMENTS.md`。
 
 | 侧 | 套件 | 状态 |
 |---|---|---|
 | **Python**（`datatools`） | e2e / node / cross / ws / converters / ros1_parser / source_ros1 / rosbag1 / rosbag2 / platform_compat / lpp_log | **11/11 PASS**（2026-09-26 在 macOS/arm64 重跑亦 11/11；R8 后含 seek 套件） |
-| **C++**（`datatools_cpp`） | unit / proto / **logging** / source / ws / ws_sub / ecal / xlang | **8/8 PASS**（Windows + Linux 双平台；logging 为 2026-09-26 新增，见 [0.6](#06-统一日志规范-lpp)） |
+| **C++**（`datatools_cpp`） | unit / proto / **logging** / source / ws / ws_sub / ecal / xlang / **service** | **9/9 PASS**（Windows + Linux 双平台；logging 见 [0.6](#06-统一日志规范-lpp)；service 为 R7 新增，见 [0.7](#07-service--rpc-层-r7)） |
 | **`tf2_zmq`** | 5 个 `*_test` 二进制（`xmake e2e`） | **5/5 PASS**（Linux 连跑 3 轮全绿；Windows 全过 + subprocess 按 77 约定 SKIP） |
 | **`standalone_odometry`** | 无自动化测试 | ⚠️ 见 0.4 |
 
@@ -41,7 +43,7 @@ R6 逐点时刻保真 ✅ / R8 真 seek + step ✅（R7 RPC 按拍板不做）�
 | 阶段 | 结果 |
 |---|---|
 | Python（`datatools`） | ✅ **11 套件 PASS**（`verify_linux.sh` stage 1） |
-| `datatools_cpp` 构建 + 套件 | ✅ **build PASS + 8/8 PASS**（stage 2，`--ecal=y` 也单独验过：Linux eCAL 6.1.1 ↔ Python 新帧格式互验通过） |
+| `datatools_cpp` 构建 + 套件 | ✅ **build PASS + 9/9 PASS**（stage 2，`--ecal=y` 也单独验过：Linux eCAL 6.1.1 ↔ Python 新帧格式互验通过；R7 后含 service 套件，WSL 单独验证过） |
 | `tf2_zmq` 构建 | ✅ PASS（stage 4）；5 个测试二进制连跑 3 轮全绿（zmq_integration 11/11、subprocess 8/8） |
 | `standalone_odometry` | SKIP（`--skip-odometry`，脚手架待 R1 删除流程处理） |
 
@@ -130,6 +132,11 @@ bash tools/verify_linux.sh --skip-odometry  # 跳过最重的 standalone_odometr
 ### 0.5 近期提交脉络
 
 ```
+0dc2f72  feat(service): R7 期1——slam_common proto + Python client/server 桩
+00f2a59  feat(service): R7 期2——C++ service server/client + 双平台单测
+7eb7e6f  feat(service): R7 期3——跨语言 e2e + service 套件
+5720304  fix(e2e): xmake e2e 全链路跑通（套件过滤失效 + GBK 管道崩溃）
+6890a53/902b7f3  docs(r7): 跨进程排障手册（netstat 法 + 暖机时序）
 0133a7c  fix(datatools): 打通 Python 侧 WS 链路（发布端线程化 + 订阅端协议修正）
 b52c233  chore: 清理 CMake 迁移遗留与构建垃圾
 54602b1  feat(datatools_cpp): 实现 --selftest 内嵌服务端自检，修 xlang 套件配置
@@ -193,6 +200,26 @@ log.info("[zmq] 已发布 %d 帧", n)
 
 **CLI 的表格/列表输出不是日志**，继续用 `print()`。判断标准：这条信息是"程序的结果"
 （用户要的数据）还是"程序的状态"（排障用的旁白）。
+
+### 0.7 Service / RPC 层（R7）
+
+**2026-09-26 三期全部落地**（`NEXT_STEPS.md` §3.1 曾列为本项目唯一真需求缺口，已消除）。
+请求-应答语义补齐：导航查位姿/下指令、在线调参、保存地图等不再是 pub/sub hack。
+
+- **契约**：`proto/slam_common/` 12 个服务（Localization 3 + Navigation 4 + Admin 5），
+  顺序字段号；规划/契约/排障手册见 `docs/R7_RPC_PLAN.md`。
+- **Python**：`datatools/service/slam_service_client.py`（`wait_for_service()` 内置暖机等待）
+  + `slam_service_server.py` 测试桩（`mock_full_contract()` 与 C++ mock 逐值对齐，故障注入可编程）。
+- **C++**：`SlamServiceServer`（构造期预注册 12 method，未注册 handler 也回
+  `NOT_INITIALIZED`——失败也回包）/ `SlamServiceClient`（有限超时强制）+ mock provider
+  与 selfcheck client 两个 example。
+- **分片**：GetCostmap 走确定性分片协议（默认 1 MiB/片，严格序号，栅格 stamp 中途变化
+  即丢弃重拉），2.5MB 实测双平台逐字节一致。
+- **e2e**：`tests/service_e2e.py` 双场景（C++ server↔Python client、Python 桩↔C++
+  selfcheck 24 断言），Windows + WSL 双平台 PASS；`run_tests.py` 加 `service` 套件进矩阵。
+- **红线两条**（跨进程对拍才暴露，详见排障手册 §8.2/§8.3）：`CServiceClient`
+  必须在 `eCAL::Initialize` **之后**构造；eCAL 6.1 client 注册暖机 ~1-2s（双平台一致），
+  包装层已内置等待，新代码不要绕过。
 
 ---
 
@@ -718,7 +745,7 @@ R8 专项（`--start` 计时 + step 单步）：`C:/Python314/python.exe tools/_
 
 ```bash
 cd datatools_cpp
-C:/Python314/python.exe tests/run_tests.py            # 全量 7 套件（约 5~10 分钟）
+C:/Python314/python.exe tests/run_tests.py            # 全量 9 套件（约 5~10 分钟）
 C:/Python314/python.exe tests/run_tests.py ws_sub     # 单个套件
 ```
 
@@ -726,7 +753,8 @@ C:/Python314/python.exe tests/run_tests.py ws_sub     # 单个套件
 `--examples=n` 却要 build 定义在 `has_config("examples")` 分支里的 target，
 一直 FAIL，只跑单套件时没人发现。
 
-也可以走 `xmake e2e`（按当前配置自动挑已启用的后端套件）。
+也可以走 `xmake e2e`（跑全部套件，缺依赖自动 SKIP。不做配置过滤——xmake 3.0.9
+task on_run 域读配置不可信，实测三条路全失真，见 `docs/R7_RPC_PLAN.md` §8.7）。
 
 #### `tf2_zmq`
 
@@ -949,7 +977,7 @@ data_tools/
 |
 |-- datatools_cpp/                  # C++ 库（与 datatools 协议对齐）
 |   |-- src/{backend,source,transform}/
-|   |-- tests/run_tests.py          #   7 个套件的 Python 驱动
+|   |-- tests/run_tests.py          #   9 个套件的 Python 驱动
 |   `-- examples/
 |
 |-- tf2_zmq/                        # tf2 库（ZMQ 传输 TF）

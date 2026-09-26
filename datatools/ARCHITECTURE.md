@@ -1068,6 +1068,12 @@ python -m datatools serve /path/to/data.mcap --ipc
 - `create_sub_backend` 现支持 `zmq` / `ecal` / `ws` 三后端，`Node.create_subscription` 全后端可用
 - C++ 端：ZMQ 发布/订阅 + **eCAL 发布/订阅** + **WebSocket 发布端**（v1.5）+ **WebSocket 订阅端 `WsSubscriber`**（v1.7：Foxglove v1 / raw / 1B 前缀流，支持按 topic 订阅过滤）均已完成
 
+**5a. Service / RPC 层** ✅ 已完成（R7，2026-09-26，原规划漏项已补）
+- 传输选型 eCAL 原生 service（slam_runner 部署环境原生件，免自建超时/序列化层；WS 可视化侧无 service 诉求）
+- Python：`datatools/service/slam_service_{client,server}.py`；C++：`datatools_cpp/src/service_{server,client}.cpp`
+- 12 服务契约（`proto/slam_common/`）+ 跨语言 e2e（`service` 套件）；规划/契约/排障见 `docs/R7_RPC_PLAN.md`
+- 两条红线（client 构造顺序 / eCAL 6.1 注册暖机）见本文件 §10.3 条目 17/18 与 R7 手册 §8
+
 ### P1 — 中优先级
 
 **6. C++ 端标准 Proto 支持（对接 SLAM 算法）**
