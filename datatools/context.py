@@ -205,11 +205,15 @@ class Context:
 
     # seek 支持（R8：真 seek 时由 run 循环外的控制线程调用）
     def request_seek(self, target_ns: int) -> bool:
-        """请求 seek 到 target_ns；数据源支持时返回 True。"""
+        """R8: 真 seek——数据源定位 + 重置回放时钟；返回是否支持真定位。"""
         seek_to = getattr(self._source, "seek_to", None)
-        ok = bool(seek_to and seek_to(target_ns))
+        ok = bool(callable(seek_to) and seek_to(target_ns))
         self._playback.request_seek(target_ns)
         return ok
+
+    def step(self, n: int = 1) -> None:
+        """R8: 单步推进 n 条消息（暂停中调用有效；run 循环消费）。"""
+        self._playback.step(n)
 
     def run(self, stop_event: Optional[asyncio.Event] = None) -> RunStats:
         """
@@ -223,10 +227,22 @@ class Context:
         # R5: speed=0 表示全速回放（不 sleep），靠 tick 内部短路实现
         full_speed = self._playback.speed == 0.0
 
+        # R8: --start 快速定位——数据源支持 seek 时，先跳到目标时间所在
+        # chunk/位置再开始迭代（MCAP 跳 chunk、ROS1 跳 chunk、rosbag2 本就
+        # 走 SQL WHERE），而不是从头读完整个区间再逐条过滤。
+        start_ns = self._config.start_time_ns
+        if start_ns is not None:
+            seek_to = getattr(self._source, "seek_to", None)
+            if callable(seek_to):
+                try:
+                    seek_to(start_ns)
+                except Exception as exc:  # seek 失败不阻塞回放，退化为线性
+                    _logger.warning("[ctx] seek_to(%d) failed: %s", start_ns, exc)
+
         for idx, raw in enumerate(
             self._source.iter_messages(
                 topic_filter=self._config.topic_filter,
-                start_time_ns=self._config.start_time_ns,
+                start_time_ns=start_ns,
                 end_time_ns=self._config.end_time_ns,
                 max_frames=self._config.max_frames,
             )
@@ -239,9 +255,11 @@ class Context:
             if not full_speed:
                 self._playback.tick(raw.log_time_ns)
 
-            # 如果当前暂停，阻塞等待恢复
-            while self._playback.is_paused:
+            # 如果当前暂停，阻塞等待恢复（R8: 有单步请求时放行一条）
+            while self._playback.is_paused and self._playback.steps_pending == 0:
                 time.sleep(0.1)
+            if self._playback.steps_pending > 0:
+                self._playback.consume_step()
 
             self._stats.messages_read += 1
 
@@ -318,13 +336,19 @@ class Context:
         else:
             self._playback.set_speed(speed)
 
-    def seek(self, target_ns: int) -> None:
+    def seek(self, target_ns: int) -> bool:
         """
-        请求 seek 到指定时间戳（纳秒）。
-        仅在数据源支持 seek 时有效，否则重置 playback 状态。
+        R8: 真 seek 到指定时间戳（纳秒）。
+
+        数据源支持 seek_to() 时先定位（下次 run() 迭代从目标处继续），
+        再重置回放时钟；不支持时仅重置时钟（软 seek，旧行为）。
+        返回是否执行了真定位。
         """
+        seek_to = getattr(self._source, "seek_to", None)
+        ok = bool(callable(seek_to) and seek_to(target_ns))
         self._playback.request_seek(target_ns)
-        _logger.info("[ctx] Seek requested → %d ns", target_ns)
+        _logger.info("[ctx] Seek requested → %d ns (hard=%s)", target_ns, ok)
+        return ok
 
     def _ensure_source_open(self) -> None:
         """幂等地确保数据源已打开（start() 与 discover_topics() 共用）。"""

@@ -37,6 +37,8 @@ class PlaybackControl:
     _last_ns: Optional[int] = field(default=None, repr=False)      # 上一条消息的录制时间戳
     _pause_start_t0: Optional[float] = field(default=None, repr=False)
     _paused_ns: int = field(default=0, repr=False)                 # 累计暂停的录制时间偏移
+    # R8: 单步请求计数（暂停中 >0 时 run 循环放行一条消息后自减）
+    _steps_pending: int = field(default=0, repr=False)
 
     # ------------------------------------------------------------------
     # 公共 API
@@ -64,6 +66,10 @@ class PlaybackControl:
     @property
     def is_paused(self) -> bool:
         return self._pause_start_t0 is not None
+
+    def step(self, n: int = 1) -> None:
+        """R8: 单步推进 n 条消息（暂停中有效；run 循环消费）。"""
+        self._steps_pending += max(1, n)
 
     def tick(self, log_time_ns: int) -> None:
         """
@@ -106,6 +112,16 @@ class PlaybackControl:
             time.sleep(sleep_s)
 
         self._last_ns = log_time_ns
+
+    @property
+    def steps_pending(self) -> int:
+        """R8: 待放行的单步数（run 循环消费）。"""
+        return self._steps_pending
+
+    def consume_step(self) -> None:
+        """R8: run 循环放行一条消息后调用。"""
+        if self._steps_pending > 0:
+            self._steps_pending -= 1
 
     # ------------------------------------------------------------------
     # seek 支持 (由 Context 调用)

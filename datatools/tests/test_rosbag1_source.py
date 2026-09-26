@@ -411,6 +411,57 @@ def _test_downstream(check: _Checker, bag: str) -> None:
         src.close()
 
 
+def _test_seek(check: _Checker, bag: str, unchunked: str) -> None:
+    """R8: 真 seek——CHUNK_INFO 时间索引定位 + 迭代从目标 chunk 起读。"""
+    print("\n[seek] seek_to / supports_seek")
+    src = Ros1BagSource(bag)
+    src.open()
+    check.check("supports_seek()", src.supports_seek() is True)
+
+    # 目标 = 第 2 个 chunk 的起点（_T_LIVOX[1] = 1700000000s + 1.5ms），
+    # 应定位到 chunk2，chunk1 的消息不再出现
+    target = _ns(_T_LIVOX[1])
+    ok = src.seek_to(target)
+    check.check("seek_to(chunk2 起点) 返回 True", ok is True)
+    got = [m.timestamp_ns for m in src.iter_messages()]
+    check.check("seek 后不丢消息（3 条）", len(got) == 3, str(len(got)))
+    check.check("seek 后全部 >= 目标时间", all(t >= target for t in got), str(got))
+    check.check("第一条 = 目标时间的下一条",
+                got and got[0] == min(t for t in got), str(got[:1]))
+
+    # 目标早于所有 chunk → 从头读
+    src.seek_to(_ns(_T_SIMPLE[0]))
+    got2 = [m.timestamp_ns for m in src.iter_messages()]
+    check.check("seek 到起点 → 全量 6 条", len(got2) == 6, str(len(got2)))
+
+    # 目标晚于全部数据 → 空迭代（EOF 语义）
+    src.seek_to(_ns(_T_SIMPLE[2]) + 1_000_000_000)
+    got3 = [m.timestamp_ns for m in src.iter_messages()]
+    check.check("seek 越过末尾 → 空迭代", got3 == [], str(got3))
+    src.close()
+
+    # 未分块 bag：seek 可用（线性退化，正确性不变）
+    src2 = Ros1BagSource(unchunked)
+    src2.open()
+    check.check("未分块 supports_seek()（线性退化）", src2.supports_seek() is True)
+    src2.seek_to(_ns(_T_LIVOX[1]))
+    got4 = [m.timestamp_ns for m in src2.iter_messages()]
+    # 目标 1.5ms 之后：livox@1.5ms、simple@2ms、livox@2.5ms 共 3 条
+    check.check("未分块 seek 后剩下界内的 3 条（正确性）",
+                len(got4) == 3 and all(t >= _ns(_T_LIVOX[1]) for t in got4),
+                str(got4))
+    src2.close()
+
+    # seek 状态一次迭代即失效（重复迭代回到全量）
+    src3 = Ros1BagSource(bag)
+    src3.open()
+    src3.seek_to(target)
+    _ = list(src3.iter_messages())
+    got5 = [m.timestamp_ns for m in src3.iter_messages()]
+    check.check("seek 状态消费后失效 → 再次迭代全量 6 条", len(got5) == 6, str(len(got5)))
+    src3.close()
+
+
 def _test_cli(check: _Checker, bag: str) -> None:
     print("\n[6] CLI：list / topic / decode")
     buf = io.StringIO()
@@ -474,6 +525,7 @@ def main() -> int:
         _test_unchunked(check, unchunked)
         _test_downstream(check, bag)
         _test_cli(check, bag)
+        _test_seek(check, bag, unchunked)
     finally:
         for p in (bag, unchunked, not_bag):
             try:

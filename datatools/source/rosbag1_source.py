@@ -55,6 +55,7 @@ header 是若干 ``name=value`` 字段的串联（每项 ``uint32 field_len | "n
 
 from __future__ import annotations
 
+import bisect
 import bz2
 import io
 from datatools.lpp_log import get_logger
@@ -230,8 +231,15 @@ class Ros1BagSource(DataSource):
         #             / ("msg", conn_id, time_ns, data_off, data_len)
         self._segments: List[tuple] = []
         self._chunk_infos: List[Tuple[int, List[Tuple[int, int]]]] = []
+        # R8: chunk 时间索引 [(chunk_start_ns, chunk_end_ns, chunk_pos)]，
+        # 按 start 升序（来自 CHUNK_INFO 的 start_time/end_time + chunk_pos）。
+        # 顶层 MSG_DATA（未分块 bag）归入 end=+inf 的“顶层段”。
+        self._chunk_times: List[Tuple[int, int, int]] = []
         self._counts: Dict[str, int] = {}
         self._opened = False
+        # R8: seek 状态（一次迭代消费后失效）
+        self._seek_target_ns: Optional[int] = None
+        self._seek_eof = False
 
     # ------------------------------------------------------------------
     # 元信息
@@ -268,6 +276,7 @@ class Ros1BagSource(DataSource):
         self._connections.clear()
         self._segments.clear()
         self._chunk_infos.clear()
+        self._chunk_times.clear()
         self._counts.clear()
         self._opened = False
 
@@ -298,6 +307,12 @@ class Ros1BagSource(DataSource):
                         break
                     entries.append(struct.unpack_from("<II", data, i * 8))
                 chunk_infos.append((_u64(header.get("chunk_pos")), entries))
+                # R8: 建 chunk 时间索引（start/end 来自 CHUNK_INFO 头部）
+                self._chunk_times.append((
+                    _time_ns(header.get("start_time")),
+                    _time_ns(header.get("end_time")),
+                    _u64(header.get("chunk_pos")),
+                ))
             elif op == _OP_MSG_DATA:
                 # 未分块的 bag：消息直接位于顶层
                 self._segments.append((
@@ -386,8 +401,24 @@ class Ros1BagSource(DataSource):
         if not self._opened:
             self.open()
 
+        # R8: seek_to() 设置的目标优先——从定位到的 segment 起读（跳过更早的
+        # segment）；目标 segment 内更早的消息靠提升 start_time_ns 过滤掉。
+        # 一次迭代消费后即失效。
+        segments = self._segments
+        seek_target: Optional[int] = None
+        if self._seek_eof:
+            return
+        if self._seek_target_ns is not None:
+            seek_target = self._seek_target_ns
+            self._seek_target_ns = None
+            segments = self._segments_after_seek(seek_target)
+            # 目标 chunk 内可能含早于目标时间的消息：提升过滤下限。
+            # （调用方显式给的 start_time_ns 更晚时以调用方为准）
+            if start_time_ns is None or seek_target > start_time_ns:
+                start_time_ns = seek_target
+
         emitted = 0
-        for seg in self._segments:
+        for seg in segments:
             if max_frames > 0 and emitted >= max_frames:
                 return
 
@@ -411,6 +442,59 @@ class Ros1BagSource(DataSource):
                     return
                 yield msg
                 emitted += 1
+
+    def _segments_after_seek(self, target_ns: int) -> List[tuple]:
+        """R8: 返回从目标时间所在 segment 起的片段列表。
+
+        chunk 用 _chunk_times 二分定位；未命中（无索引的未分块 bag）返回
+        全部 segments，靠 start_time_ns 过滤兜底（退化为线性，正确性不变）。
+        """
+        if not self._chunk_times:
+            return self._segments
+        # 找最后一个 start_time <= target 的 chunk；目标时间落在其 [start, end]
+        # 内或之前（chunk 边界按时间排序，顺序块的语义即如此）
+        starts = [ct[0] for ct in self._chunk_times]
+        i = bisect.bisect_right(starts, target_ns) - 1
+        if i < 0:
+            # 目标早于所有 chunk：从头读（代价可忽略——目标本来就接近起点）
+            return self._segments
+        chunk_pos = self._chunk_times[i][2]
+        for idx, seg in enumerate(self._segments):
+            if seg[0] == "chunk" and seg[1] == chunk_pos:
+                return self._segments[idx:]
+        return self._segments
+
+    # ------------------------------------------------------------------
+    # 真 seek（R8）：CHUNK_INFO 的 start/end_time + chunk_pos 构成时间索引，
+    # bisect 定位目标 chunk；未分块 bag 无索引，退化为线性过滤。
+    # ------------------------------------------------------------------
+
+    def supports_seek(self) -> bool:
+        return True
+
+    def seek_to(self, timestamp_ns: int) -> bool:
+        """定位到 timestamp_ns 的下一条消息（按消息录制时间）。
+
+        记录目标时间；下一次 iter_messages() 从目标 chunk 起读，并用
+        start_time_ns 过滤掉 chunk 内更早的消息。目标晚于全部数据时
+        置 EOF 标记（下次迭代为空）。
+        """
+        if not self._opened:
+            self.open()
+        if not self._chunk_times:
+            # 未分块 bag：没有 chunk 级索引，无法跳读——但不报错，
+            # 记目标时间让迭代线性走到位（正确性优先于速度）。
+            self._seek_target_ns = int(timestamp_ns)
+            self._seek_eof = False
+            return True
+        last_end = max(ct[1] for ct in self._chunk_times)
+        if timestamp_ns > last_end:
+            self._seek_target_ns = None
+            self._seek_eof = True
+            return True
+        self._seek_target_ns = int(timestamp_ns)
+        self._seek_eof = False
+        return True
 
     def _iter_chunk(
         self,
