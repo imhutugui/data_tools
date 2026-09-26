@@ -51,6 +51,35 @@ set_languages("c++17")
 set_encodings("utf-8")
 
 -- ============================================================================
+-- 可选编译（R1 后续）：本工程是测试脚手架，依赖极重（PCL/Ceres/TBB）。
+--   - 独立构建（cd standalone_odometry && xmake）：默认开启，行为不变；
+--   - 被其它工程 includes() 引入：默认关闭，只有显式 --odometry=y 才编译，
+--     引用方（datatools_cpp 等）不会被动拖入重型依赖。
+-- 判据：os.projectdir() 是「主工程的根」。被 includes 时它指向引用方根目录，
+--     与本文件所在目录不同；独立构建时两者相同。
+--     注意 xmake 无官方 API 区分主/子工程，这个判据依赖该实现细节（实测 OK）。
+-- ⚠️ 判断必须用 get_config == nil 而不是 has_config：`xmake show` 等只读命令
+--     不加载配置，has_config 对未配置选项一律 false（会让独立构建也拿不到
+--     target，实测踩过；同 datatools_cpp/xmake.lua on_load 里的注释）。
+local _SELF_DIR = os.scriptdir()
+local _IS_STANDALONE = (path.absolute(os.projectdir()) == path.absolute(_SELF_DIR))
+            or (path.absolute(os.projectdir()) == path.absolute(path.directory(_SELF_DIR)))
+option("odometry", {default = true, showmenu = true,
+        description = "Build standalone_odometry targets (test scaffold; default off when included by other projects)"})
+local _odometry_opt = get_config("odometry")
+local _BUILD_ODOMETRY
+if _odometry_opt == nil then
+    _BUILD_ODOMETRY = _IS_STANDALONE   -- 未显式配置：独立=开，被引入=关
+else
+    _BUILD_ODOMETRY = _odometry_opt
+end
+if not _BUILD_ODOMETRY then
+    -- 引用方未显式开启：跳过全部 target 定义，也不注册任何包依赖。
+    -- 直接 return：add_requires(pcl/ceres/tbb...) 一行都不会执行。
+    return
+end
+
+-- ============================================================================
 -- 选项
 -- ============================================================================
 
