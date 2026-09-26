@@ -149,19 +149,19 @@ datatools/proto_gen/slam_common/            # Python gencode（同 ros2_std 的�
 
 ## 6. 实施排期（三期）
 
-**期 1 — proto + Python client/server（1~2 天）**
+**期 1 — proto + Python client/server（1~2 天）** ✅ 2026-09-26 完成（commit 0dc2f72，`tools/_r7_verify.py` 双平台 20/20 PASS）
 1. `proto/slam_common/**` 6 个 .proto + Python gencode 进 `datatools/proto_gen/slam_common/`。
 2. `datatools/service/` Python client（真实现）+ server 桩。
 3. 纯 Python 单测（桩 server ↔ client，含分片/超时/错误码注入）。
 4. 验收：`python tools/_r7_verify.py` 全绿。
 
-**期 2 — C++ server/client（2~3 天）**
+**期 2 — C++ server/client（2~3 天）** ✅ 2026-09-26 完成（SlamServiceServer/SlamServiceClient + `datatools_cpp_service_test` 31 断言，Windows MSVC + WSL eCAL 6.1.1 双平台全绿；构造期预注册 12 method + NOT_INITIALIZED 兜底，对齐 Python 桩语义）
 1. `datatools_cpp` 的 service 两文件 + 构建接线（xmake.lua：service 源独立 target 文件组，跟随 `--ecal=y`；不引 slam_common 头，handler 注册模式解耦）。
 2. C++ 单测（server 分发/未注册 method 回错误码/Parse 失败回包；client 超时/错误码透传）。
 3. Windows + WSL 双平台构建与单测。
 4. 验收：`datatools_cpp_unit_test` 扩展 + C++ 侧 e2e（example 进程对拍）。
 
-**期 3 — 跨语言 e2e + slam_runner 接线（1~2 天）**
+**期 3 — 跨语言 e2e + slam_runner 接线（1~2 天）**（待启动）
 1. Python client ↔ C++ example server（mock provider）跨进程互验；C++ client ↔ Python 桩 server 反向互验。
 2. `run_tests.py` 加 `service` 套件（进现有矩阵与 `xmake e2e`）。
 3. slam_common 侧接线属**那边的工作**：给 slam_runner 暴露 `SlamServiceServer` + 12 个 handler 映射（接口都在 `ILocalizer`/`INavigationManager` 上，纯适配代码）。data_tools 侧交付 SDK + example + 契约文档即为完成。

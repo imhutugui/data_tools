@@ -427,6 +427,20 @@ target("datatools_cpp")
     -- ----------------------------------------------------------------
     if has_config("ecal") then
         add_files("src/ecal_runtime.cpp", "src/ecal_publisher.cpp", "src/ecal_consumer.cpp")
+        -- R7: slam 服务端/客户端（eCAL 原生 service + proto/slam_common 生成码）。
+        -- 生成的 .pb.cc 由 protobuf rule 从 proto/slam_common/ 产出，同一 protoc。
+        -- ⚠️ 独立的 -I 根：slam_common 的 import 路径是 "slam_common/..."
+        -- （相对 ../proto），与 ros2_std 的 "sensor_msgs/..."（相对 ../proto/ros2_std）
+        -- 根不同，不能共用 PROTO_SRC_REL；include 路径 = slam_common 生成根，
+        -- 代码里 #include "slam_common/slam/v0/Xxx.pb.h"。
+        add_files("src/service_server.cpp", "src/service_client.cpp")
+        local SLAM_PROTO_DIR = path.join(os.projectdir(), "../proto")
+        local SLAM_PROTO_REL = path.relative(SLAM_PROTO_DIR, os.projectdir())
+        add_files(path.join(SLAM_PROTO_DIR, "slam_common/**/*.proto"), {
+            proto_rootdir = SLAM_PROTO_REL:gsub("%.%.", "__"),
+            proto_flags = {"-I" .. SLAM_PROTO_REL},
+            proto_public = true
+        })
         if is_plat("linux") then
             -- Linux: eCAL 6.1.1 deb，头/库都在系统默认路径（/usr/include、
             -- /usr/lib/x86_64-linux-gnu），无需 linkdirs。库名 = Windows 安装树同名
@@ -540,6 +554,12 @@ end
 -- 数据源层自检: datatools_cpp_source_test [builtin | bag <f> | mcap <f>]
 if has_config("tests") and has_config("source") then
     datatools_add_target("datatools_cpp_source_test", "binary", "tests/test_source.cpp", "lz4")
+end
+
+-- R7 期 2: slam service 单测（同进程 server+client roundtrip，eCAL 专用）。
+-- 场景对齐 tools/_r7_verify.py（期 1 Python 验收）。
+if has_config("tests") and has_config("ecal") then
+    datatools_add_target("datatools_cpp_service_test", "binary", "tests/test_service.cpp")
 end
 
 if has_config("examples") then
