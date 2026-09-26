@@ -17,6 +17,8 @@
 
 #include <ecal/ecal.h>
 
+#include <chrono>
+#include <thread>
 #include <utility>
 
 namespace datatools {
@@ -57,10 +59,28 @@ struct SlamServiceClient::Impl {
 
 SlamServiceClient::SlamServiceClient(const std::string& service_name,
                                      const std::string& process_name)
-    : _impl(new Impl(service_name.empty() ? "slam" : service_name)) {
+    : _impl(nullptr) {
+    // ⚠️ 顺序硬约束：必须先 eCAL Initialize，再构造 CServiceClient。
+    // 在 Initialize 之前构造的 client 永远不会完成注册——跨进程不可发现、
+    // IsConnected 恒 false；同进程测试因进程内捷径而掩盖此顺序错误。
     if (!ecal_acquire(process_name)) {
-        _impl.reset();
         throw std::runtime_error("SlamServiceClient: eCAL initialize failed");
+    }
+    try {
+        _impl.reset(new Impl(service_name.empty() ? "slam" : service_name));
+    } catch (...) {
+        ecal_release();
+        throw;
+    }
+    // ⚠️ eCAL 6.1 client 注册暖机（跨进程实测，双平台一致）：构造后其自身
+    // 注册需要约一个 registration_refresh 周期（~1-2s）才能传播到 server，
+    // 期间发起的调用必然超时（响应无法路由回 client）。这里同步等
+    // IsConnected()==True（最多 2s），把暖机从首次调用挪到构造期。
+    const auto warmup_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (!_impl->client.IsConnected() &&
+           std::chrono::steady_clock::now() < warmup_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 }
 

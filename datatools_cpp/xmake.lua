@@ -570,6 +570,9 @@ if has_config("examples") then
     if has_config("ecal") then
         datatools_add_target("datatools_ecal_producer_example", "binary", "examples/ecal_producer_example.cpp")
         datatools_add_target("datatools_ecal_consumer_example", "binary", "examples/ecal_consumer_example.cpp")
+        -- R7 期 3: slam service mock provider + client（跨语言 e2e 用）
+        datatools_add_target("datatools_slam_service_server_example", "binary", "examples/slam_service_server_example.cpp")
+        datatools_add_target("datatools_slam_service_client_example", "binary", "examples/slam_service_client_example.cpp")
     end
     if has_config("ws") then
         datatools_add_target("datatools_ws_publisher_example", "binary", "examples/ws_publisher_example.cpp")
@@ -623,6 +626,8 @@ task("e2e")
         end
         if get_config("ecal") then
             table.insert(argv, "ecal")
+            -- R7 期 3: slam service 跨语言 e2e（依赖 eCAL + examples）
+            table.insert(argv, "service")
         end
         if #argv == 1 then
             raise("none of the test suites are available: enable --zmq=y / --ws=y / --ecal=y")

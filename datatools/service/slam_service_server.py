@@ -199,3 +199,96 @@ class SlamServiceStubServer:
             return chunk.SerializeToString()
 
         self.set_handler("GetCostmap", _handler)
+
+    def mock_full_contract(self) -> None:
+        """注入与 C++ mock provider 完全一致的 12 method 契约。
+
+        契约值单一事实来源：datatools_cpp/examples/slam_service_server_example.cpp
+        头注释（跨语言对拍两侧逐值一致）。场景 B（C++ selfcheck ↔ 本桩）用。
+        """
+        # #1 SetInitialPose → code 0
+        resp = LocalizationService_pb2.SetInitialPoseResponse()
+        resp.status.CopyFrom(_ok_status())
+        self.set_response("SetInitialPose", resp)
+
+        # #2 Relocalize → 2 假设 score 0.9/0.5, map_id="test_map"
+        resp = LocalizationService_pb2.RelocalizeResponse()
+        resp.status.CopyFrom(_ok_status())
+        h0 = resp.hypotheses.add()
+        h0.pose.x = 1.0
+        h0.pose.qw = 1.0
+        h0.score = 0.9
+        h0.map_id = "test_map"
+        h1 = resp.hypotheses.add()
+        h1.pose.x = 2.0
+        h1.pose.y = 1.0
+        h1.pose.qw = 1.0
+        h1.score = 0.5
+        h1.map_id = "test_map"
+        self.set_response("Relocalize", resp)
+
+        # #3 GetPose / #4 SetNavGoal / #7 GetCostmap（已有便捷构造器）
+        self.mock_get_pose(1.5, -2.0, 0.3, 1734946645319000000)
+        self.mock_nav_not_started()
+        self.mock_costmap_chunks(2_500_000, 1_048_576)
+
+        # #5 SetWaypoints → goal_id = 路点数
+        def _set_waypoints(request_bytes: bytes) -> bytes:
+            req = NavigationService_pb2.SetWaypointsRequest()
+            req.ParseFromString(request_bytes)
+            out = NavigationService_pb2.SetWaypointsResponse()
+            out.status.CopyFrom(_ok_status())
+            out.goal_id = len(req.waypoints)
+            return out.SerializeToString()
+
+        self.set_handler("SetWaypoints", _set_waypoints)
+
+        # #6 CancelNav → code 0
+        resp = NavigationService_pb2.CancelNavResponse()
+        resp.status.CopyFrom(_ok_status())
+        self.set_response("CancelNav", resp)
+
+        # #8 SetParam → code 0
+        resp = AdminService_pb2.SetParamResponse()
+        resp.status.CopyFrom(_ok_status())
+        self.set_response("SetParam", resp)
+
+        # #9 GetParam → "mock_key"→int 7；其它 PARAM_NOT_FOUND
+        def _get_param(request_bytes: bytes) -> bytes:
+            req = AdminService_pb2.GetParamRequest()
+            req.ParseFromString(request_bytes)
+            out = AdminService_pb2.GetParamResponse()
+            if req.key == "mock_key":
+                out.status.CopyFrom(_ok_status())
+                out.value.int_value = 7
+            else:
+                out.status.code = -1
+                out.status.error_name = Status_pb2.ERROR_CODE_PARAM_NOT_FOUND
+                out.status.message = f"param not found: {req.key}"
+            return out.SerializeToString()
+
+        self.set_handler("GetParam", _get_param)
+
+        # #10 SaveMap → path(空则 /tmp/mock_map) + ".pgm"
+        def _save_map(request_bytes: bytes) -> bytes:
+            req = AdminService_pb2.SaveMapRequest()
+            req.ParseFromString(request_bytes)
+            out = AdminService_pb2.SaveMapResponse()
+            out.status.CopyFrom(_ok_status())
+            out.saved_path = (req.path or "/tmp/mock_map") + ".pgm"
+            return out.SerializeToString()
+
+        self.set_handler("SaveMap", _save_map)
+
+        # #11 Optimize → code 0
+        resp = AdminService_pb2.OptimizeResponse()
+        resp.status.CopyFrom(_ok_status())
+        self.set_response("Optimize", resp)
+
+        # #12 GetStatus → navigating / goal_state=2 / last_pose_ns=42
+        resp = AdminService_pb2.GetStatusResponse()
+        resp.status.CopyFrom(_ok_status())
+        resp.mode = "navigating"
+        resp.goal_state = 2
+        resp.last_pose_ns = 42
+        self.set_response("GetStatus", resp)

@@ -23,6 +23,7 @@ Ubuntu / macOS / Windows 三平台行为一致。
     ws_sub     WebSocket 订阅端（多协议 + 订阅过滤 + TLS + 重连）
     ecal       eCAL 往返（小/大载荷、多 topic、订阅端离线）
     xlang      C++ ↔ Python 跨语言互验（需要 Python 侧依赖）
+    service    slam service 跨进程/跨语言双向 e2e（需要 eCAL + Python 侧依赖）
 
 退出码:
     0   全部通过
@@ -631,6 +632,64 @@ def suite_xlang(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 套件 7: service — slam service 跨进程/跨语言双向 e2e (R7 期 3)
+# ---------------------------------------------------------------------------
+
+
+def suite_service(args) -> int:
+    """编排 tests/service_e2e.py 的两个场景：
+
+      A. C++ mock provider ↔ Python client
+      B. Python 桩 ↔ C++ client example（selfcheck 24 断言）
+
+    依赖 eCAL + Python 侧 protobuf（datatools proto_gen）；缺失则 SKIP。
+    注意构建 opts 必须 examples=y —— 两个 service example target 定义在
+    xmake.lua 的 has_config("examples") 分支里。
+    """
+    c = Checker("service")
+    log("[service] slam service 跨进程/跨语言双向 e2e")
+
+    # Python 侧依赖：datatools 包（proto_gen + service 包装层）+ eCAL 绑定
+    missing = []
+    for probe in ("import datatools.service.slam_service_client",
+                  "import datatools.service.slam_service_server",
+                  "import ecal.nanobind_core"):
+        # datatools 包在项目根（非 site-packages），必须以项目根为 cwd
+        p = run([PYTHON, "-c", probe], cwd=PROJECT_ROOT, timeout=60)
+        if p.returncode != 0:
+            missing.append(probe.split()[-1].rsplit(".", 1)[-1])
+    if missing:
+        c.skip("service suite", f"缺 Python 模块: {', '.join(missing)}")
+        return _finish(c)
+
+    bdir = BUILD_ROOT / "service"
+    opts = ["-m", "release", "--zmq=n", "--ecal=y", "--examples=y", "--tests=n"]
+    if not xmake_config(bdir, opts):
+        c.skip("service suite", "configure failed (eCAL 未安装?)")
+        return _finish(c)
+    if not xmake_build(bdir, ["datatools_slam_service_server_example",
+                              "datatools_slam_service_client_example"]):
+        c.fail("build service examples")
+        return _finish(c)
+    c.ok("build service examples")
+
+    e2e = TESTS_DIR / "service_e2e.py"
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    if IS_WINDOWS:
+        # eCAL 运行时 DLL（Popen 拉起 C++ example 时需要）
+        win_ecal_bin = Path("D:/Programs/eCAL/bin")
+        if win_ecal_bin.is_dir():
+            env["PATH"] = str(win_ecal_bin) + os.pathsep + env["PATH"]
+    p = run([PYTHON, str(e2e), str(bdir)], timeout=600, env=env)
+    out = (p.stdout or "")[-1500:]
+    c.check(p.returncode == 0, "A: C++ server ↔ Python client / B: Python stub ↔ C++ selfcheck",
+            f"exit={p.returncode}\n{out}")
+
+    return _finish(c)
+
+
+# ---------------------------------------------------------------------------
 # 汇总
 # ---------------------------------------------------------------------------
 
@@ -643,6 +702,7 @@ SUITES = {
     "ws_sub": (suite_ws_sub, "WebSocket 订阅端"),
     "ecal": (suite_ecal, "eCAL 往返"),
     "xlang": (suite_xlang, "C++ ↔ Python 互验"),
+    "service": (suite_service, "slam service 跨进程/跨语言双向 e2e"),
 }
 
 

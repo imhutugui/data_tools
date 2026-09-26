@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import time
 from typing import Optional
 
 import datatools.proto_gen  # noqa: F401  (注入 sys.path)
@@ -31,6 +32,12 @@ SERVICE_NAME = "slam"
 DEFAULT_TIMEOUT_MS = 500
 COSTMAP_TIMEOUT_MS = 5000
 COSTMAP_DEFAULT_CHUNK = 1 << 20  # 1 MiB（服务端默认；硬上限 4 MiB）
+
+# ⚠️ eCAL 6.1 实测（Windows/Linux 双端一致）：ServiceClient 构造后其自身注册
+# 需要约一个 registration_refresh 周期（~1-2s）才能传播到 server，
+# 期间发起的调用必然超时（server 收到请求但响应无法路由回 client）。
+# 因此长生命周期 client 在首次调用前应等待 is_connected()==True；
+# 短生命周期脚本用 wait_for_service() 阻塞到就绪。
 
 
 class CallResult:
@@ -85,6 +92,37 @@ class SlamServiceClient:
         # C++ 侧的 ServiceResponseVecT 出参形式不存在。
         # CallState 枚举成员也是大写（EXECUTED/FAILED/NONE/TIMEOUTED）。
         self._call_state_executed = getattr(nb, "CallState", None)
+
+    # ------------------------------------------------------------------
+    # 服务就绪等待（eCAL 6.1 client 注册暖机，见模块头注释）
+    # ------------------------------------------------------------------
+    def wait_for_service(self, timeout_ms: int = 5000) -> bool:
+        """阻塞到 client 与至少一个 server 实例建立连接（或超时）。
+
+        eCAL 6.1 的 client 构造后注册需要 ~1-2s 才传播到 server，
+        期间调用必然超时；首次调用前等 is_connected() 可消除该暖机失败。
+
+        Returns:
+            True = 已连接；False = 超时仍未连接（server 不在线）。
+        """
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while time.monotonic() < deadline:
+            try:
+                if self._client.is_connected():
+                    return True
+            except AttributeError:
+                # 旧绑定无 is_connected：退化为固定暖机等待
+                time.sleep(0.2)
+                return True
+            time.sleep(0.05)
+        return False
+
+    def is_connected(self) -> bool:
+        """client 是否已与至少一个 server 实例建立连接。"""
+        try:
+            return bool(self._client.is_connected())
+        except AttributeError:
+            return False
 
     # ------------------------------------------------------------------
     # 内部：统一调用 + 失败也回包

@@ -16,6 +16,9 @@
 | Python 绑定 | `ecal.nanobind_core.ServiceServer`（`set_method_callback`）+ `ServiceClient`（`call_with_response`，同样有 `DEFAULT_TIME_ARGUMENT`）；注意 `import ecal` 后 `dir(ecal)` 为空列表，必须显式 `import ecal.nanobind_core` |
 | 双平台 eCAL 版本 | Windows 与 Linux 均为 eCAL 6.x（service API 一致）；Linux 6.1.1 deb + 系统 protobuf 3.12.4 已随 R9 打通 |
 | GetCostmap 分片威胁 | eCAL service 单次 response 是 `std::string`，20 MB 栅格虽能塞进去，但默认 UDP 组播/共享内存配置下大包易丢；**分片是硬要求**（R7 验收第三条） |
+| **CServiceClient 必须在 `eCAL::Initialize` 之后构造** | 构造顺序早于 Initialize 时 client 永不注册（跨进程不可见、`IsConnected()` 恒 false、调用全部超时）；同进程单测被进程内捷径掩盖（期 2 曾漏过，期 3 跨进程对拍才暴露）。`service_client.cpp` 已改为先 `ecal_acquire` 再构造 Impl |
+| **eCAL 6.1 client 注册暖机 ~1-2s（双平台一致）** | client 构造后其自身注册需约一个 registration_refresh 周期才传播到 server，期间调用必然超时；`is_connected()`/`IsConnected()` 在 t≈1.0s 翻转 true，此后调用 100% 成功。两侧包装层已内置等待（Python `wait_for_service()`；C++ 构造尾部轮询 2s） |
+| Windows 下 eCAL 监控 API 全部失效 | Python `get_monitoring` RuntimeError、C++ `eCAL::Monitoring::GetMonitoring` 失败、`ecal_mon_cli.exe -l` 挂死。跨进程排障改用 `netstat -ano | grep <PID>` 看 server 的 `LISTENING 0.0.0.0:<动态端口>` |
 
 > ⚠️ R3 已统一帧格式 `[8B BE ts][1B ver][payload]`——**service 请求/响应不复用该格式**。
 > RPC 是独立语义（无 topic、无时间戳归并需求），request/response 直接裸 proto 序列化。
@@ -87,8 +90,8 @@ datatools_cpp/
   include/datatools_cpp/service_types.hpp     # 与 proto 生成的 Status/错误码一一对应的 C++ enum/struct 转换助手
   src/service_server.cpp
   src/service_client.cpp
-  examples/slam_service_server_example.cpp    # 期 3 e2e 用
-  examples/slam_service_client_example.cpp
+  examples/slam_service_server_example.cpp    # 期 3：mock provider（契约单一事实来源，见头注释）
+  examples/slam_service_client_example.cpp    # 期 3：--selfcheck 24 断言 + 单发命令
 ```
 
 **server 分发器模式**（解耦：datatools_cpp 不 include slam_common 头）：
@@ -161,9 +164,9 @@ datatools/proto_gen/slam_common/            # Python gencode（同 ros2_std 的�
 3. Windows + WSL 双平台构建与单测。
 4. 验收：`datatools_cpp_unit_test` 扩展 + C++ 侧 e2e（example 进程对拍）。
 
-**期 3 — 跨语言 e2e + slam_runner 接线（1~2 天）**（待启动）
-1. Python client ↔ C++ example server（mock provider）跨进程互验；C++ client ↔ Python 桩 server 反向互验。
-2. `run_tests.py` 加 `service` 套件（进现有矩阵与 `xmake e2e`）。
+**期 3 — 跨语言 e2e + slam_runner 接线（1~2 天）** ✅ 2026-09-26 完成（data_tools 侧交付；slam_runner 接线属 slam_common 侧另做）
+1. Python client ↔ C++ example server（mock provider）跨进程互验；C++ client ↔ Python 桩 server 反向互验：`tests/service_e2e.py` 场景 A/B 双 PASS（Windows + WSL 双平台）；C++ selfcheck 24 断言 ↔ C++ mock provider 也已验证。跨语言对拍契约单一事实来源：`slam_service_server_example.cpp` 头注释 + Python 桩 `mock_full_contract()`（两侧逐值一致）。
+2. `run_tests.py` 加 `service` 套件（`xmake e2e` 的 ecal 分支自动带上）。
 3. slam_common 侧接线属**那边的工作**：给 slam_runner 暴露 `SlamServiceServer` + 12 个 handler 映射（接口都在 `ILocalizer`/`INavigationManager` 上，纯适配代码）。data_tools 侧交付 SDK + example + 契约文档即为完成。
 
 ## 7. 风险与预案
