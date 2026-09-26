@@ -192,6 +192,8 @@ datatools/proto_gen/slam_common/            # Python gencode（同 ros2_std 的�
 | 同进程单测全过，跨进程就挂 | 构造顺序 bug 被进程内捷径掩盖（§8.2 场景） | §8.2 |
 | 偶发首调用超时、之后全好 | eCAL 6.1 注册暖机 ~1-2s | §8.3 |
 | 排障时行为诡异、时好时坏 | 残留僵尸 server 进程抢了服务名 | §8.5 |
+| `xmake e2e` 只跑 logging，其它套件静默消失 | task on_run 域读配置不可信，套件被错误过滤 | §8.7 |
+| 套件在 `xmake e2e` 下莫名崩溃，单独跑却正常 | 管道环境 GBK 编码崩在 `↔` 等字符 | §8.7 |
 
 ### 8.2 真根因一：client 构造必须在 `eCAL::Initialize` 之后
 
@@ -265,4 +267,35 @@ pkill -f "datatools_slam_service_[sei]"   # ⚠️ 模式加字符类避自匹�
 
 另：Windows 默认代码页 GBK，Python subprocess 读子进程输出一律显式
 `encoding="utf-8", errors="replace"`，并设 `PYTHONIOENCODING=utf-8`。
+
+### 8.7 编排侧：xmake task 与 Python 驱动的三个坑（R7 期 3 实测）
+
+跑全链路 `xmake e2e` 验证时揪出，均已修（commit 5720304）。凡是「task/脚本
+里按配置挑套件」的写法都适用：
+
+**① xmake 3.0.9 task `on_run` 域读配置不可信。** 三条路实测全部与持久化
+配置不一致：`has_config`、全局 `get_config`、甚至
+`import("core.project.config") + config.load() + config.get`——持久化
+zmq/ws/ecal 全 true 时，on_run 里只有 zmq 可见；而同一份 config.load
+代码在 `xmake l <脚本>` 域却能读全。临时 lua 探针
+（`xmake l _probe.lua` 打印 `config.get(...)`）是验证此类问题的有效手段。
+**修法**：别在 on_run 里按配置过滤，改为跑全部套件、缺依赖由
+run_tests.py 自行 SKIP（SKIP 不判 FAIL）。
+
+**② `xmake f -o <独立目录>` 会改写全局持久化配置。** run_tests.py 各套件
+用独立构建目录（`.xmake_tests/<套件>`），但每次 `xmake f` 都在重写全局
+配置——e2e 跑完后持久化配置 = 最后一个套件的选项（如 zmq-only）。
+**推论**：不要依赖 e2e 之前的 `xmake f` 状态；e2e 跑完需重新配置日常
+开发环境。
+
+**③ GBK 管道下 `↔`(U+2194) 编码崩溃。** `xmake e2e` 的管道环境里 Python
+stdout 默认走本地编码（Windows GBK）：中文能过，`↔` 直接
+`UnicodeEncodeError` 崩掉整个套件——单跑正常、进 task 就挂，极具迷惑性。
+**修法**（两层都上）：Python 驱动入口对 stdout/stderr
+`reconfigure(encoding="utf-8", errors="replace")`；调用方
+（xmake task）`os.setenv("PYTHONIOENCODING", "utf-8")` 兜底子进程。
+
+**排障手法附注**：`cmd //c "... | tail"` 里管道会吞退出码（需
+`set -o pipefail`），且 xmake 失败时输出常被 tail 截掉。验证 exit code
+一律落文件再 `echo $?`：`xmake ... > /tmp/x.log 2>&1; echo $?`。
 
