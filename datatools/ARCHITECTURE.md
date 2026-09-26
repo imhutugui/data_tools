@@ -936,7 +936,9 @@ python -m datatools serve /path/to/data.mcap --ipc
 13. **MCAP `publish_time` ≠ 传感器时间**：各传感器上报延迟不同（实测同文件 LiDAR +134ms、IMU +13ms），用 `publish_time` 填 `header.stamp` 静止时无异常、运动后 LIO 发散 —— 转换器必须优先 CDR 内 `header.stamp`（详见 §4.3）
 14. **C++/macOS 拷贝的构建目录不可信**：`standalone_odometry/build/` 从 macOS 拷来（CMakeCache 指向 `/Users/wenbow`，二进制为 Mach-O），Linux 上报 `Exec format error` —— 需全新 `build_lnx/`；Ubuntu 20.04 适配要点：glog 无 CMake config（用 `cmake/FindGlog.cmake`，只导出变量避免与 Ceres 自带 FindGlog 冲突 `glog::glog` target）、yaml-cpp 0.6 无 `yaml-cpp::yaml-cpp` target（变量大小写 `YAML_CPP_LIBRARIES`）、boost::filesystem 是 `copy_option` 单数
 15. **尾部 IMU 永远排不空**：`syncPackage` 只在消费 LiDAR 时弹出早于 `lidar_end` 的 IMU，流尾 IMU（晚于最后一帧 LiDAR）永远留在队列 —— 排空条件只能等 LiDAR 清空 + 宽限期，不能等 IMU 队列空（否则永久挂起）
-9. **websockets v17 `ws.connect(url)` 不要传 `subprotocols=[]`**：传空列表会 HTTP 400，直接用 `await ws_lib.connect(url)` 即可
+16. **websockets v17 `ws.connect(url)` 不要传 `subprotocols=[]`**：传空列表会 HTTP 400，直接用 `await ws_lib.connect(url)` 即可
+17. **eCAL service 跨进程排障：两个真根因先查**：① `CServiceClient` 必须在 `eCAL::Initialize` **之后**构造，否则 client 永不注册（同进程单测被进程内捷径掩盖，只有跨进程才暴露）；② eCAL 6.1 client 注册暖机 ~1-2s（双平台一致），窗口内调用必然超时，包装层已内置等待（Python `wait_for_service()` / C++ 构造尾部轮询）。完整症状速查表与已排除假因清单见 `docs/R7_RPC_PLAN.md` §8
+18. **Windows 下 eCAL 监控 API 全部失效**：Python `get_monitoring` RuntimeError、C++ `eCAL::Monitoring::GetMonitoring` 失败、`ecal_mon_cli.exe -l` 挂死。跨进程排障用 `netstat -ano | grep <PID>` 看 server `LISTENING 0.0.0.0:<动态端口>` / client `SYN_SENT` 替代（手法见 `docs/R7_RPC_PLAN.md` §8.4）
 
 ---
 

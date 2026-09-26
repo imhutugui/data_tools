@@ -178,3 +178,91 @@ datatools/proto_gen/slam_common/            # Python gencode（同 ros2_std 的�
 | `SetMethodCallback` 的 `SServiceMethodInformation` 要求 request/response 类型名匹配 | 双方统一用 `req_type_name/resp_type_name = "proto:<MessageFQN>"`；期 1 冒烟即验证 |
 | proto 目录变更影响现有 `--proto_src_dir` 用户 | `proto/slam_common/` 是新增目录，不动 `proto/ros2_std/`；`tf2_zmq` 的 proto_src_dir 指向 interfaces，也不受影响 |
 | slam_runner 侧 handler 需要访问 ILocalizer 内部状态 | 属 slam_common 侧适配工作，data_tools 侧只交付 SDK/example/契约文档，避免跨项目改代码（契约 §5 的"两边点头"） |
+
+## 8. 跨进程排障手册（R7 期 3 实测经验）
+
+> 期 3 跨进程对拍时排查「client 调用全部超时」花了半天，最后发现是两个真根因
+> + 一堆假因。此节沉淀有效手段与已排除项，后续踩到同类问题先对照这里。
+
+### 8.1 症状速查
+
+| 症状 | 最可能原因 | 对应小节 |
+|---|---|---|
+| client `IsConnected()`/`is_connected()` 恒 false，调用全超时 | ① client 构造早于 `eCAL::Initialize`；② 还在暖机窗口内 | §8.2 / §8.3 |
+| 同进程单测全过，跨进程就挂 | 构造顺序 bug 被进程内捷径掩盖（§8.2 场景） | §8.2 |
+| 偶发首调用超时、之后全好 | eCAL 6.1 注册暖机 ~1-2s | §8.3 |
+| 排障时行为诡异、时好时坏 | 残留僵尸 server 进程抢了服务名 | §8.5 |
+
+### 8.2 真根因一：client 构造必须在 `eCAL::Initialize` 之后
+
+`CServiceClient` 在 `eCAL::Initialize` **之前**构造时：client 永不注册到
+registration 层 —— 跨进程不可见、`IsConnected()` 恒 false、一切调用超时。
+**同进程单测完全测不出来**（eCAL 对进程内调用有捷径，不经过注册传播），
+只有跨进程对拍才暴露。我们的 `service_client.cpp` 曾踩此坑（Impl 先建、
+`ecal_acquire` 后行），已改为构造函数内先 `ecal_acquire` 再建 Impl。
+
+修法（所有 client 包装层通用）：**构造顺序 = 先保证 eCAL 已初始化，再构造
+任何 CServiceClient/ServiceClient**。Python 侧 `ecal.nanobind_core` 同理。
+
+### 8.3 真根因二：eCAL 6.1 client 注册暖机 ~1-2s（双平台一致）
+
+client 构造成功 ≠ 立即可调：client 自身的注册需约一个 registration_refresh
+周期（实测 1~2s）才传播到 server，**窗口内调用必然超时**。实测时序：
+构造后 `IsConnected()` 在 t≈1.03s 翻转 true，此后调用 100% 成功。
+
+两侧包装层已内置处理，新代码不要绕过：
+
+- Python：`SlamServiceClient.wait_for_service(timeout_ms=5000)`（构造后先调它）；
+- C++：`SlamServiceClient` 构造尾部同步轮询 `IsConnected()` 最多 2s（调用方无感）。
+
+编排/测试脚本注意：**server 进程也要等注册**（起进程后 sleep ≥2s 或等 ready
+信号），否则第一个 client 调用可能落在 server 注册传播前。
+
+### 8.4 有效手段：netstat 替代监控 API
+
+**Windows 下 eCAL 监控 API 全部失效**（实测：Python `get_monitoring`
+RuntimeError、C++ `eCAL::Monitoring::GetMonitoring` 失败、`ecal_mon_cli.exe -l`
+挂死），不能靠它们看注册状态。替代手法：
+
+```bash
+# 1. 找进程 PID
+#    Windows:                       WSL/Linux:
+tasklist | grep -i slam_service    # pgrep -af datatools_slam_service
+
+# 2. 看 server 是否已监听（注册成功的标志）
+#    Windows（Git Bash）:
+netstat -ano | grep <PID>          # 应有  TCP  0.0.0.0:<动态端口>  LISTENING
+
+# 3. 看 client 是否在尝试连接
+netstat -ano | grep <PID>          # SYN_SENT 指向 server 端口 = 注册已传播；
+                                   # 一条到 server 端口的条目都没有 = 未传播（回 §8.2/§8.3）
+```
+
+配套排查法（定位是库行为还是自己代码）：**对照矩阵** —— 裸 nanobind/C API
+vs 本仓库包装层 × C++ server vs Python 桩 × C++ client vs Python client，
+哪个组合挂哪组合通，一眼圈定问题层。
+
+### 8.5 已排除的假因（别再浪费时间）
+
+| 假因 | 结论 |
+|---|---|
+| Windows 防火墙 | 普通 TCP 本机回环 + LAN 全通，非肇因 |
+| 组播 join 报 10049（127/8 段） | 确实存在，但 pub/service 走 TCP/SHM 不受影响 |
+| SHM vs network 模式切换 | 两模式下症状一致，非肇因 |
+| 双端 eCAL 版本不匹配 | 实测双端均 6.1.1 |
+| client 需预声明 method_information_set | 裸 client 空集合也能通 |
+
+### 8.6 进程干净检查（编排前必做）
+
+残留的僵尸 server 会抢服务名，让新起的服务对拍行为诡异。排障时先清场：
+
+```bash
+# Windows（Git Bash）:                          # WSL/Linux:
+taskkill //F //IM datatools_slam_service_server_example.exe
+pkill -f "datatools_slam_service_[sei]"   # ⚠️ 模式加字符类避自匹配，
+                                          #    否则 pkill 匹配到自己命令行把 shell 杀掉
+```
+
+另：Windows 默认代码页 GBK，Python subprocess 读子进程输出一律显式
+`encoding="utf-8", errors="replace"`，并设 `PYTHONIOENCODING=utf-8`。
+
