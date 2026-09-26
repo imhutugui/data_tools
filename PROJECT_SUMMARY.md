@@ -23,16 +23,52 @@
 | 侧 | 套件 | 状态 |
 |---|---|---|
 | **Python**（`datatools`） | e2e / node / cross / ws / converters / ros1_parser / source_ros1 / rosbag1 / rosbag2 / platform_compat / lpp_log | **11/11 PASS**（2026-09-26 在 macOS/arm64 重跑亦 11/11） |
-| **C++**（`datatools_cpp`） | unit / proto / **logging** / source / ws / ws_sub / ecal / xlang | **7/7 PASS**（logging 为 2026-09-26 新增，见 [0.6](#06-统一日志规范-lpp)） |
-| **`tf2_zmq`** | 5 个 `*_test` 二进制（`xmake e2e`） | ⚠️ task 已写，**API 逐个验证过，完整 e2e 未跑通**（详见下） |
+| **C++**（`datatools_cpp`） | unit / proto / **logging** / source / ws / ws_sub / ecal / xlang | **8/8 PASS**（Windows + Linux 双平台；logging 为 2026-09-26 新增，见 [0.6](#06-统一日志规范-lpp)） |
+| **`tf2_zmq`** | 5 个 `*_test` 二进制（`xmake e2e`） | **5/5 PASS**（Linux 连跑 3 轮全绿；Windows 全过 + subprocess 按 77 约定 SKIP） |
 | **`standalone_odometry`** | 无自动化测试 | ⚠️ 见 0.4 |
 
 跑法见 [6.6](#66-自动化测试)。
 
 ### 0.3 ⚠️ 平台验证：Windows 全通过，macOS 只验了 Python 侧
 
-**C++ 侧的 Linux/macOS 验证仍是空白 —— 这是当前最大的风险敞口。**
-项目定位是 Ubuntu/macOS 优先，但三份 `xmake.lua` 与全部 C++ 测试**只在 Windows/MSVC 上实测通过**。
+**2026-09-26 Linux（WSL Ubuntu-22.04）验证已补齐，最大风险敞口已消除：**
+
+| 阶段 | 结果 |
+|---|---|
+| Python（`datatools`） | ✅ **11 套件 PASS**（`verify_linux.sh` stage 1） |
+| `datatools_cpp` 构建 + 套件 | ✅ **build PASS + 8/8 PASS**（stage 2，`--ecal=y` 也单独验过：Linux eCAL 6.1.1 ↔ Python 新帧格式互验通过） |
+| `tf2_zmq` 构建 | ✅ PASS（stage 4）；5 个测试二进制连跑 3 轮全绿（zmq_integration 11/11、subprocess 8/8） |
+| `standalone_odometry` | SKIP（`--skip-odometry`，脚手架待 R1 删除流程处理） |
+
+官方验收：`bash tools/verify_linux.sh --skip-odometry` → **RESULT: PASS**（FAILED none）。
+
+**关键方案变更：Linux 上弃用 xrepo protobuf-cpp，改用系统 protobuf。**
+背景：xrepo protobuf-cpp 22+ 拖带 abseil（60+ 相互引用的静态库），GNU ld 单向扫描
+链不过（此前实测 19 个 undefined reference，§8 缺陷 A）；曾验证 `-Wl,--start-group`
+重链可绕，但更好的解法是釜底抽新——Ubuntu 22.04 的系统 protobuf 3.12.4
+（`libprotobuf-dev` + `protobuf-compiler`，.so 无静态库序问题，且正是 eCAL deb
+构建所用版本）。落地：两份 `xmake.lua` 在 Linux 分支用 `/usr/bin/protoc` 生成 +
+`add_syslinks("protobuf")` 链接，Windows/macOS 仍走 xrepo。**注意：protobuf 版本
+切换后必须 `rm -rf build/.gens`（或整个 build/），不同 protoc 的 gencode 混编会报
+`runtime_version.h` 不存在或 gencode #error。**
+
+**附带修复（新 MSVC 2026 工具链暴露）：**
+- `tf2_zmq/include/tf2_zmq/impl/convert.hpp`：补 `toMsg`/`fromMsg` 前置声明，
+  修 GCC 两阶段名字查找（§8 缺陷 B，此前 Linux 编译不过的唯一阻塞）。
+- `thirdparty/lpp/log++.h` + `datatools_logging.hpp`：文件级 `push_macro` 防护
+  `ERROR/DEBUG/WARNING`（wingdi.h 宏经 windows.h 链入后污染枚举常量名）。
+- `datatools_logging.hpp` 的 `LOGF` 改为直接路由 `LOG_2`（MSVC 2026 传统预处理器
+  对变参套变参计数错误）；两份 `xmake.lua` Windows 分支全局加 `/Zc:preprocessor`。
+- `zmq_integration_test` / `subprocess_integration_test`：修 slow-joiner 竞态
+  （静态/更新变换改 1s 重发窗口）与 CMake 时代硬编码路径（改 `/proc/self/exe` 定位）。
+- `tests/run_tests.py` 的 `find_binary`：Windows 上优先 `.exe`（避免撞上另一平台
+  同名 ELF 报 WinError 193）。
+
+macOS 侧遗留问题（网络不可达导致 C++ 包拉不下来）见下，仍未变：
+
+**C++ 侧的 macOS 验证仍是空白。**
+项目定位是 Ubuntu/macOS 优先，但三份 `xmake.lua` 与全部 C++ 测试已在 Windows/MSVC 与
+Linux/GCC 上实测通过，唯 macOS 未验（github 不可达，boost/protobuf-cpp/cppzmq 拉不到源码）。
 
 **2026-09-26 macOS（arm64）实况**：
 
@@ -63,8 +99,10 @@ bash tools/verify_linux.sh --skip-odometry  # 跳过最重的 standalone_odometr
 ```
 
 本机（Windows 开发机）**有 WSL**：Ubuntu-22.04，磁盘在 `E:\WSL\Ubuntu-2204`，
-`.wslconfig` 已按开发环境配置（24GB 内存 / mirrored 网络）。但当前会话环境把
-`wsl.exe` 列入程序黑名单，**无法调用**，需到 安全中心 → 命令安全 → 程序黑名单 移除后才可用。
+`.wslconfig` 已按开发环境配置（24GB 内存 / mirrored 网络）。~~`wsl.exe` 曾被安全策略
+列入程序黑名单~~ → **2026-09-26 已解除**，上表的 Linux 验证即在 WSL 内完成。
+注意 WSL 内额外装了 eCAL 6.1.1 deb + `libprotobuf-dev`/`protobuf-compiler`
+（`--ecal=y` 与系统 protobuf 路线的依赖）。
 
 ### 0.4 ⚠️ 已知限制（动手前先读）
 

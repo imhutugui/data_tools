@@ -191,17 +191,25 @@ int main()
 
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
-    // Send static transform: map -> odom (stays fixed)
-    auto ts = makeTransform("map", "odom", 10.0, 0.0, 0.0,
-                            0.0, 0.0, 0.0, 1.0);
-    static_broadcaster.sendTransform(ts);
+    // 重复发送：ZMQ SUB 的订阅注册在 connect 之后异步完成（slow joiner），
+    // 注册完成前发出的消息会被静默丢弃 —— 静态变换只发一次时，订阅晚到
+    // 即永久丢失（Linux 实测复现：time=999 查询落在动态缓存的旧边上）。
+    // 静态变换是幂等数据，重复投递无副作用；1 秒窗口覆盖慢盘 I/O 下的注册延迟。
+    for (int i = 0; i < 20; ++i) {
+      // Send static transform: map -> odom (stays fixed)
+      auto ts = makeTransform("map", "odom", 10.0, 0.0, 0.0,
+                              0.0, 0.0, 0.0, 1.0);
+      static_broadcaster.sendTransform(ts);
 
-    // Send static transform: base_footprint -> camera (stays fixed)
-    ts = makeTransform("base_footprint", "camera", 0.0, 0.0, 0.5,
-                       0.0, 0.0, 0.0, 1.0);
-    static_broadcaster.sendTransform(ts);
+      // Send static transform: base_footprint -> camera (stays fixed)
+      ts = makeTransform("base_footprint", "camera", 0.0, 0.0, 0.5,
+                         0.0, 0.0, 0.0, 1.0);
+      static_broadcaster.sendTransform(ts);
 
-    LOG(I, "  [static_broadcaster] Published 2 static transforms");
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    LOG(I, "  [static_broadcaster] Published 2 static transforms x20");
   });
 
   static_broadcaster_thread.join();
@@ -299,13 +307,15 @@ int main()
       true);                 // spin_thread
 
     // Give the listener time to connect (handles slow joiner)
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
     // Create updater broadcaster on the separate port
     tf2_zmq::TransformBroadcaster updater(UPDATE_ENDPOINT);
 
     // Send in a loop so the subscriber has multiple chances to receive
-    for (int i = 0; i < 5; ++i) {
+    // （1 秒窗口，理由同 Phase 2 的 slow joiner 注释；此前 5 次窗口太短，
+    //   慢盘下轮询重试耗尽时还拿的是 Phase 1 的旧值）
+    for (int i = 0; i < 20; ++i) {
       auto ts = makeTransform("odom", "base_link", 100.0, 200.0, 300.0,
                               0.0, 0.0, 0.0, 1.0);
       updater.sendTransform(ts);

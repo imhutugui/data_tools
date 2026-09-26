@@ -218,7 +218,7 @@ void test_concurrent_sinks() {
   {
     std::vector<std::thread> workers;
     for (int t = 0; t < kThreads; ++t) {
-      workers.emplace_back([t] {
+      workers.emplace_back([t, kPerThread] {
         for (int i = 0; i < kPerThread; ++i) LOGF(I, "t%d i%d", t, i);
       });
     }

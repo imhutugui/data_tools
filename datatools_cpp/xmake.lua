@@ -31,6 +31,14 @@ set_languages("c++17")
 -- 否则源码里的中文注释/字符串会按 GBK 解析而告警或乱码。
 set_encodings("utf-8")
 
+-- /Zc:preprocessor: MSVC 一致性预处理器（**全局**，所有 target 都要——
+-- 写在单个 target 里不会随 add_deps 传播，examples/tests 依旧用旧行为）。
+-- lpp 的变参宏套变参宏（LOGF→LOG→LPP_VA_SELECT）在传统预处理器下计数错误、
+-- 误派发到 LOG_1 报 C4002/C2838/C2086（MSVC 2026 实测）；GCC/Clang 不受影响。
+if is_plat("windows") then
+    add_cxflags("/Zc:preprocessor", {force = true})
+end
+
 -- ============================================================================
 -- 选项
 -- ============================================================================
@@ -68,12 +76,13 @@ option("tests",    {default = true, showmenu = true,
 -- ============================================================================
 -- 路径
 -- ============================================================================
--- proto 定义与 standalone_odometry 共用同一份 .proto（单一事实来源），
--- 因此默认指向项目外目录；可用 --proto_src_dir=... 覆盖。
+-- proto 单一事实来源在本仓库 proto/ros2_std/（R1 迁移：原先借用
+-- ../standalone_odometry/proto_gen/cpp/ros2_std，该目录是测试脚手架、已计划删除）。
+-- 可用 --proto_src_dir=... 覆盖。
 -- 注意: 这里用 os.projectdir()（配置期求值），不能用 $(projectdir)（构建期变量）。
 local _proto_opt = get_config("proto_src_dir")
 local PROTO_SRC_DIR = (_proto_opt and _proto_opt ~= "") and _proto_opt
-    or path.join(os.projectdir(), "../standalone_odometry/proto_gen/cpp/ros2_std")
+    or path.join(os.projectdir(), "../proto/ros2_std")
 
 -- 仓库自带的预生成代码（历史路径: <proto_root>/gen）
 local _prebuilt_opt = get_config("proto_prebuilt_dir")
@@ -145,7 +154,16 @@ if not has_config("ecal") then
     --   在库 target 的 on_load 里用 target:data_set("protobuf.protoc", <path>) 传给
     --   内置 rule（rules/protobuf/proto.lua:34 优先读这个 data key）。
     --   好处：不新增包实例、不需要网络、protoc 与 runtime 版本天然一致。
-    add_requires("protobuf-cpp", {system = false})
+    --
+    -- R9/Linux（2026-09-26）：Linux 上一律改用**系统 protobuf**（libprotobuf-dev +
+    -- protobuf-compiler，Ubuntu 22.04 = 3.12.4，正是 eCAL deb 构建所用版本），
+    -- 不引入 xrepo protobuf-cpp —— 22+ 版本拖着 abseil（60+ 相互引用的静态库），
+    -- GNU ld 单向扫描链不过（verify_linux 实测 19 个 undefined reference，
+    -- 手动 -Wl,--start-group 重链可过，即 §8 缺陷 A）。系统 protobuf 是 .so，
+    -- 无静态库序问题；protoc 与 runtime 同源，版本天然一致。Windows/macOS 维持 xrepo。
+    if not is_plat("linux") then
+        add_requires("protobuf-cpp", {system = false})
+    end
 end
 
 if has_config("zmq") then
@@ -154,9 +172,11 @@ if has_config("zmq") then
     add_requires("cppzmq", {system = false})
 end
 
-if has_config("ecal") then
+if has_config("ecal") and not is_plat("linux") then
     -- eCAL 是本机预装（xrepo 包只做探测/链接，见 xmake-repo packages/e/ecal），
     -- system = true 走包里的 on_fetch，直接返回 D:/Programs/eCAL（或 ECAL_DIR）。
+    -- Linux 走系统 deb（Ubuntu 22.04: ecal 6.1.1，头/库都在系统默认路径），
+    -- 直接 add_syslinks，见 target 内 eCAL 分支；不引入 xrepo ecal 包。
     add_requires("ecal", {system = true})
 end
 
@@ -224,6 +244,33 @@ target("datatools_cpp")
         if get_config("ecal") == true and is_plat("macosx") then
             raise("eCAL has no official macOS build; disable it with --ecal=n")
         end
+
+        -- ----------------------------------------------------------------
+        -- protoc 解析（内置 protobuf.cpp rule 优先读 target:data("protobuf.protoc")，
+        -- 读不到才 find_tool —— rules/protobuf/proto.lua:34）。
+        -- ----------------------------------------------------------------
+        -- Linux: /usr/bin/protoc（protobuf-compiler deb，与系统 libprotobuf 同版本）。
+        if is_plat("linux") then
+            if not os.isfile("/usr/include/google/protobuf/message.h") then
+                raise("system protobuf not found: sudo apt install libprotobuf-dev protobuf-compiler")
+            end
+            if os.isfile("/usr/bin/protoc") then
+                target:data_set("protobuf.protoc", "/usr/bin/protoc")
+            end
+        elseif not has_config("ecal") then
+            -- Windows/macOS: protoc 直接取自已装好的 protobuf-cpp installdir，
+            -- 不引入 protoc 空壳包（背景见顶部依赖注释）。
+            local pkg = target:pkg("protobuf-cpp")
+            if pkg then
+                local protoc = path.join(pkg:installdir(), "bin",
+                                         is_plat("windows") and "protoc.exe" or "protoc")
+                if os.isfile(protoc) then
+                    target:data_set("protobuf.protoc", protoc)
+                else
+                    wprint("protobuf-cpp 未提供 protoc（%s），将回退到 PATH 查找", protoc)
+                end
+            end
+        end
     end)
 
     -- ----------------------------------------------------------------
@@ -284,26 +331,18 @@ target("datatools_cpp")
     -- protoc 只是构建期工具，不需要 public。
     -- eCAL 开启时 protobuf 头/lib/protoc 由 ecal 包提供（见顶部依赖注释）。
     if not has_config("ecal") then
-        add_packages("protobuf-cpp", {public = true})
-        -- 不再 add_packages("protoc")：protoc 是空壳 binary 包，会另起一个
-        -- protobuf-cpp + abseil 实例（abseil#1），而该实例的 CMake configure
-        -- 在本机必然失败（CMAKE_CXX_COMPILER not found）——详见顶部依赖注释。
-        --
-        -- 改为把 protoc 可执行文件直接钉到**已装好的** protobuf-cpp installdir，
-        -- 并通过 target:data_set("protobuf.protoc", ...) 交给内置 rule
-        -- （rules/protobuf/proto.lua:34 优先读这个 key，读不到才 find_tool）。
-        -- 这样 protoc 与 protobuf runtime 天然同版本，也不会新增包实例。
-        on_load(function (target)
-            local pkg = target:pkg("protobuf-cpp")
-            if not pkg then return end
-            local protoc = path.join(pkg:installdir(), "bin",
-                                     is_plat("windows") and "protoc.exe" or "protoc")
-            if os.isfile(protoc) then
-                target:data_set("protobuf.protoc", protoc)
-            else
-                wprint("protobuf-cpp 未提供 protoc（%s），将回退到 PATH 查找", protoc)
-            end
-        end)
+        if is_plat("linux") then
+            -- Linux: 系统 libprotobuf.so（默认搜索路径）。链接挂在静态库的
+            -- syslinks 上，会随 add_deps 传播到最终可执行文件的链接行。
+            -- protoc 解析统一放在本 target 的 on_load 里（一个 target 只能有一个
+            -- on_load，不能在这里再挂一个）。
+            add_syslinks("protobuf")
+        else
+            add_packages("protobuf-cpp", {public = true})
+            -- 不再 add_packages("protoc")：protoc 是空壳 binary 包，会另起一个
+            -- protobuf-cpp + abseil 实例（abseil#1），而该实例的 CMake configure
+            -- 在本机必然失败（CMAKE_CXX_COMPILER not found）——详见顶部依赖注释。
+        end
     end
 
     if has_config("proto_autogen") then
@@ -312,8 +351,8 @@ target("datatools_cpp")
         -- 这样彻底消除「仓库预生成代码的 gencode 版本与本机 protobuf runtime 不匹配」
         -- 这一类问题（CMake 版靠一次 try_compile 探测来兜底，属于绕路）。
         add_rules("protobuf.cpp")
-        -- 本项目 .proto 根在项目之外（与 standalone_odometry 共用同一份），
-        -- 内置 rule 的两处路径约定必须同时满足：
+-- 本项目 .proto 根在仓库内 proto/ros2_std/（单一事实来源）。
+-- 内置 rule 的两处路径约定必须同时满足：
         --   1) proto_rootdir 会被拼成 --cpp_out（proto.lua:115）
         --      → 必须是「源文件目录」经 ..→__ 消毒后的形式（target.lua:1684），
         --        否则 xmake 期望的 .pb.cc 路径与 protoc 实际写出的路径不一致，
@@ -388,9 +427,19 @@ target("datatools_cpp")
     -- ----------------------------------------------------------------
     if has_config("ecal") then
         add_files("src/ecal_runtime.cpp", "src/ecal_publisher.cpp", "src/ecal_consumer.cpp")
-        -- public: DATATOOLS_CPP_HAS_ECAL 公开传播，下游头文件（proto_utils.hpp 等）
-        -- 会条件包含 <ecal/...> 和 eCAL 自带的 protobuf 头，必须一起传播。
-        add_packages("ecal", {public = true})
+        if is_plat("linux") then
+            -- Linux: eCAL 6.1.1 deb，头/库都在系统默认路径（/usr/include、
+            -- /usr/lib/x86_64-linux-gnu），无需 linkdirs。库名 = Windows 安装树同名
+            -- （lib 前缀 / .so 后缀由 ld 处理）。ecal_protobuf_base 是静态 .a，
+            -- 必须排在 protobuf 之前（GNU ld 单向扫描）—— syslinks 保持列出顺序。
+            -- eCAL 头文件会拉入 <google/protobuf/...>，系统 protobuf 一并链接。
+            add_syslinks("ecal_core", "ecal_core_c", "ecal_core_pb", "ecal_app_pb",
+                         "ecal_ecaltime_pb", "ecal_protobuf_base", "protobuf", "pthread")
+        else
+            -- public: DATATOOLS_CPP_HAS_ECAL 公开传播，下游头文件（proto_utils.hpp 等）
+            -- 会条件包含 <ecal/...> 和 eCAL 自带的 protobuf 头，必须一起传播。
+            add_packages("ecal", {public = true})
+        end
         add_defines("DATATOOLS_CPP_HAS_ECAL=1", {public = true})
 
         -- eCAL 版本宏：Windows 与 Linux 上的 eCAL 版本常不一致，且 eCAL 与它
@@ -453,9 +502,9 @@ local function datatools_add_target(name, kind, files, extra_packages)
         if extra_packages then
             add_packages(extra_packages)
         end
-        if not has_config("ecal") then
-            -- 只声明运行时；protoc 由库 target 通过 data 传给内置 rule，
-            -- 这里不需要（也不能）再引用已移除的 protoc 包。
+        -- 只声明运行时；protoc 由库 target 通过 data 传给内置 rule，这里不需要。
+        -- Linux: protobuf 走系统库，链接从 datatools_cpp 的 syslinks 传播，无需包。
+        if not has_config("ecal") and not is_plat("linux") then
             add_packages("protobuf-cpp")
         end
         -- 与库保持一致地声明后端依赖（非 public）：这些 target 的源码本身可能

@@ -17,6 +17,12 @@ set_xmakever("3.0.0")
 set_languages("c++17")
 set_encodings("utf-8")
 
+-- /Zc:preprocessor: MSVC 一致性预处理器（**全局**，所有 target；理由见
+-- datatools_cpp/xmake.lua 同段注释）。
+if is_plat("windows") then
+    add_cxflags("/Zc:preprocessor", {force = true})
+end
+
 -- ============================================================================
 -- 选项
 -- ============================================================================
@@ -87,16 +93,25 @@ local TF2_PROTO_STEMS = {
 -- 依赖
 -- ============================================================================
 
--- ⚠️ 每个 add_requires 都带 {system = false}：只允许从 xrepo 源码安装，
+-- ⚠️ Windows/macOS 每个 add_requires 都带 {system = false}：只允许从 xrepo 源码安装，
 -- 禁止回退到 vcpkg/conan/系统包管理器（xmake 只要看到环境里的 VCPKG_ROOT
 -- 就会把 vcpkg 当可用后端：detect/sdks/find_vcpkgdir.lua:45；
 -- 候选顺序见 package/manager/find_package.lua:44-82）。
 -- 加这个是为了把"纯 xrepo"**锁死**：拿不到就明确报错，不会静默换源
 -- 换成版本不同的另一套库。详见 datatools_cpp/xmake.lua 里同段注释。
-add_requires("protobuf-cpp", {system = false})
-add_requires("protoc",       {system = false})
-add_requires("zeromq",       {system = false})
-add_requires("cppzmq",       {system = false})
+--
+-- R9/Linux（2026-09-26）：Linux 上一律改用**系统包**——
+--   protobuf: libprotobuf-dev + protobuf-compiler（Ubuntu 22.04 = 3.12.4，
+--     与 eCAL deb 构建所用版本同源），绕开 xrepo protobuf-cpp 22+ 拖带的
+--     abseil 静态库循环依赖（GNU ld 单向扫描链不过，verify_linux §8 缺陷 A）。
+--   zeromq: libzmq3-dev（cppzmq 只是 zmq.hpp 头文件，系统包自带）。
+-- Linux 上不引入任何 xrepo 包。
+if not is_plat("linux") then
+    add_requires("protobuf-cpp", {system = false})
+    add_requires("protoc",       {system = false})
+    add_requires("zeromq",       {system = false})
+    add_requires("cppzmq",       {system = false})
+end
 
 -- ============================================================================
 -- 库 target
@@ -107,6 +122,18 @@ target("tf2_zmq")
 
     -- 源码
     add_files("src/*.cpp")
+
+    -- Linux: /usr/bin/protoc 交给内置 rule（见文件头依赖段说明）。
+    if is_plat("linux") then
+        on_load(function (target)
+            if not os.isfile("/usr/include/google/protobuf/message.h") then
+                raise("system protobuf not found: sudo apt install libprotobuf-dev protobuf-compiler")
+            end
+            if os.isfile("/usr/bin/protoc") then
+                target:data_set("protobuf.protoc", "/usr/bin/protoc")
+            end
+        end)
+    end
 
     -- proto 代码：默认用本机 protoc 从 .proto 重新生成（见文件头路径段说明），
     -- 可选回退到仓库预生成代码。
@@ -119,7 +146,10 @@ target("tf2_zmq")
                 proto_public = true
             })
         end
-        add_packages("protoc")
+        -- protoc 空壳包只在非 Linux 引入（Linux 用 /usr/bin/protoc，见上 on_load）。
+        if not is_plat("linux") then
+            add_packages("protoc")
+        end
     else
         for _, stem in ipairs(TF2_PROTO_STEMS) do
             add_files(path.join(PROTO_GEN_DIR, stem .. ".pb.cc"))
@@ -144,8 +174,15 @@ target("tf2_zmq")
     -- public: 公开头与生成的 .pb.h 都要 include <google/protobuf/...>，
     -- 下游（examples / 使用方）必须能拿到 protobuf 的头文件路径，
     -- 否则会 C1083 找不到 google/protobuf/*.h。
-    add_packages("protobuf-cpp", {public = true})
-    add_packages("zeromq", "cppzmq")
+    -- Linux: 系统 libprotobuf.so，链接挂在静态库的 syslinks 上，随 add_deps
+    -- 传播到最终可执行文件的链接行（生成码在 .a 里引用 protobuf 符号，
+    -- syslinks 位于其后，GNU ld 单向扫描成立）。
+    if is_plat("linux") then
+        add_syslinks("protobuf", "zmq")
+    else
+        add_packages("protobuf-cpp", {public = true})
+        add_packages("zeromq", "cppzmq")
+    end
 
     -- ----------------------------------------------------------------
     -- 符号导出
@@ -199,7 +236,10 @@ if has_config("examples") then
             set_kind("binary")
             add_files("examples/" .. name .. ".cpp")
             add_deps("tf2_zmq")
-            add_packages("protobuf-cpp", "zeromq", "cppzmq")
+            -- protobuf/zmq 在 Linux 走系统库，链接由 tf2_zmq 的 syslinks 传播。
+            if not is_plat("linux") then
+                add_packages("protobuf-cpp", "zeromq", "cppzmq")
+            end
             set_group("examples")
             if is_plat("windows") then
                 add_cxflags("/bigobj", {force = true})

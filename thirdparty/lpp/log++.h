@@ -32,6 +32,21 @@
 #ifndef LOG_LOG_H_
 #define LOG_LOG_H_
 
+// Windows 兼容（文件级防护）：wingdi.h 会 #define ERROR 0、DEBUG/WARNING 也有
+// 同名宏，经 windows.h 链入后（boost/asio 等很常见）会污染本文件的枚举常量
+// BaseSeverity/LppSeverity/GlogSeverity::ERROR 等，报 C2143/C2589 一片。
+// 这里在整个头文件体外围 push+undef、末尾 pop 成对还原，定义与使用处都护住；
+// 离开本文件后宏原样恢复，不影响任何使用方。
+// （早先只在枚举定义处防护的版本不行：pop 之后使用处仍被污染，实测。）
+#ifdef _WIN32
+#pragma push_macro("ERROR")
+#pragma push_macro("DEBUG")
+#pragma push_macro("WARNING")
+#undef ERROR
+#undef DEBUG
+#undef WARNING
+#endif
+
 #include <algorithm>
 #include <utility>
 #include <set>
@@ -1274,5 +1289,11 @@ class LppGlogExtensionLog : public InternalPolicyLog<unsigned int> {
 // Undefine macros that are only needed in this file
 #undef LPP_GLOG_SUPPORTED
 #undef LPP_ROSLOG_SUPPORTED
+
+#ifdef _WIN32
+#pragma pop_macro("ERROR")
+#pragma pop_macro("DEBUG")
+#pragma pop_macro("WARNING")
+#endif
 
 #endif //LOG_LOG_H_

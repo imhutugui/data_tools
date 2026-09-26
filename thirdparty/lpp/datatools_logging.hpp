@@ -66,6 +66,18 @@
 
 #pragma once
 
+// Windows 兼容（文件级防护，理由同 log++.h 顶部注释）：本文件自己也用
+// ERROR 作枚举常量名（SE::ERROR / BaseSeverity::ERROR），include 本头前若
+// 已链入 windows.h（wingdi.h 的 #define ERROR 0），使用处会报 C2589。
+#ifdef _WIN32
+#pragma push_macro("ERROR")
+#pragma push_macro("DEBUG")
+#pragma push_macro("WARNING")
+#undef ERROR
+#undef DEBUG
+#undef WARNING
+#endif
+
 #include <log++.h>   // NOLINT (thirdparty/lpp)
 
 #include <algorithm>
@@ -295,8 +307,15 @@ inline void install(bool use_stderr_for_error = true) {
 ///
 /// 迁移既有 `std::printf("...\n", a, b)` 时用它最省事：去掉末尾 `\n`
 /// （LOG 自带换行）、`printf` 换成 `LOGF` 即可，输出消息与原来完全一致。
+///
+/// 历史注记（2026-09-26）：早先版本经 LOG 的变参派发转发
+/// （LOGF(...) → LOG(severity, format(...))），但 MSVC 2026 的传统预处理器
+/// 在「变参宏套变参宏」时会把内层 __VA_ARGS__ 粘成单个实参，导致 LPP_VA_SIZE
+/// 计数错误、派发到 LOG_1（C4002/C2838/C2086，实测 examples/*.cpp 全线报错；
+/// 普通两参 LOG 不受影响，GCC 11 也正常）。改为直接路由到 LOG_2
+/// （MODE_LPP 下就是“级别 + 消息”形态），绕开派发宏。
 #define LOGF(severity, ...) \
-  LOG(severity, datatools::logging::format(__VA_ARGS__))
+  LOG_2(severity, datatools::logging::format(__VA_ARGS__))
 
 // ───────────────────────────────────────────────────────────────
 //  每个翻译单元自动安装
@@ -326,4 +345,10 @@ struct Installer {
 // 对象的构造是必然执行的。
 [[maybe_unused]] static const Installer kInstaller;
 }  // namespace datatools_logging_autoinstall
+#endif
+
+#ifdef _WIN32
+#pragma pop_macro("ERROR")
+#pragma pop_macro("DEBUG")
+#pragma pop_macro("WARNING")
 #endif

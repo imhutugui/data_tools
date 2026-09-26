@@ -30,6 +30,7 @@
 // 而不是把 target 从构建里摘掉——保证 `xmake build` 在三平台都完整通过，
 // 同时“跳过”这件事是可见的，不会被误当成通过。
 #include <cstdio>
+#include "datatools_logging.hpp"   // LOGF（此前靠其它头文件的传递包含，脆弱）
 
 int main()
 {
@@ -45,9 +46,25 @@ int main()
 #include <unistd.h>
 #include "datatools_logging.hpp"
 
-// Paths to example executables (relative to build/ directory root)
-static const char * BROADCASTER = "./examples/tf2_broadcaster_example";
-static const char * LISTENER = "./examples/tf2_listener_example";
+// 可执行文件定位：构建产物布局与构建器相关 —— CMake 是 build/examples/，
+// xmake 是 build/<plat>/<arch>/release/ 平铺目录（测试与示例同目录）。
+// 用 /proc/self/exe 解析本测试可执行文件所在目录，再拼接示例名，
+// 从任意工作目录启动都能找到被测进程。
+static std::string examplePath(const char * name)
+{
+  char buf[4096];
+  ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  std::string dir = ".";
+  if (n > 0) {
+    buf[n] = '\0';
+    std::string self(buf);
+    size_t slash = self.find_last_of('/');
+    dir = (slash == std::string::npos) ? std::string(".") : self.substr(0, slash);
+  }
+  return dir + "/" + name;
+}
+static std::string BROADCASTER_PATH = examplePath("tf2_broadcaster_example");
+static std::string LISTENER_PATH = examplePath("tf2_listener_example");
 
 // Maximum time to wait for listener to finish
 static const int LISTENER_TIMEOUT_SEC = 15;
@@ -99,14 +116,14 @@ int main()
   LOG(I, "============================================");
 
   // Verify executables exist before trying to launch them
-  check(executableExists(BROADCASTER),
-        std::string("Broadcaster executable exists: ") + BROADCASTER);
-  check(executableExists(LISTENER),
-        std::string("Listener executable exists: ") + LISTENER);
+  check(executableExists(BROADCASTER_PATH),
+        std::string("Broadcaster executable exists: ") + BROADCASTER_PATH);
+  check(executableExists(LISTENER_PATH),
+        std::string("Listener executable exists: ") + LISTENER_PATH);
 
-  if (!executableExists(BROADCASTER) || !executableExists(LISTENER)) {
+  if (!executableExists(BROADCASTER_PATH) || !executableExists(LISTENER_PATH)) {
     LOG(E, "\nERROR: Missing executables. Build the project first.");
-    LOG(E, "  cd build && make -j$(nproc)");
+    LOG(E, "  xmake build -y");
     return 1;
   }
 
@@ -128,7 +145,7 @@ int main()
 
     // Replace this process with the broadcaster executable
     // The broadcaster runs forever publishing map->base_link transforms
-    execlp(BROADCASTER, BROADCASTER, static_cast<char *>(nullptr));
+    execlp(BROADCASTER_PATH.c_str(), BROADCASTER_PATH.c_str(), static_cast<char *>(nullptr));
 
     // If exec returns, it failed
     LOG(E, "FATAL: Failed to exec broadcaster: " << strerror(errno));
@@ -189,7 +206,7 @@ int main()
 
     // Replace this process with the listener executable
     // The listener runs ~50 iterations (10 seconds) then exits
-    execlp(LISTENER, LISTENER, static_cast<char *>(nullptr));
+    execlp(LISTENER_PATH.c_str(), LISTENER_PATH.c_str(), static_cast<char *>(nullptr));
 
     // If exec returns, it failed
     LOG(E, "FATAL: Failed to exec listener: " << strerror(errno));
