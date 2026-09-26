@@ -1,0 +1,48 @@
+// slam_common 自定义公共类型 —— R7（DATATOOLS_REQUIREMENTS.md §R7）
+//
+// ⚠️ 字段号是**顺序号**（1,2,3…）：这些是自定义消息，不是 ROS2 上游镜像。
+// 与 proto/ros2_std/（ROS2 镜像，rosidl hash 字段号）物理隔离、互不引用。
+// 契约见 DATATOOLS_REQUIREMENTS.md §5：改字段前两边（data_tools / slam_common）点头。
+//
+// 时间戳统一纳秒 uint64（契约 §5）。
+
+syntax = "proto3";
+
+package slam_common.v0;
+
+// ---------------------------------------------------------------------------
+// 所有 Response 复用的状态块
+// ---------------------------------------------------------------------------
+// 错误码用 error_name 字符串枚举而非裸数字：跨语言可读、日志可直接 grep。
+// code 约定：0 = 成功；负数 = 失败（-1 通用，-2 超时；业务错误用 error_name 区分）。
+enum ErrorCode {
+  ERROR_CODE_OK = 0;                 // proto3 枚举首项必须为 0
+  ERROR_CODE_NOT_INITIALIZED = 1;    // SLAM 未初始化 / 服务未注册
+  ERROR_CODE_NAV_NOT_STARTED = 2;    // 导航未启动（SetNavGoal 在此状态回它，不挂起）
+  ERROR_CODE_INVALID_GOAL = 3;       // 目标不可达 / 参数非法
+  ERROR_CODE_RELOC_FAILED = 4;       // 重定位失败（无有效假设）
+  ERROR_CODE_PARAM_NOT_FOUND = 5;    // 参数键不存在
+  ERROR_CODE_SAVE_FAILED = 6;        // 地图保存失败
+  ERROR_CODE_CHUNK_OUT_OF_RANGE = 7; // GetCostmap 分片序号/偏移非法
+  ERROR_CODE_INTERNAL_ERROR = 8;     // 提供方内部错误
+  ERROR_CODE_TIMEOUT = 9;            // client 侧等待超时（server 不会发）
+  ERROR_CODE_SERVICE_UNAVAILABLE = 10; // client 侧：server 不存在/连接失败
+}
+
+message Status {
+  int32 code = 1;          // 0=OK，负数=失败（-1 通用，-2 client 超时）
+  string message = 2;      // 人读的描述
+  ErrorCode error_name = 3; // 机器可读错误枚举（OK 时恒 ERROR_CODE_OK）
+}
+
+// ---------------------------------------------------------------------------
+// SetParam / GetParam 的参数值载体（一次只填一个，oneof 强制互斥）
+// ---------------------------------------------------------------------------
+message ParamValue {
+  oneof value {
+    int64 int_value = 1;
+    double double_value = 2;
+    bool bool_value = 3;
+    string string_value = 4;
+  }
+}

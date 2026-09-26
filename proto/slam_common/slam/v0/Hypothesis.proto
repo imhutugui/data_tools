@@ -1,0 +1,16 @@
+// 重定位假设 —— R7 服务 #2 Relocalize 的返回元素
+//
+// 对应 slam_common ILocalizer::globalRelocalize 的
+// RelocalizationHypothesis（pose + score）。字段顺序号。
+
+syntax = "proto3";
+
+package slam_common.v0;
+
+import "slam_common/common/v0/Geometry.proto";
+
+message Hypothesis {
+  Pose3D pose = 1;      // 假设位姿
+  double score = 2;     // 置信度得分（0~1，越大越可信；具体归一由提供方定义）
+  string map_id = 3;    // 来源地图标识（多地图场景；单地图可为空）
+}

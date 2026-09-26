@@ -1,0 +1,75 @@
+// 管理服务 —— R7 服务 #8~#12
+//
+// 对应 slam_common 命令集（SLAM_WEB_PROTOCOL.md）：
+//   SetParam / GetParam → set_param / get_param 命令（:283）
+//   SaveMap             → save_map 命令（:284）
+//   Optimize            → optimize 命令（online PGO，T20）（:285）
+//   GetStatus           → stats.mode 六态（:274）
+//
+// 六态 mode 取值（照抄 SLAM_WEB_PROTOCOL.md，不做改写）：
+//   "idle" / "mapping" / "localizing" / "relocalizing" / "navigating" / "error"
+
+syntax = "proto3";
+
+package slam_common.v0;
+
+import "slam_common/common/v0/Status.proto";
+
+// ---------------------------------------------------------------------------
+// #8 SetParam
+// ---------------------------------------------------------------------------
+message SetParamRequest {
+  string key = 1;
+  ParamValue value = 2;
+}
+
+message SetParamResponse {
+  Status status = 1;
+}
+
+// ---------------------------------------------------------------------------
+// #9 GetParam
+// ---------------------------------------------------------------------------
+message GetParamRequest {
+  string key = 1;
+}
+
+message GetParamResponse {
+  Status status = 1;
+  ParamValue value = 2;  // 键不存在 → status.error_name = PARAM_NOT_FOUND，value 不填
+}
+
+// ---------------------------------------------------------------------------
+// #10 SaveMap
+// ---------------------------------------------------------------------------
+message SaveMapRequest {
+  string path = 1;  // 保存路径；空 = 提供方默认位置
+}
+
+message SaveMapResponse {
+  Status status = 1;
+  string saved_path = 2; // 实际保存路径（提供方可能补全后缀/目录）
+}
+
+// ---------------------------------------------------------------------------
+// #11 Optimize（online PGO 触发）
+// ---------------------------------------------------------------------------
+message OptimizeRequest {
+}
+
+message OptimizeResponse {
+  Status status = 1;
+}
+
+// ---------------------------------------------------------------------------
+// #12 GetStatus
+// ---------------------------------------------------------------------------
+message GetStatusRequest {
+}
+
+message GetStatusResponse {
+  Status status = 1;
+  string mode = 2;           // 六态之一（见文件头注释）；未知时 "error"
+  uint32 goal_state = 3;     // 当前导航目标内部状态（0 = 无目标）
+  uint64 last_pose_ns = 4;   // 最近一次位姿时间戳（纳秒；0 = 从未输出）
+}

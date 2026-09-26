@@ -1,0 +1,17 @@
+// 导航目标 —— R7 服务 #4 SetNavGoal 的请求载荷
+//
+// 对应 slam_common INavigationManager::setGoal(const NavigationGoal&)。
+// 字段顺序号； NavigationGoal 的 C++ 结构字段平移，不新增语义。
+
+syntax = "proto3";
+
+package slam_common.v0;
+
+import "slam_common/common/v0/Geometry.proto";
+
+message NavigationGoal {
+  Pose3D target_pose = 1;   // 目标位姿（map 系）
+  double goal_tolerance = 2; // 到点判定容差（米；<=0 用提供方默认值）
+  Twist2D max_velocity = 3;  // 速度上限（可选；全 0 = 用提供方默认）
+  string frame_id = 4;       // 目标所在坐标系（默认 "map"）
+}

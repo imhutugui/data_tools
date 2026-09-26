@@ -1,0 +1,54 @@
+// 定位服务 —— R7 服务 #1/#2/#3
+//
+// 对应 slam_common ILocalizer：
+//   SetInitialPose  → setInitialPose(Pose3D, Covariance6D)   (localization_interface.hpp:100)
+//   Relocalize      → globalRelocalize / globalLocalize      (:106 / :111)
+//   GetPose         → getLatestResult()                      (:143)
+//
+// 所有 Request/Response 顺序字段号；每个 Response 首字段都是 Status。
+
+syntax = "proto3";
+
+package slam_common.v0;
+
+import "slam_common/common/v0/Status.proto";
+import "slam_common/common/v0/Geometry.proto";
+import "slam_common/slam/v0/Hypothesis.proto";
+
+// ---------------------------------------------------------------------------
+// #1 SetInitialPose
+// ---------------------------------------------------------------------------
+message SetInitialPoseRequest {
+  Pose3D pose = 1;              // 初始位姿（含四元数）
+  repeated double covariance = 2 [packed = true]; // 6x6 行主序，36 个元素；空 = 不指定
+}
+
+message SetInitialPoseResponse {
+  Status status = 1;
+}
+
+// ---------------------------------------------------------------------------
+// #2 Relocalize（全局重定位）
+// ---------------------------------------------------------------------------
+message RelocalizeRequest {
+  bytes scan = 1;               // 可选点云载荷（CDR 序列化的 sensor_msgs/PointCloud2）；空 = 不带扫描
+  uint32 max_hypotheses = 2;    // 最多返回的假设数；0 = 提供方默认
+}
+
+message RelocalizeResponse {
+  Status status = 1;
+  repeated Hypothesis hypotheses = 2; // 按得分降序
+}
+
+// ---------------------------------------------------------------------------
+// #3 GetPose
+// ---------------------------------------------------------------------------
+message GetPoseRequest {
+}
+
+message GetPoseResponse {
+  Status status = 1;
+  Pose3D pose = 2;              // 最新位姿
+  repeated double covariance = 3 [packed = true]; // 6x6 行主序；空 = 未提供
+  uint64 stamp_ns = 4;          // 位姿对应的传感器时间（纳秒；0 = 未知）
+}

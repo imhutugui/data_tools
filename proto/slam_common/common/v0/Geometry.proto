@@ -1,0 +1,30 @@
+// slam_common 几何自定义消息 —— R7
+//
+// 字段**顺序号**（1,2,3…）。与 proto/ros2_std/geometry_msgs（ROS2 镜像）
+// 互不引用：slam_common 的 ILocalizer/INavigationManager 用的是自己的
+// Pose3D（double 精度 + 6x6 协方差），不是 ROS2 的 float32 PoseWithCovariance。
+
+syntax = "proto3";
+
+package slam_common.v0;
+
+// 三维位姿：位置 + 四元数姿态（x,y,z,w 顺序，与 ROS2/hardware 一致）
+message Pose3D {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+  double qx = 4;
+  double qy = 5;
+  double qz = 6;
+  double qw = 7;
+  // 位姿协方差 6x6 行主序（可选；全 0 = 未提供）。
+  // 顺序 [x, y, z, roll, pitch, yaw]，与 slam_common Covariance6D 对齐。
+  repeated double covariance = 8 [packed = true];
+}
+
+// 二维速度指令（导航目标附带；xy 线速度 + yaw 角速度）
+message Twist2D {
+  double linear_x = 1;
+  double linear_y = 2;
+  double angular_z = 3;
+}

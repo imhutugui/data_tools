@@ -1,0 +1,72 @@
+// 导航服务 —— R7 服务 #4/#5/#6/#7
+//
+// 对应 slam_common INavigationManager：
+//   SetNavGoal   → setGoal(NavigationGoal)       (navigation_interface.hpp:217)
+//   SetWaypoints → setWaypoints(repeated Pose3D) (:220)
+//   CancelNav    → cancelGoal()                  (:223)
+//   GetCostmap   → getCostmap()                  (:252)，分片协议见 docs/R7_RPC_PLAN.md §4
+//
+// GetCostmap 分片校验（客户端职责，严格序号，拒绝乱序静默拼接）：
+//   1. 首块 chunk_seq == 0；
+//   2. 每块 chunk_seq == 上一块 + 1，否则丢弃全部已收数据；
+//   3. 全部块 grid_stamp_ns 一致（中途栅格更新 → 重新从 offset=0 取）；
+//   4. 收满 chunk_count 且累计 len(data) == total_bytes 才算成功。
+
+syntax = "proto3";
+
+package slam_common.v0;
+
+import "slam_common/common/v0/Status.proto";
+import "slam_common/common/v0/Geometry.proto";
+import "slam_common/slam/v0/NavigationGoal.proto";
+
+// ---------------------------------------------------------------------------
+// #4 SetNavGoal
+// ---------------------------------------------------------------------------
+message SetNavGoalRequest {
+  NavigationGoal goal = 1;
+}
+
+message SetNavGoalResponse {
+  Status status = 1;
+  uint32 goal_id = 2;   // 提供方分配的目标 id；失败时 0
+}
+
+// ---------------------------------------------------------------------------
+// #5 SetWaypoints
+// ---------------------------------------------------------------------------
+message SetWaypointsRequest {
+  repeated Pose3D waypoints = 1; // 顺序途经点（map 系）
+}
+
+message SetWaypointsResponse {
+  Status status = 1;
+  uint32 goal_id = 2;   // 整条航线的 id；失败时 0
+}
+
+// ---------------------------------------------------------------------------
+// #6 CancelNav
+// ---------------------------------------------------------------------------
+message CancelNavRequest {
+}
+
+message CancelNavResponse {
+  Status status = 1;
+}
+
+// ---------------------------------------------------------------------------
+// #7 GetCostmap（分片）
+// ---------------------------------------------------------------------------
+message GetCostmapRequest {
+  uint32 offset = 1;           // 本片起始字节（相对完整栅格序列化数据）
+  uint32 max_chunk_bytes = 2;  // 单片上限（客户端期望；0 = 服务端默认 1 MiB，硬上限 4 MiB）
+}
+
+message GetCostmapResponse {
+  Status status = 1;
+  uint32 total_bytes = 2;      // 完整栅格数据的总字节数
+  uint32 chunk_seq = 3;        // 本片序号（从 0 递增）
+  uint32 chunk_count = 4;      // 总片数
+  bytes data = 5;              // 本片数据
+  uint64 grid_stamp_ns = 6;    // 栅格内容版本戳（纳秒）；同一次分片拉取中必须一致
+}
