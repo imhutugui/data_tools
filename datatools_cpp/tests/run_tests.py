@@ -384,10 +384,34 @@ def suite_source(args) -> int:
                 return cand
         return None
 
+    # db3 用例的数据集（RESPLE）与 wuqiong_EDU 不在同一目录，单独探测。
+    def _db3_dataset() -> Path | None:
+        env = os.environ.get("DATATOOLS_DB3_DIR")
+        if env:
+            p = Path(env) / "RESPLE_dataset" / "HelmDyn01" / "HelmDyn01.db3"
+            return p if p.is_file() else None
+        for cand in (Path("E:/dataset"),
+                     PROJECT_ROOT / "dataset",
+                     PROJECT_ROOT.parent / "dataset"):
+            p = cand / "RESPLE_dataset" / "HelmDyn01" / "HelmDyn01.db3"
+            if p.is_file():
+                return p
+        return None
+
     ds = _dataset_dir()
+    db3 = _db3_dataset()
     bag = ds / "231224-B3.bag" if ds else None
     mcap = ds / "231224-B3.mcap" if ds else None
     expect = ["--expect-lidar", "3931", "--expect-imu", "78626", "--expect-points", "16764"]
+
+    # rosbag2 db3（RESPLE HelmDyn01）：真实数据校验（存在时才查）。
+    # 期望值与 Python 侧 rosbag2_source 对拍一致（2026-09-26 实测）。
+    if db3:
+        p = run([exe, "db3", str(db3)], timeout=600)
+        c.check(p.returncode == 0, "real db3（RESPLE HelmDyn01）计数 + 解码转换",
+                f"exit={p.returncode}\n{(p.stdout or '')[-800:]}")
+    else:
+        c.skip("real db3", "未找到 RESPLE_dataset/HelmDyn01.db3（设 DATATOOLS_DB3_DIR 可显式指定）")
 
     if ds and bag and bag.is_file():
         p = run([exe, "bag", str(bag), *expect], timeout=600)

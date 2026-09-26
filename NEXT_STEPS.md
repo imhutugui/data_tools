@@ -12,8 +12,8 @@
 
 1. **~~`rosservice` 类服务 = 0 行实现~~** ✅ **2026-09-26 已落地（R7 三期收官）**：
    eCAL service 双侧 SDK + 12 服务契约 + 跨语言 e2e，见 §3.1。
-2. **C++ 侧缺 rosbag2 (.db3) 数据源。** Python 侧 09-23 刚补齐（commit `e662491`），
-   C++ 侧至今没有 —— 双侧能力不对称。
+2. **~~C++ 侧缺 rosbag2 (.db3) 数据源~~** ✅ **2026-09-26 已补齐（P1-1）**：
+   `Ros2BagReader`（sqlite3 只读），见 §3.2。
 3. 其余（SLAM 回环为 0、真实数据全链路 E2E）属于风险与质量问题，不是功能缺口。
 
 ---
@@ -88,7 +88,7 @@
 |---|---|---|---|
 | MCAP 数据源 | ✅ | ✅ | `datatools/source/mcap_source.py` / `datatools_cpp/src/source/mcap_reader.cpp` |
 | ROS1 bag 数据源 | ✅ | ✅ | `rosbag1_source.py` / `rosbag1_reader.cpp` |
-| **rosbag2 .db3 数据源** | ✅ | ❌ | Python: `datatools/source/rosbag2_source.py`；C++ `src/source/` 下只有 mcap + rosbag1 |
+| **rosbag2 .db3 数据源** | ✅ | ✅ | Python: `datatools/source/rosbag2_source.py`；C++: `src/source/rosbag2_reader.cpp`（2026-09-26 补齐） |
 | CDR → proto 转换 | ✅ | ✅ | `transform/converters/`（6 个）/ `src/transform/convert.cpp` |
 | ROS1 msg → proto 转换 | ✅ | ✅ | `transform/ros1_parser.py` / `src/transform/ros1_decode.cpp` |
 | ZMQ 发布 / 订阅 | ✅ | ✅ | `backend/zmq_backend.py` / `message_publisher.cpp` + `message_consumer.cpp` |
@@ -131,13 +131,20 @@
   而非 NEXT_STEPS 早前建议的 ZMQ REQ/REP——slam_runner 侧已是 eCAL 环境，
   原生 service 免自建超时/序列化层，且双平台验证零额外依赖。
 
-### 3.2 【能力不对称】C++ 侧缺 rosbag2 (.db3)
+### 3.2 ~~【能力不对称】C++ 侧缺 rosbag2 (.db3)~~ ✅ **2026-09-26 已补齐**
 
-- Python 侧已支持，并兼容两种年代 schema（有无 `messages.encoding` 列）。
-- C++ 侧 `datatools_cpp/src/source/` 只有 `mcap_reader.cpp`、`rosbag1_reader.cpp`。
-- 影响：C++ 独立部署时读不了旧版 rosbag2 录制文件，必须先用 Python 侧预处理。
-- 代价：**低**。db3 是标准 SQLite，C++ 侧引 sqlite3（xrepo 有包）即可；
-  解析逻辑可从 `rosbag2_source.py` 平移。
+- **交付**：`datatools_cpp/include/datatools_cpp/source/rosbag2_reader.hpp` +
+  `src/source/rosbag2_reader.cpp`（`Ros2BagReader`，sqlite3 只读，与 Python 端
+  `rosbag2_source.py` 同构）。
+- **兼容两种年代 schema**（有无 `messages.encoding` 列，`PRAGMA table_info` 探测）；
+  encoding 优先级与 Python 端一致（列值 > serialization_format > "cdr"）。
+- **测试**：`test_source.cpp` 内置合成 db3 双 schema 用例（13 项：discover/时间序/
+  过滤/坏容器错误路径）+ 真实数据（RESPLE HelmDyn01，49248 条，与 Python 侧逐
+  topic 计数对拍一致）；`run_tests.py` source 套件加 `db3` 用例（数据集存在时校验，
+  `DATATOOLS_DB3_DIR` 可显式指定）。双平台 PASS（Windows xrepo sqlite3 预编译 /
+  WSL 系统 libsqlite3-dev）。
+- **选型注**：Linux 走系统 sqlite3（`system = is_plat("linux")`），与 protobuf 3.12.4
+  同理避开 xrepo 源码编译的 abseil 链。
 
 ### 3.3 ~~【最大风险敞口】Linux 从未验证~~ ✅ **2026-09-26 已消除**
 
@@ -194,10 +201,10 @@ eCAL 是 slam_runner 部署环境的原生件，service 需求（导航查位姿
 
 ### P1 — 应该做
 
-**P1-1　C++ 侧补 rosbag2 (.db3) 数据源**
+**P1-1　~~C++ 侧补 rosbag2 (.db3) 数据源~~** ✅ **2026-09-26 已完成（见 §3.2）**
 
-- 对称性修复，代价低（SQLite 直读，逻辑可从 Python 平移）。
-- 顺带把 C++ `source` 套件加上 db3 用例（现在只有 bag + mcap）。
+- `Ros2BagReader`（sqlite3 只读）双平台 PASS；source 套件已加 db3 用例
+  （内置合成双 schema + 真实 RESPLE 数据对拍）。
 
 **P1-2　确认真实数据 E2E（全链路）**
 
@@ -230,7 +237,7 @@ eCAL 是 slam_runner 部署环境的原生件，service 需求（导航查位姿
 > **~~Flaky 已修~~ → ~~Linux 验证（2026-09-26 全绿，风险敞口已消）~~ →
 > ~~帧格式/EOF/背压/真 seek（2026-09-26 随 R1-R6/R8 落地）~~ →
 > ~~Service/RPC（2026-09-26 R7 三期落地，唯一剩余需求缺口已消）~~ →
-> 补 C++ 的 db3 与真实数据全链路 E2E（当前仅剩的两个缺口）。**
+> 补 C++ 的 db3（2026-09-26 已补齐，当前仅剩）与真实数据全链路 E2E（最后一个缺口）。**
 
 ---
 

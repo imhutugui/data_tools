@@ -5,6 +5,7 @@
 //   datatools_cpp_source_test                       # 内置合成 bag 自检（无需外部数据）
 //   datatools_cpp_source_test bag  <file.bag>  [--expect-lidar N] [--expect-imu M]
 //   datatools_cpp_source_test mcap <file.mcap> [--expect-lidar N] [--expect-imu M]
+//   datatools_cpp_source_test db3  <file.db3>  [--expect-lidar N] [--expect-imu M]
 //                                                   [--expect-points P]
 //
 // 其中 `--expect-points P` 断言「首个 LiDAR 帧解析出的点数」（例如
@@ -24,6 +25,7 @@
 
 #include <datatools_cpp/source/mcap_reader.hpp>
 #include <datatools_cpp/source/rosbag1_reader.hpp>
+#include <datatools_cpp/source/rosbag2_reader.hpp>
 #include <datatools_cpp/transform/convert.hpp>
 #include <datatools_cpp/transform/ros1_decode.hpp>
 
@@ -304,6 +306,232 @@ void write_bag(const std::string& path) {
 // ═══════════════════════════════════════════════════════════
 // 内置自检
 // ═══════════════════════════════════════════════════════════
+// ═════════════════════════════════════════════════════════
+// 合成 rosbag2 SQLite (.db3)（两种年代 schema 都盖到）
+// ═════════════════════════════════════════════════════════
+
+// sqlite3 C API 前置声明（仅写测试 fixture 用；正式接口在 reader 头文件里）。
+// 直接声明避免在测试里 include sqlite3.h —— 与 reader 同一套链接库。
+extern "C" {
+struct sqlite3;
+struct sqlite3_stmt;
+int sqlite3_open(const char*, struct sqlite3**);
+int sqlite3_close(struct sqlite3*);
+int sqlite3_exec(struct sqlite3*, const char*, int (*)(void*, int, char**, char**),
+                 void*, char**);
+void sqlite3_free(void*);
+int sqlite3_prepare_v2(struct sqlite3*, const char*, int, struct sqlite3_stmt**, const char**);
+int sqlite3_step(struct sqlite3_stmt*);
+int sqlite3_finalize(struct sqlite3_stmt*);
+int sqlite3_bind_int(struct sqlite3_stmt*, int, int);
+int sqlite3_bind_int64(struct sqlite3_stmt*, int, long long);
+int sqlite3_bind_text(struct sqlite3_stmt*, int, const char*, int, void (*)(void*));
+int sqlite3_bind_blob(struct sqlite3_stmt*, int, const void*, int, void (*)(void*));
+}
+
+void write_db3(const std::string& path, bool with_encoding_col) {
+    sqlite3* db = nullptr;
+    if (sqlite3_open(path.c_str(), &db) != 0 /*SQLITE_OK*/) {
+        throw std::runtime_error("无法创建临时 db3: " + path);
+    }
+    const auto exec = [&](const char* sql) {
+        char* err = nullptr;
+        if (sqlite3_exec(db, sql, nullptr, nullptr, &err) != 0) {
+            const std::string msg = err ? err : "unknown";
+            sqlite3_free(err);
+            sqlite3_close(db);
+            throw std::runtime_error("db3 建表失败: " + msg);
+        }
+    };
+    exec("CREATE TABLE topics (id INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+         "type TEXT NOT NULL, serialization_format TEXT NOT NULL)");
+    // 旧版 schema 无 messages.encoding 列；新版有（列存在性由 reader 探测）。
+    exec(with_encoding_col
+             ? "CREATE TABLE messages (id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL, "
+               "timestamp INTEGER NOT NULL, data BLOB NOT NULL, encoding TEXT)"
+             : "CREATE TABLE messages (id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL, "
+               "timestamp INTEGER NOT NULL, data BLOB NOT NULL)");
+    const auto bind_text = [&](struct sqlite3_stmt* st, int idx, const char* s) {
+        sqlite3_bind_text(st, idx, s, -1, nullptr);  // nullptr = SQLITE_TRANSIENT
+    };
+    const auto ins_topic = [&](int id, const char* name, const char* type) {
+        sqlite3_stmt* st = nullptr;
+        sqlite3_prepare_v2(db, "INSERT INTO topics VALUES (?,?,?,?)", -1, &st, nullptr);
+        sqlite3_bind_int(st, 1, id);
+        bind_text(st, 2, name);
+        bind_text(st, 3, type);
+        bind_text(st, 4, "cdr");
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    };
+    ins_topic(0, "/simple", kSimpleType);
+    ins_topic(1, "/livox/lidar", kLivoxType);
+    // 时间交错（lidar 夹在 simple 之间），验证 ORDER BY timestamp 时间序。
+    struct Row { int topic_id; long long ts; uint32_t value; };
+    const std::vector<Row> rows = {
+        {0, ns_of(kSimpleNsec[0]), 42},
+        {1, ns_of(kLivoxNsec[0]), 0},
+        {0, ns_of(kSimpleNsec[1]), 43},
+        {1, ns_of(kLivoxNsec[1]), 0},
+        {0, ns_of(kSimpleNsec[2]), 44},
+        {1, ns_of(kLivoxNsec[2]), 0},
+    };
+    int id = 0;
+    for (const auto& r : rows) {
+        const Bytes payload = (r.topic_id == 0) ? simple_payload(r.value) : livox_payload(3);
+        sqlite3_stmt* st = nullptr;
+        if (with_encoding_col) {
+            sqlite3_prepare_v2(db, "INSERT INTO messages VALUES (?,?,?,?,?)", -1, &st,
+                               nullptr);
+        } else {
+            sqlite3_prepare_v2(db, "INSERT INTO messages VALUES (?,?,?,?)", -1, &st,
+                               nullptr);
+        }
+        sqlite3_bind_int(st, 1, ++id);
+        sqlite3_bind_int(st, 2, r.topic_id);
+        sqlite3_bind_int64(st, 3, r.ts);
+        sqlite3_bind_blob(st, 4, payload.data(), static_cast<int>(payload.size()),
+                          nullptr);
+        if (with_encoding_col) {
+            bind_text(st, 5, "cdr");
+        }
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+}
+
+int run_db3_builtin() {
+    LOGF(I, "\n[内置合成 db3]");
+
+    // ── 旧版 schema（无 messages.encoding 列）──
+    const std::string path_old = temp_path("datatools_cpp_source_builtin_old.db3");
+    write_db3(path_old, /*with_encoding_col=*/false);
+    {
+        datatools::source::Ros2BagReader reader(path_old);
+        reader.open();
+
+        const auto topics = reader.discover();
+        check("db3/old discover: 2 个 topic", topics.size() == 2,
+              std::to_string(topics.size()));
+        std::map<std::string, datatools::source::TopicInfo> by_name;
+        for (const auto& t : topics) {
+            by_name[t.name] = t;
+        }
+        check("db3/old discover: 计数 3/3",
+              by_name.count("/simple") && by_name["/simple"].message_count == 3 &&
+                  by_name.count("/livox/lidar") &&
+                  by_name["/livox/lidar"].message_count == 3);
+        check("db3/old discover: schema_encoding == ros2msg",
+              by_name.count("/simple") &&
+                  by_name["/simple"].schema_encoding == "ros2msg");
+        check("db3/old discover: 无定义文本（db3 不携带）",
+              by_name.count("/simple") && by_name["/simple"].schema_definition.empty());
+
+        struct Seen {
+            std::string topic;
+            int64_t ts = 0;
+            Bytes data;
+            std::string encoding;
+        };
+        std::vector<Seen> seen;
+        reader.for_each_message({}, [&](const RawMessage& raw) {
+            Seen s;
+            s.topic = std::string(raw.topic);
+            s.ts = raw.timestamp_ns;
+            s.data.assign(raw.data, raw.data + raw.size);
+            s.encoding = std::string(raw.message_encoding);
+            seen.push_back(std::move(s));
+            return true;
+        });
+        check("db3/old iter: 共 6 条", seen.size() == 6, std::to_string(seen.size()));
+        check("db3/old iter: 时间序（ORDER BY timestamp）",
+              seen.size() == 6 && seen[0].ts == ns_of(kSimpleNsec[0]) &&
+                  seen[1].ts == ns_of(kLivoxNsec[0]) &&
+                  seen[2].ts == ns_of(kSimpleNsec[1]) &&
+                  seen[5].ts == ns_of(kLivoxNsec[2]));
+        check("db3/old iter: encoding 回落 serialization_format == cdr",
+              !seen.empty() && seen[0].encoding == "cdr");
+        check("db3/old iter: payload 字节一致",
+              seen.size() >= 3 && seen[0].data == simple_payload(42) &&
+                  seen[1].data == livox_payload(3));
+
+        // 过滤：topic / max_messages / 时间窗
+        MessageFilter only;
+        only.topics = {"/livox/lidar"};
+        size_t n_only = 0;
+        reader.for_each_message(only, [&](const RawMessage& raw) {
+            n_only += (raw.topic == "/livox/lidar") ? 1 : 0;
+            return true;
+        });
+        check("db3/old filter: topic 过滤（3 条）", n_only == 3, std::to_string(n_only));
+
+        MessageFilter capped;
+        capped.max_messages = 2;
+        check("db3/old filter: max_messages = 2",
+              reader.for_each_message(capped, [](const RawMessage&) { return true; }) == 2);
+
+        MessageFilter window;
+        window.start_time_ns = ns_of(kLivoxNsec[0]);
+        window.end_time_ns = ns_of(kSimpleNsec[1]);
+        std::vector<int64_t> window_ts;
+        reader.for_each_message(window, [&](const RawMessage& raw) {
+            window_ts.push_back(raw.timestamp_ns);
+            return true;
+        });
+        check("db3/old filter: 时间窗（闭区间）", window_ts.size() == 2,
+              std::to_string(window_ts.size()));
+
+        reader.close();
+    }
+
+    // ── 新版 schema（有 messages.encoding 列）──
+    const std::string path_new = temp_path("datatools_cpp_source_builtin_new.db3");
+    write_db3(path_new, /*with_encoding_col=*/true);
+    {
+        datatools::source::Ros2BagReader reader(path_new);
+        reader.open();
+        size_t n_all = 0;
+        int64_t prev_ts = -1;
+        bool order_ok = true;
+        reader.for_each_message({}, [&](const RawMessage& raw) {
+            if (raw.timestamp_ns < prev_ts) {
+                order_ok = false;
+            }
+            prev_ts = raw.timestamp_ns;
+            ++n_all;
+            return true;
+        });
+        check("db3/new iter: 6 条且时间戳非降序", n_all == 6 && order_ok,
+              std::to_string(n_all));
+        reader.close();
+    }
+
+    // ── 坏容器错误路径 ──
+    const std::string bad_path = temp_path("datatools_cpp_source_builtin_bad.db3");
+    {
+        std::ofstream f(bad_path, std::ios::binary);
+        f << "not a sqlite file at all........";
+    }
+    bool bad_threw = false;
+    try {
+        datatools::source::Ros2BagReader bad(bad_path);
+        bad.open();
+    } catch (const datatools::source::Ros2BagError&) {
+        bad_threw = true;
+    }
+    check("db3/bad: 非容器头抛 Ros2BagError", bad_threw);
+
+    std::error_code ec;
+    std::filesystem::remove(path_old, ec);
+    std::filesystem::remove(path_new, ec);
+    std::filesystem::remove(bad_path, ec);
+    return g_failures;
+}
+
+// ═════════════════════════════════════════════════════════
+// 内置自检
+// ═════════════════════════════════════════════════════════
 int run_builtin() {
     const std::string path = temp_path("datatools_cpp_source_builtin.bag");
     write_bag(path);
@@ -599,6 +827,7 @@ int main(int argc, char** argv) {
 
     if (argc <= 1) {
         run_builtin();
+        run_db3_builtin();
     } else {
         const std::string mode = argv[1];
         RealOptions opt;
@@ -615,6 +844,18 @@ int main(int argc, char** argv) {
         }
         if (mode == "builtin") {
             run_builtin();
+            run_db3_builtin();
+        } else if (mode == "db3") {
+            if (argc < 3) {
+                LOGF(I, "用法: %s db3 <file.db3>", argv[0]);
+                return 2;
+            }
+            try {
+                run_real<datatools::source::Ros2BagReader>(argv[2], opt, "rosbag2 db3");
+            } catch (const std::exception& e) {
+                LOGF(E, "    FAIL 异常: %s", e.what());
+                return 1;
+            }
         } else if (mode == "bag" || mode == "mcap") {
             if (argc < 3) {
                 LOGF(I, "用法: %s %s <file> [--expect-lidar N] [--expect-imu M] "

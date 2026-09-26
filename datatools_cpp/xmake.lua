@@ -185,6 +185,10 @@ if has_config("source") then
     -- add_packages("lz4") 只在 target 里用，这里必须有对应的 add_requires，
     -- 否则 xmake 不会把该包 fetch/link 进 datatools_cpp target（include 都不加）。
     add_requires("lz4", {system = false})
+    -- rosbag2 (.db3) 读取器用 sqlite3。Linux 走系统包（libsqlite3-dev，
+    -- 与 protobuf 3.12.4 同理避免源码编译 abseil 循环依赖；Windows 无系统包
+    -- 概念，xmake 会自动落回 xrepo 源码编译）。
+    add_requires("sqlite3", {system = is_plat("linux")})
 end
 
 if has_config("ws") then
@@ -399,7 +403,7 @@ target("datatools_cpp")
     -- lz4 只在 .cpp 里使用（头文件不 include lz4frame.h），因此按 private 引入。
     if has_config("source") then
         add_files("src/source/*.cpp", "src/transform/*.cpp")
-        add_packages("lz4")
+        add_packages("lz4", "sqlite3")
         add_defines("DATATOOLS_CPP_HAS_SOURCE=1", {public = true})
         -- zstd 同样是 private（只在 mcap_reader.cpp 里解压），且可选编译。
         -- 未开启时 src/source/zstd_util.hpp 里整段实现被 #ifdef 掉，

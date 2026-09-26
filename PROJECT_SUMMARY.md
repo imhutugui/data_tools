@@ -30,7 +30,7 @@ R7 交付 eCAL service 双侧 SDK（`proto/slam_common` 12 服务 + Python/C++ c
 | 侧 | 套件 | 状态 |
 |---|---|---|
 | **Python**（`datatools`） | e2e / node / cross / ws / converters / ros1_parser / source_ros1 / rosbag1 / rosbag2 / platform_compat / lpp_log | **11/11 PASS**（2026-09-26 在 macOS/arm64 重跑亦 11/11；R8 后含 seek 套件） |
-| **C++**（`datatools_cpp`） | unit / proto / **logging** / source / ws / ws_sub / ecal / xlang / **service** | **9/9 PASS**（Windows + Linux 双平台；logging 见 [0.6](#06-统一日志规范-lpp)；service 为 R7 新增，见 [0.7](#07-service--rpc-层-r7)） |
+| **C++**（`datatools_cpp`） | unit / proto / **logging** / source / ws / ws_sub / ecal / xlang / **service** | **9/9 PASS**（Windows + Linux 双平台；logging 见 [0.6](#06-统一日志规范-lpp)；service 为 R7 新增，见 [0.7](#07-service--rpc-层-r7)；source 含 db3 用例，见 [0.8](#08-数据源层-rosbag2-db3-补齐)） |
 | **`tf2_zmq`** | 5 个 `*_test` 二进制（`xmake e2e`） | **5/5 PASS**（Linux 连跑 3 轮全绿；Windows 全过 + subprocess 按 77 约定 SKIP） |
 | **`standalone_odometry`** | 无自动化测试 | ⚠️ 见 0.4 |
 
@@ -220,6 +220,26 @@ log.info("[zmq] 已发布 %d 帧", n)
 - **红线两条**（跨进程对拍才暴露，详见排障手册 §8.2/§8.3）：`CServiceClient`
   必须在 `eCAL::Initialize` **之后**构造；eCAL 6.1 client 注册暖机 ~1-2s（双平台一致），
   包装层已内置等待，新代码不要绕过。
+
+### 0.8 数据源层：rosbag2 (.db3) 补齐
+
+**2026-09-26 引入**（P1-1 对称性修复，最后的功能缺口）。C++ 侧由此补齐第三种容器：
+
+| 容器 | C++ 读取器 | 备注 |
+|---|---|---|
+| MCAP | `McapReader` | 含 zstd 可选（`--zstd=y`） |
+| ROS1 bag | `Ros1BagReader` | lz4 chunk；bz2 未启用（明确报错） |
+| **rosbag2 .db3** | `Ros2BagReader`（新增） | sqlite3 只读；两种年代 schema 兼容 |
+
+- **实现**：`src/source/rosbag2_reader.cpp`，与 Python 端 `rosbag2_source.py` 同构；
+  只读打开（`SQLITE_OPEN_READONLY`）永不写录制数据；encoding 优先级（列值 >
+  `serialization_format` > "cdr"）与 Python 端一致；迭代 `ORDER BY timestamp, id`
+  时间序。db3 无消息定义文本，`schema_definition` 恒空（下游按 type 名解析）。
+- **依赖**：sqlite3。Linux 走系统包（`system = is_plat("linux")`，与 protobuf
+  3.12.4 同理避 xrepo abseil 链）；Windows xrepo 预编译。
+- **测试**：`test_source.cpp` 内置合成 db3 双 schema 13 项 + 真实数据（RESPLE
+  HelmDyn01 49248 条，与 Python 逐 topic 计数对拍一致）；source 套件加 `db3`
+  用例（`DATATOOLS_DB3_DIR` 显式指定数据集，缺省自动探测、无数据跳过）。
 
 ---
 
