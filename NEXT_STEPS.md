@@ -93,12 +93,14 @@
 | eCAL 发布 / 订阅 | ✅ | ✅ | `backend/ecal_backend.py` / `ecal_publisher.cpp` + `ecal_consumer.cpp` |
 | WebSocket 发布 / 订阅 | ✅ | ✅ | `backend/ws_backend.py` / `ws_publisher.cpp` + `ws_subscriber.cpp` |
 | ROS 风格 Node API | ✅ | — | `datatools/node.py:193`（rclpy 风格） |
-| 回放控制（倍速/暂停/seek） | ✅ | — | `datatools/control/playback.py` |
+| 回放控制（倍速/暂停/**真 seek**/**step**） | ✅ | — | `datatools/control/playback.py`；R8 已落地（见 §3.5a） |
 | **Service / RPC** | ❌ | ❌ | 全仓库无实现，见 §3.1 |
 
-**已打通的关键链路**：`run_slam_test_v2.py` 走 `datatools.source` + `datatools.transform`
-读 MCAP → 标准 ROS2 proto → WebSocket → `standalone_odometry` C++ SLAM。
+**已打通的关键链路**（2026-09-26 更新）：`run_slam_test_v2.py` 走
+`datatools.source` + `datatools.transform` 读 MCAP → 抽取 slam_runner 离线目录 →
+`slam_runner --data <dir>` → 校验 TUM（R2 口径 A，位姿数+初始化帧数=帧数）。
 即 **SLAM 消费端已经在吃 datatools 的输出**，这条线是通的。
+（原 WebSocket → standalone_odometry 链路随 R1 归档。）
 
 ---
 
@@ -128,15 +130,13 @@
 - 代价：**低**。db3 是标准 SQLite，C++ 侧引 sqlite3（xrepo 有包）即可；
   解析逻辑可从 `rosbag2_source.py` 平移。
 
-### 3.3 【最大风险敞口】Linux 从未验证
+### 3.3 ~~【最大风险敞口】Linux 从未验证~~ ✅ **2026-09-26 已消除**
 
-- 三份 `xmake.lua` + 全部测试**只在 Windows/MSVC 上跑过**，Linux 一次没跑。
-- 项目定位却是 Ubuntu 优先。已备好 `tools/verify_linux.sh`（5 阶段 + vcpkg 污染回潮检查），
-  但**至今未执行**，脚本本身也没做过 `bash -n` 自检。
-- 阻塞点：本机 `wsl.exe` 被安全策略列入程序黑名单，无法调用；
-  连 Git Bash 执行 `.sh` 都走同一拦截。发行版本身是好的（Ubuntu-22.04 在 `E:\WSL\Ubuntu-2204`）。
-- **解除方式**：安全中心 → 命令安全 → 程序黑名单 → 移除 `wsl.exe`。
-  这是**唯一需要王工动手**的一项，解除后我立刻能跑。
+- WSL 黑名单已解除，`tools/verify_linux.sh --skip-odometry` **首次全绿**
+  （Python 11 套件 + datatools_cpp build/8 套件 + tf2_zmq，RESULT: PASS）。
+- 根因方案（缺陷 A）：Linux 弃用 xrepo protobuf-cpp 22+（abseil 静态库循环依赖），
+  改用**系统 protobuf 3.12.4**（与 eCAL deb 同源）；`--ecal=y` 走 eCAL 6.1.1 deb。
+  缺陷 B（tf2_zmq GCC 两阶段查找）已修。详见 PROJECT_SUMMARY.md §0.3。
 
 ### 3.4 【质量问题】SLAM 侧
 
@@ -145,12 +145,24 @@
 - 回环为 0 有两种可能：394 m 的 L 形路径本就没有回环（正常），或回环检测有 bug。
   **先确认需求，再决定是否投入** —— 不要先动代码。
 
-### 3.5 【协议不一致】ZMQ 帧格式与 eCAL/WS 不统一
+### 3.5 ~~【协议不一致】ZMQ 帧格式与 eCAL/WS 不统一~~ ✅ **2026-09-26 已统一（R3）**
 
-- ZMQ 帧：`[1B schema][protobuf]`，时间戳藏在 proto `header.stamp` 里。
-- eCAL/WS：带 8B 大端时间戳前缀。
-- 后果：C++ 消费端为拿时间戳必须先反序列化 proto，SLAM 同步逻辑被迫多一步。
-- 改动会**破坏线上协议兼容性**（双侧需同步升级），要排期做，不能顺手改。
+- 三后端统一为 `[8B BE ts][1B schema_ver][proto]`（ZMQ 由 `[1B schema][proto]` 升级，
+  破坏性变更在消费端未写时落地 = 零存量成本），单一事实来源 `backend/frame_format.py`。
+- 连带补齐：EOF 控制帧（R4）、`--max-inflight` 背压（R5，阻塞而非丢弃）。
+- C++ ↔ Python 跨语言套件在新格式下 8/8 PASS（Win/Linux 双平台）。
+
+### 3.5a ~~【软 seek】回放无随机访问~~ ✅ **2026-09-26 已落地（R8）**
+
+- **MCAP**：seek 改走 mcap 库 `iter_messages(start_time=...)` 的 summary 二分定位
+  （手工按 `chunk_start_offset` 算记录边界不可行——该字段在部分写入器上指向
+  ChunkIndex 记录，实测踩坑）。1GB 数据集定位 300s 处 **13ms、首条误差 1ms**。
+- **rosbag2 .db3**：SQL `WHERE timestamp >= ?`（原有）。
+- **ROS1 bag**：CHUNK_INFO 补齐 start/end_time 解析建 chunk 时间索引，bisect 定位；
+  未分块 bag 退化为线性（正确性不变）。
+- **接线**：`Context.run()` 对 `--start` 前置 seek_to；`seek()`/`request_seek()`
+  统一真 seek 并返回是否支持；`step(n)` 单步（暂停中逐条放行）。
+- 测试：`test_rosbag1_source` seek 套件 + `tools/_r8_verify.py`，Python 全量 rc=0。
 
 ---
 
@@ -178,11 +190,10 @@
   不是"再加一个 backend"就完事 —— `Backend`/`SubBackend` 抽象需要新增一条
   Service 维度，消费端也要新增阻塞式调用 API。建议预留一个完整迭代。
 
-**P0-2　解除 `wsl.exe` 程序黑名单，跑一次 Linux 全量验证**
+**P0-2　~~解除 `wsl.exe` 程序黑名单，跑一次 Linux 全量验证~~** ✅ **2026-09-26 已完成**
 
-- 需要王工操作（安全中心 → 命令安全 → 程序黑名单）。
-- 解除后动作：先 `bash -n tools/verify_linux.sh` 自检 → 再按阶段跑。
-- 代价：**极低**，且这是唯一能消掉"最大风险敞口"的办法。**性价比最高的一项。**
+- 黑名单已解除；`verify_linux.sh --skip-odometry` 全绿，C++ 侧 Linux 验证补齐。
+- 遗留：standalone_odometry 阶段未跑（`--skip-odometry`，该目录按 R1 拍板待删）。
 
 ### P1 — 应该做
 
@@ -201,7 +212,8 @@
 
 ### P2 — 可选
 
-- **P2-1　ZMQ 帧格式统一**（加 8B 时间戳前缀）：属破坏性变更，等 P0-1 定型后一起做更划算。
+- ~~**P2-1　ZMQ 帧格式统一**（加 8B 时间戳前缀）~~ ✅ **2026-09-26 已做**（R3，
+  见 §3.5；消费端未写时落地，零存量成本）
 - **P2-2　SLAM 回环**：先确认 394 m 场景是否需要回环，**确认前不要动代码**。
 - ~~**P2-3　修 e2e 并发 flaky**~~ ✅ **本轮已修**（实为两处真实缺陷，含 1 个产品 bug，见 §1.1）
 - **P2-4　`standalone_odometry` 自动化测试**：依赖重（PCL/Ceres/TBB）+ 需要数据集，
@@ -218,8 +230,10 @@
 
 ## 5. 一句话优先级
 
-> **Flaky 已修（Linux 验证的前置障碍已清）→ 解 WSL 黑名单跑 Linux 验证（低成本消最大风险）
-> → 集中一个迭代把 Service/RPC 做出来（补唯一需求缺口）→ 补 C++ 的 db3 与真实数据全链路 E2E。**
+> **~~Flaky 已修~~ → ~~Linux 验证（2026-09-26 全绿，风险敞口已消）~~ →
+> ~~帧格式/EOF/背压/真 seek（2026-09-26 随 R1-R6/R8 落地）~~ →
+> 集中一个迭代把 Service/RPC 做出来（唯一剩余需求缺口，与 slam_common 批次三对齐）
+> → 补 C++ 的 db3 与真实数据全链路 E2E。**
 
 ---
 

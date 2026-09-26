@@ -20,9 +20,14 @@
 
 ### 0.2 自动化测试状态
 
+**R1–R6/R8 需求实现状态（2026-09-26，全部实测）**：R1 proto 迁移 ✅ /
+R2 slam_runner e2e ✅ / R3 帧格式统一 ✅ / R4 EOF ✅ / R5 背压 ✅ /
+R6 逐点时刻保真 ✅ / R8 真 seek + step ✅（R7 RPC 按拍板不做）。
+需求清单见 `slam_common/docs/DATATOOLS_REQUIREMENTS.md`。
+
 | 侧 | 套件 | 状态 |
 |---|---|---|
-| **Python**（`datatools`） | e2e / node / cross / ws / converters / ros1_parser / source_ros1 / rosbag1 / rosbag2 / platform_compat / lpp_log | **11/11 PASS**（2026-09-26 在 macOS/arm64 重跑亦 11/11） |
+| **Python**（`datatools`） | e2e / node / cross / ws / converters / ros1_parser / source_ros1 / rosbag1 / rosbag2 / platform_compat / lpp_log | **11/11 PASS**（2026-09-26 在 macOS/arm64 重跑亦 11/11；R8 后含 seek 套件） |
 | **C++**（`datatools_cpp`） | unit / proto / **logging** / source / ws / ws_sub / ecal / xlang | **8/8 PASS**（Windows + Linux 双平台；logging 为 2026-09-26 新增，见 [0.6](#06-统一日志规范-lpp)） |
 | **`tf2_zmq`** | 5 个 `*_test` 二进制（`xmake e2e`） | **5/5 PASS**（Linux 连跑 3 轮全绿；Windows 全过 + subprocess 按 77 约定 SKIP） |
 | **`standalone_odometry`** | 无自动化测试 | ⚠️ 见 0.4 |
@@ -41,6 +46,11 @@
 | `standalone_odometry` | SKIP（`--skip-odometry`，脚手架待 R1 删除流程处理） |
 
 官方验收：`bash tools/verify_linux.sh --skip-odometry` → **RESULT: PASS**（FAILED none）。
+
+**同日 R8 收尾（真 seek + step）**：MCAP 用 mcap 库 `iter_messages(start_time=)`
+summary 二分定位（1GB 数据集定位 300s 处 13ms、首条误差 1ms）；ROS1 bag 用
+CHUNK_INFO 时间索引 bisect 定位；`Context.run()` 对 `--start` 前置 seek；
+`step(n)` 单步。验证：`tools/_r8_verify.py` 7/7 + rosbag1 seek 套件，Python 全量 rc=0。
 
 **关键方案变更：Linux 上弃用 xrepo protobuf-cpp，改用系统 protobuf。**
 背景：xrepo protobuf-cpp 22+ 拖带 abseil（60+ 相互引用的静态库），GNU ld 单向扫描
@@ -696,7 +706,9 @@ bash datatools/tests/run_ctest.sh
 | `e2e` / `node` / `cross` | 节点链路、跨语言（C++↔Python）互操作 |
 | `ws` | WebSocket 发布/订阅端到端（foxglove 协议 + raw 回退两条路径） |
 | `converters` / `ros1_parser` / `source_ros1` | 转换器与 ROS1 bag 解析 |
-| `rosbag1` / `rosbag2` | 两种 bag 容器 |
+| `rosbag1` / `rosbag2` | 两种 bag 容器（rosbag1 含 R8 seek 套件） |
+
+R8 专项（`--start` 计时 + step 单步）：`C:/Python314/python.exe tools/_r8_verify.py`。
 
 > ⚠️ **必须用 `C:/Python314/python.exe`**，PATH 上的 `python` 没装 zmq/websockets/mcap 等依赖。
 > 回退路径（无 `foxglove_websocket` 时的 raw 模式）有独立探针：
