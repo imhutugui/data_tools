@@ -725,6 +725,15 @@ def _finish(c: Checker) -> int:
 def main() -> int:
     global _verbose
 
+    # 输出里含 ↔ 等非 GBK 字符；被 `xmake e2e`/CI 管道调用时 stdout 默认
+    # 走本地编码（Windows GBK）会直接 UnicodeEncodeError 崩掉整个套件。
+    # 显式 reconfigure 为 UTF-8（老 Python 没有 reconfigure 就算了，报错可见）。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except AttributeError:
+            pass
+
     ap = argparse.ArgumentParser(description="datatools_cpp 跨平台集成测试")
     ap.add_argument("suites", nargs="*", help="要跑的套件（默认全部）")
     ap.add_argument("--list", action="store_true", help="列出套件")

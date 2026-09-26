@@ -604,34 +604,24 @@ end
 --       "description() cannot be called in task()"，导致整个 xmake.lua 加载失败，
 --       连带表现为 "Invalid option: --zmq=y"（option 还没注册上就解析命令行）。
 --       描述文字必须写进 set_menu{ description = ... }。
+--
+-- ⚠️ 不要尝试在 on_run 里读配置来过滤套件！三条路都实测过（2026-09-26，
+--       xmake 3.0.9）：has_config、全局 get_config、config.load()+config.get，
+--       在 on_run 域读到的值与持久化配置不一致（持久化 zmq/ws/ecal 全 true
+--       时，on_run 里只有 zmq 可见；同一个 config.load 在 `xmake l` 脚本域
+--       却能读全）。task 域的配置读取不可信，所以这里**跑全部套件**，
+--       缺依赖的套件由 run_tests.py 自行 SKIP（不判 FAIL）。要挑套件
+--       直接调驱动：python tests/run_tests.py ws unit。
 task("e2e")
     set_menu {
         usage = "xmake e2e",
-        description = "Run cross-platform integration tests (Python-driven, see tests/run_tests.py)"
+        description = "Run all integration test suites (Python-driven; suites with missing deps self-SKIP, see tests/run_tests.py)"
     }
     on_run(function ()
         local argv = {path.join(os.projectdir(), "tests", "run_tests.py")}
-        -- 日志格式自检不依赖任何中间件后端，永远能跑，所以无条件加入。
-        -- 放最前面：它最便宜，先跑能最早暴露"日志格式被人改坏"这类问题。
-        table.insert(argv, "logging")
-        -- 只挑当前构建配置下后端已启用的套件，避免误报"缺依赖"。
-        -- ⚠️ 用 get_config 而不是 has_config（xmake 3.x 实测 has_config 在
-        -- task 域/纯内省命令下对未显式写入配置的选项一律返回 false）。
-        if get_config("zmq") then
-            table.insert(argv, "unit")
-        end
-        if get_config("ws") then
-            table.insert(argv, "ws")
-            table.insert(argv, "ws_sub")
-        end
-        if get_config("ecal") then
-            table.insert(argv, "ecal")
-            -- R7 期 3: slam service 跨语言 e2e（依赖 eCAL + examples）
-            table.insert(argv, "service")
-        end
-        if #argv == 1 then
-            raise("none of the test suites are available: enable --zmq=y / --ws=y / --ecal=y")
-        end
+        -- 套件输出含 ↔ 等字符，管道下 Python 默认 GBK 编码会崩；
+        -- run_tests.py 自己也 reconfigure 了，这里再兜底子进程（service_e2e 等）。
+        os.setenv("PYTHONIOENCODING", "utf-8")
         -- Python 解释器名跨平台不同：Windows 是 python，类 Unix 是 python3。
         local py = os.host() == "windows" and "python" or "python3"
         os.execv(py, argv)
