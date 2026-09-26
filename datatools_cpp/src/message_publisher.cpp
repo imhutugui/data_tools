@@ -40,9 +40,25 @@ void MessagePublisher::publish(const std::string& topic,
     if (!_impl->running) {
         throw std::runtime_error("Publisher not running");
     }
-    // 组装 frame[1] = schema_version + payload
+    // R3: frame[1] = [8B BE ts=0][1B schema_ver][payload]。
+    // C++ 发布端无时钟入参（时间戳在 proto header 里），填 0 表示"未提供"；
+    // 需要 ts 时请改用 publish(topic, payload, size, ts, ver) 重载。
+    publish(topic, payload, payload_size, /*timestamp_ns=*/0, schema_version);
+}
+
+void MessagePublisher::publish(const std::string& topic,
+                               const uint8_t* payload, size_t payload_size,
+                               int64_t timestamp_ns, uint8_t schema_version) {
+    if (!_impl->running) {
+        throw std::runtime_error("Publisher not running");
+    }
+    // R3 统一帧格式: frame[1] = [8B BE ts][1B schema_ver][payload]
     std::vector<uint8_t> frame1;
-    frame1.reserve(1 + payload_size);
+    frame1.reserve(FRAME_HEADER_SIZE + payload_size);
+    uint64_t be_val = static_cast<uint64_t>(timestamp_ns);
+    for (int i = 7; i >= 0; --i) {
+        frame1.push_back(static_cast<uint8_t>((be_val >> (i * 8)) & 0xFF));
+    }
     frame1.push_back(schema_version);
     if (payload_size > 0) {
         frame1.insert(frame1.end(), payload, payload + payload_size);

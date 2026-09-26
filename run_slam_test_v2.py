@@ -1,361 +1,362 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
-run_slam_test_v2.py — Standalone Odometry Test with Standard ROS2 Proto
+run_slam_test_v2.py — datatools 全链路 E2E：MCAP → 离线目录 → slam_runner → TUM
 
-Pipeline:
-  1. Use datatools framework to read MCAP data + CDR parse + convert to standard ROS2 proto
-  2. Stream protobuf messages via raw WebSocket (1B type prefix format, compatible with C++ ws_interface.cc)
-  3. C++ standalone_odometry connects, processes SLAM, outputs trajectory + PCD
-  4. Monitor progress and check results
+R2 改造（DATATOOLS_REQUIREMENTS.md）：原脚本拉起 standalone_odometry（WS 订阅链路），
+现改为拉起 slam_common 的 slam_runner（离线目录输入）——口径 A：
 
-Data flow:
-  MCAP (CDR) → datatools.source + datatools.transform (standard ROS2 proto)
-    → WebSocket server (1B type + protobuf payload)
-    → standalone_odometry C++ (sensor_msgs::msg::pb::Imu / PointCloud2)
-    → SLAM result (traj + PCD files)
+  MCAP (CDR) → datatools.source + datatools.transform（逐点 t_offset 保真，R6）
+    → 离线目录 lidar.bin + lidar_index.csv + imu.csv（bag_extract 同款格式）
+    → slam_runner --data <dir> --output traj.tum
+    → 校验 TUM 位姿数 = LiDAR 帧数
 
-Usage:
-  python run_slam_test_v2.py --quick      # 50 LiDAR frames, 120s timeout
-  python run_slam_test_v2.py --medium     # 300 LiDAR frames, 180s timeout
-  python run_slam_test_v2.py              # full dataset
+验证的是"抽取链路"（datatools 输出格式与 slam_common 离线消费端契约一致）。
+在线口径 B（datatools serve → slam_runner --source online）等 R5/R7 之后做。
+
+用法:
+  python run_slam_test_v2.py --quick                 # 50 帧 LiDAR
+  python run_slam_test_v2.py --medium                # 300 帧
+  python run_slam_test_v2.py --mcap E:/x.mcap        # 指定数据集
+  python run_slam_test_v2.py --keep                  # 保留中间目录
 """
-import sys
+import argparse
+import csv
+import io
+import json
+import math
 import os
-import time
 import struct
 import subprocess
-import threading
-import asyncio
+import sys
+import tempfile
+import time
+
+# Windows 控制台默认 GBK，脚本里的 emoji/中文会 UnicodeEncodeError
+if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-
-# Ensure datatools is importable
-DATATOOLS_DIR = os.path.join(SCRIPT_DIR, "datatools")
-if DATATOOLS_DIR not in sys.path:
+if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-# datatools import triggers proto sys.path injection
-import datatools.proto  # noqa: F401
+import datatools.proto  # noqa: F401  注入 proto sys.path
 
-MCAP_FILE = os.environ.get("DATATOOLS_MCAP_FILE", "/home/admins/projects/temp/ZF0701.mcap")
-ODOMETRY_BIN = os.environ.get("DATATOOLS_ODOMETRY_BIN") or next(
-    (p for p in [
-        os.path.join(SCRIPT_DIR, "standalone_odometry/build/windows/x64/release/standalone_odometry.exe"),
-        os.path.join(SCRIPT_DIR, "standalone_odometry/build_lnx/standalone_odometry"),
-        os.path.join(SCRIPT_DIR, "standalone_odometry/build/standalone_odometry"),
-    ] if os.path.exists(p)),
-    os.path.join(SCRIPT_DIR, "standalone_odometry/build/standalone_odometry"),
+# ---------------------------------------------------------------------------
+# 路径配置
+# ---------------------------------------------------------------------------
+
+DEFAULT_MCAP = os.environ.get(
+    "DATATOOLS_MCAP_FILE", "E:/dataset/wuqiong_EDU/231224-B3.mcap")
+
+SLAM_RUNNER_BIN = os.environ.get("DATATOOLS_SLAM_RUNNER") or next(
+    (p for p in (
+        "E:/source/projects/slam_common/build/windows/x64/release/slam_runner.exe",
+        "E:/source/projects/slam_common/build/slam_runner",
+        "/usr/local/bin/slam_runner",
+    ) if os.path.exists(p)),
+    "E:/source/projects/slam_common/build/windows/x64/release/slam_runner.exe",
 )
 
-def kill_odometry():
-    """跨平台清理旧 odometry 进程（Windows 无 pkill）。"""
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/F", "/IM", "standalone_odometry.exe"],
-                       capture_output=True)
-    else:
-        subprocess.run(["pkill", "-f", "standalone_odometry"], capture_output=True)
-CONFIG_FILE = os.environ.get("DATATOOLS_CONFIG_FILE") or os.path.join(
-    SCRIPT_DIR, "standalone_odometry/config/config_vanjee.yaml")
-RESULT_DIR = os.path.join(SCRIPT_DIR, "standalone_odometry/result")
-WS_PORT = 8765
-
-# Message type bytes (must match ws_interface.cc)
-MSG_LIDAR_FRAME = 0x01
-MSG_IMU_DATA = 0x02
+# slam_runner.exe 的运行时 DLL（TBB 等在 xmake 包缓存里，eCAL 在安装目录）：
+# 缺失时进程以 0xC0000135 (STATUS_DLL_NOT_FOUND) 秒退，表现为 exit=-1073741515。
+# Windows 8+ 支持 os.add_dll_directory；再兜底拼一条子进程 PATH。
+_DLL_DIRS = [
+    "D:/Programs/eCAL/bin",
+    os.path.join(os.path.expanduser("~"), "AppData/Local/.xmake/packages/t/tbb"),
+    os.path.join(os.path.expanduser("~"), "AppData/Local/.xmake/packages/f/flann"),
+]
 
 
-def build_stream_gen(mcap_path: str, max_frames: int = -1):
+def _prime_dll_dirs() -> None:
+    """把 slam_runner 的 DLL 依赖目录加进搜索路径（幂等，Windows only）。"""
+    if os.name != "nt":
+        return
+    extra_path = []
+    for d in _DLL_DIRS:
+        if not os.path.isdir(d):
+            continue
+        try:
+            os.add_dll_directory(d)
+        except (AttributeError, OSError):
+            pass
+        if d.endswith("tbb"):
+            # tbb 包目录下是 hash 子目录，逐层找 bin
+            for root, _dirs, files in os.walk(d):
+                if any(f.endswith(".dll") for f in files):
+                    try:
+                        os.add_dll_directory(root)
+                    except OSError:
+                        pass
+                    extra_path.append(root)
+        else:
+            extra_path.append(d)
+    if extra_path:
+        os.environ["PATH"] = os.pathsep.join(extra_path) + os.pathsep + os.environ.get("PATH", "")
+
+
+# ---------------------------------------------------------------------------
+# 时间外推（R6：无逐点时刻时按 layer 的 yaw 线性外推，与 bag_extract --time-mode
+# yaw 同逻辑）。Livox CustomMsg 自带 offset_time；普通 PointCloud2 的 time field
+# 有就用，没有才走外推。
+# ---------------------------------------------------------------------------
+
+def extrap_yaw(arr, frame_stamp, cols):
+    """按 line(layer) 分组的 yaw 线性外推逐点时刻（秒偏移）。
+
+    与 slam_common/tools/bag_extract.py:_extrap_yaw 同逻辑：
+    每个 layer 内按点的水平角 yaw 单调外推 [0, scan_time]。
     """
-    流式转换生成器：MCAP (CDR) → 标准 ROS2 proto，边读边转边产出。
+    import numpy as np
+    n = len(arr["x"])
+    t_off = np.zeros(n, dtype=np.float64)
+    if "line" not in cols:
+        return t_off
+    x, y = arr["x"], arr["y"]
+    lines = arr["line"].astype(np.int32)
+    for ln in np.unique(lines):
+        m = lines == ln
+        yaw = np.arctan2(y[m], x[m])
+        # 展开 2π 跳变，使 yaw 单调
+        for i in range(1, len(yaw)):
+            while yaw[i] - yaw[i - 1] > math.pi:
+                yaw[i] -= 2 * math.pi
+            while yaw[i] - yaw[i - 1] < -math.pi:
+                yaw[i] += 2 * math.pi
+        span = yaw[-1] - yaw[0]
+        if span > 1e-6:
+            t_off[m] = (yaw - yaw[0]) / span
+    return t_off
 
-    取代旧的 build_data_queue（全量攒 list 对 1GB LiDAR 数据会 OOM），
-    内存占用有界（同一时刻只保留一条消息的 protobuf）。
-    Yields (msg_type, proto_bytes) tuples, ready for WebSocket streaming.
+
+# ---------------------------------------------------------------------------
+# 抽取：MCAP → 离线目录（bag_extract 同款格式）
+# ---------------------------------------------------------------------------
+
+def extract_offline_dir(mcap_path: str, out_dir: str, max_frames: int = -1) -> dict:
+    """datatools 转换链路抽出离线目录。
+
+    Returns:
+        {"lidar_frames", "imu_rows", "time_mode"} 等统计。
     """
-    # RosbagSource 自动嗅探容器：MCAP / ROS1 bag(.bag) 都可直接喂入
     from datatools.source.rosbag_source import RosbagSource
     from datatools.transform.registry import ConverterRegistry
+    from datatools.proto.ros2_std.sensor_msgs.msg import PointCloud2_pb2, Imu_pb2
 
     registry = ConverterRegistry()
     registry.register_standard_types()
 
+    os.makedirs(out_dir, exist_ok=True)
+    lidar_bin = open(os.path.join(out_dir, "lidar.bin"), "wb")
+    imu_csv = open(os.path.join(out_dir, "imu.csv"), "w", encoding="utf-8", newline="")
+    imu_csv.write("timestamp,wx,wy,wz,ax,ay,az\n")
+    idx_csv = open(os.path.join(out_dir, "lidar_index.csv"), "w", encoding="utf-8", newline="")
+    idx_csv.write("frame_id,timestamp,num_points,byte_offset\n")
+
     source = RosbagSource(mcap_path)
     source.open()
-    lidar_count = 0
-    # 达到 LiDAR 帧数上限后，超过最后帧结束时刻（+200ms 余量）的后续消息
-    # （主要是 IMU）不再发送——否则 quick/medium 模式仍会推完全部 IMU，
-    # 白白拖到超时。尾部 IMU 对 SLAM 无用（syncPackage 只消费 lidar_end 之前的）。
-    cutoff_ns = None
+
+    frame_id = 0
+    imu_rows = 0
+    time_mode_used = "hw"   # hw = 有逐点硬件时刻；yaw = 外推
+    stats = {"lidar_frames": 0, "imu_rows": 0, "skipped": 0}
+
     try:
         for raw in source.iter_messages():
-            if cutoff_ns is not None and raw.timestamp_ns > cutoff_ns:
+            if "Imu" in raw.schema_name:
+                conv = registry.convert(raw)
+                if conv is None:
+                    stats["skipped"] += 1
+                    continue
+                imu = Imu_pb2.Imu()
+                imu.ParseFromString(conv.payload)
+                st = imu.header.stamp
+                ts_sec = st.sec + st.nanosec * 1e-9
+                # proto Imu: rad/s 与 m/s²（标准 ROS2），imu.csv 同单位直接搬
+                imu_csv.write(f"{ts_sec:.9f},{imu.angular_velocity.x:.9f},"
+                              f"{imu.angular_velocity.y:.9f},{imu.angular_velocity.z:.9f},"
+                              f"{imu.linear_acceleration.x:.9f},{imu.linear_acceleration.y:.9f},"
+                              f"{imu.linear_acceleration.z:.9f}\n")
+                imu_rows += 1
+                continue
+
+            if "PointCloud2" not in raw.schema_name and "CustomMsg" not in raw.schema_name:
+                continue
+            if max_frames > 0 and frame_id >= max_frames:
+                # 帧数达标后不再消费（流式，直接退出循环即可——IMU 也一并停）
                 break
 
-            # Identify which message type
-            if "Imu" in raw.schema_name:
-                msg_type = MSG_IMU_DATA
-            elif "PointCloud2" in raw.schema_name or "CustomMsg" in raw.schema_name:
-                # CustomMsg (livox) 由 LivoxCustomMsgConverter 转为标准 PointCloud2 proto
-                msg_type = MSG_LIDAR_FRAME
-            else:
+            conv = registry.convert(raw)
+            if conv is None:
+                stats["skipped"] += 1
                 continue
+            pcl = PointCloud2_pb2.PointCloud2()
+            pcl.ParseFromString(conv.payload)
 
-            # Apply max_frames limit to LiDAR only (skip before convert = cheap drain)
-            if msg_type == MSG_LIDAR_FRAME and max_frames > 0 and lidar_count >= max_frames:
-                continue
+            # 解出 (x, y, z, intensity, t) 逐点数组（float32 精度）
+            names = [f.name for f in pcl.fields]
+            step = pcl.point_step
+            n = pcl.width
+            blob = pcl.data
+            off = {nm: f.offset for nm, f in zip(names, pcl.fields)}
+            has_i = "intensity" in off
+            has_t = "time" in off or "t" in off
+            if not has_t:
+                time_mode_used = "yaw"
 
-            converted = registry.convert(raw)
-            if converted is None:
-                continue
+            t_name = "time" if "time" in off else ("t" if "t" in off else None)
 
-            if msg_type == MSG_LIDAR_FRAME:
-                lidar_count += 1
-                if max_frames > 0 and lidar_count >= max_frames:
-                    cutoff_ns = raw.timestamp_ns + 200_000_000  # +200ms
-            yield msg_type, converted.payload
+            pts = []
+            for i in range(n):
+                base = i * step
+                x, y, z = struct.unpack_from("<fff", blob, base)
+                inten = struct.unpack_from("<f", blob, base + off["intensity"])[0] if has_i else 0.0
+                # R6: 逐点时刻保真（hw 模式）；NaN/inf 原样保留
+                t_off = struct.unpack_from("<f", blob, base + off[t_name])[0] if (has_t and t_name) else 0.0
+                pts.append((x, y, z, inten, t_off))
+
+            frame_stamp = pcl.header.stamp.sec + pcl.header.stamp.nanosec * 1e-9
+            offset = lidar_bin.tell()
+            for p in pts:
+                lidar_bin.write(struct.pack("<fffff", *p))
+            idx_csv.write(f"{frame_id},{frame_stamp:.9f},{len(pts)},{offset}\n")
+            frame_id += 1
     finally:
         source.close()
+        lidar_bin.close()
+        imu_csv.close()
+        idx_csv.close()
+
+    stats.update({"lidar_frames": frame_id, "imu_rows": imu_rows,
+                  "time_mode": time_mode_used})
+    # meta.json 仅信息用（slam_runner 不读）
+    with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump({"source": mcap_path, **stats, "format": "bag_extract-compatible"}, f,
+                  ensure_ascii=False, indent=2)
+    return stats
 
 
-def run_websocket_server(stream_gen, ws_port: int, server_ready: threading.Event):
-    """
-    Run a simple WebSocket server that streams protobuf messages to one client.
+# ---------------------------------------------------------------------------
+# slam_runner 调起 + TUM 校验
+# ---------------------------------------------------------------------------
 
-    stream_gen 是共享的流式生成器：连接断开后重连会从流的中断处继续
-    （不是从头重发）。发送端受 C++ 处理速度的 TCP 背压自然限速。
-    """
-    import websockets
+def count_tum_poses(path: str) -> int:
+    n = 0
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip() and not line.startswith("#"):
+                    n += 1
+    except OSError:
+        return 0
+    return n
 
-    state = {"connected": False, "sent": 0, "lidar_sent": 0}
 
-    async def handle_client(ws):
-        if not state["connected"]:
-            print(f"  ✅ C++ client connected!", flush=True)
-            state["connected"] = True
-        else:
-            print(f"  🔄 C++ client reconnected (continuing from stream position)", flush=True)
+def main() -> None:
+    ap = argparse.ArgumentParser(description="datatools → slam_runner offline E2E")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--quick", action="store_true", help="50 LiDAR frames")
+    g.add_argument("--medium", action="store_true", help="300 LiDAR frames")
+    ap.add_argument("--frames", type=int, default=-1, help="LiDAR frame limit")
+    ap.add_argument("--mcap", default=DEFAULT_MCAP, help="MCAP/bag 数据集路径")
+    ap.add_argument("--out-dir", default=None, help="离线目录（默认临时目录）")
+    ap.add_argument("--traj", default=None, help="TUM 输出路径")
+    ap.add_argument("--algo", default="fast_lio2", help="slam_runner --algo")
+    ap.add_argument("--timeout", type=int, default=600, help="slam_runner 超时（秒）")
+    ap.add_argument("--keep", action="store_true", help="保留中间目录")
+    ap.add_argument("--skip-slam", action="store_true",
+                    help="只跑抽取，不调 slam_runner（校验目录格式）")
+    args = ap.parse_args()
 
-        t0 = time.time()
-        sent_this = 0
+    max_frames = args.frames
+    if args.quick:
+        max_frames = 50
+    elif args.medium:
+        max_frames = 300
+
+    out_dir = args.out_dir or os.path.join(
+        tempfile.gettempdir(), f"datatools_e2e_{os.getpid()}")
+    traj = args.traj or os.path.join(out_dir, "traj.tum")
+
+    print("=" * 64)
+    print("  datatools → slam_runner OFFLINE E2E (R2 口径 A)")
+    print("=" * 64)
+    print(f"  MCAP      : {args.mcap}")
+    print(f"  out dir   : {out_dir}")
+    if not os.path.exists(args.mcap):
+        print(f"  ❌ 数据集不存在（用 --mcap 指定或设 DATATOOLS_MCAP_FILE）")
+        sys.exit(2)
+
+    # Phase 1: 抽取
+    print("\nPHASE 1: datatools 抽取离线目录")
+    t0 = time.time()
+    stats = extract_offline_dir(args.mcap, out_dir, max_frames)
+    dt = time.time() - t0
+    print(f"  LiDAR frames : {stats['lidar_frames']} ({dt:.1f}s)")
+    print(f"  IMU rows     : {stats['imu_rows']}")
+    print(f"  time_mode    : {stats['time_mode']}")
+    if stats["lidar_frames"] == 0:
+        print("  ❌ 未抽出任何 LiDAR 帧")
+        sys.exit(1)
+
+    if args.skip_slam:
+        print("\n  ✅ 抽取完成（--skip-slam，不调 slam_runner）")
+        return
+
+    # Phase 2: slam_runner
+    if not os.path.exists(SLAM_RUNNER_BIN):
+        print(f"\n  ❌ slam_runner 不存在: {SLAM_RUNNER_BIN}"
+              f"（设 DATATOOLS_SLAM_RUNNER 覆盖）")
+        sys.exit(1)
+
+    print("\nPHASE 2: slam_runner")
+    print(f"  binary     : {SLAM_RUNNER_BIN}")
+    print(f"  algo       : {args.algo}")
+    _prime_dll_dirs()
+    cmd = [SLAM_RUNNER_BIN, "--data", out_dir, "--output", traj,
+           "--algo", args.algo, "--max-frames", str(max_frames if max_frames > 0 else 0)]
+    print(f"  cmd        : {' '.join(cmd)}")
+    log_path = os.path.join(out_dir, "slam_runner.log")
+    t0 = time.time()
+    with open(log_path, "w", encoding="utf-8") as lf:
+        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, cwd=out_dir)
         try:
-            for msg_type, proto_bytes in stream_gen:
-                packed = bytes([msg_type]) + proto_bytes
-                await ws.send(packed)
-                sent_this += 1
-                state["sent"] += 1
-                if msg_type == MSG_LIDAR_FRAME:
-                    state["lidar_sent"] += 1
-                    if state["lidar_sent"] % 100 == 0:
-                        print(f"  Sent {state['lidar_sent']} LiDAR frames ({time.time()-t0:.0f}s)", flush=True)
-                await asyncio.sleep(0.0002)
-            print(f"  ✅ Stream complete: {state['sent']} msgs in {time.time()-t0:.1f}s", flush=True)
-        except Exception as e:
-            print(f"  Send stopped after {sent_this} msgs: {e}", flush=True)
-        # handler 返回 → 连接关闭 → C++ 端置位 slam_stopped 并 flush 轨迹
+            rc = proc.wait(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            print(f"  ❌ slam_runner 超时（{args.timeout}s）")
+            sys.exit(1)
+    dt = time.time() - t0
+    print(f"  exit={rc} ({dt:.1f}s)")
 
-    async def main():
-        async with websockets.serve(handle_client, "0.0.0.0", ws_port):
-            server_ready.set()
-            print(f"  WS server ready on ws://0.0.0.0:{ws_port}", flush=True)
-            print(f"  ⏳ Waiting for standalone_odometry to connect...")
-            sys.stdout.flush()
-            await asyncio.Future()
+    # Phase 3: 校验
+    print("\nPHASE 3: 校验 TUM")
+    poses = count_tum_poses(traj)
+    frames = stats["lidar_frames"]
+    print(f"  TUM        : {traj}")
+    print(f"  位姿数     : {poses} (LiDAR 帧数 {frames})")
 
-    t = threading.Thread(target=lambda: asyncio.run(main()), daemon=True)
-    t.start()
-    server_ready.wait(timeout=10)
-    time.sleep(0.5)
-
-
-def check_results():
-    """Check SLAM output files."""
-    print("\n" + "=" * 60)
-    print("PHASE 4: RESULTS")
-    print("=" * 60)
-
-    traj_dir = os.path.join(RESULT_DIR, "traj")
-    traj_files = sorted(os.listdir(traj_dir)) if os.path.isdir(traj_dir) else []
-    total_poses = 0
-    for tf in traj_files[-5:]:
-        fpath = os.path.join(traj_dir, tf)
-        try:
-            with open(fpath) as f:
-                total_poses = sum(1 for _ in f)
-            print(f"  {tf}: {total_poses} poses")
-        except:
-            pass
-
-    pcd_dir = os.path.join(RESULT_DIR, "PCD")
-    pcd_dirs = sorted(os.listdir(pcd_dir)) if os.path.isdir(pcd_dir) else []
-    pcd_count = 0
-    pcd_size = 0
-    for pd in pcd_dirs[:5]:
-        pd_path = os.path.join(pcd_dir, pd)
-        if os.path.isdir(pd_path):
-            pcds = [f for f in os.listdir(pd_path) if f.endswith('.pcd')]
-            pcd_count += len(pcds)
-            pcd_size += sum(os.path.getsize(os.path.join(pd_path, f)) for f in pcds)
-    print(f"  PCD: {pcd_count} files, {pcd_size/1024/1024:.1f} MB")
-
-    print("\n" + "=" * 65)
-    if total_poses > 0:
-        print(f"  ✅ TEST PASSED — {total_poses} trajectory poses generated")
+    # fast_lio2 的 IMU 初始化期（max_ini_count=20）不产位姿：前 ~21 帧
+    # 只喂 meas 不出结果，这是算法固有 warm-up，不是抽取链路丢帧。
+    # 真正要验证的契约：**初始化后每帧恰好产出一个位姿**。
+    FAST_LIO2_WARMUP_FRAMES = 21
+    warmup = FAST_LIO2_WARMUP_FRAMES if args.algo in ("fast_lio2",) else 0
+    ok = rc == 0 and poses > 0 and poses + warmup == frames
+    if not ok and rc == 0 and poses > 0:
+        print(f"  ⚠️ 位姿数 {poses} + warmup {warmup} != 帧数 {frames}，存在非初始化丢帧")
+    if ok:
+        print(f"\n  ✅ E2E PASSED — {poses}/{frames} 位姿"
+              f"（+{warmup} 帧 IMU 初始化 warm-up，逐帧无丢失）")
     else:
-        print(f"  ⚠️  No trajectory found — check odometry_test.log")
-    print("=" * 65)
-
-
-def main():
-    import signal
-
-    print("\n" + "=" * 65)
-    print("  🚀 STANDALONE ODOMETRY — STANDARD ROS2 PROTO TEST (datatools)")
-    print("=" * 65)
-
-    # Parse args
-    max_frames = -1
-    timeout = 300
-    for arg in sys.argv[1:]:
-        if arg.startswith("--frames="):
-            max_frames = int(arg.split("=")[1])
-        elif arg == "--quick":
-            max_frames = 50
-            timeout = 120
-        elif arg == "--medium":
-            max_frames = 300
-            timeout = 180
-        elif arg.startswith("--timeout="):
-            timeout = int(arg.split("=")[1])
-
-    mode = "FULL" if max_frames <= 0 else f"{max_frames} frames"
-    print(f"Mode: {mode}, Timeout: {timeout}s")
-    sys.stdout.flush()
-
-    # Check C++ binary exists
-    if not os.path.exists(ODOMETRY_BIN):
-        print(f"\n❌ C++ binary not found: {ODOMETRY_BIN}")
-        print("   Build it first: cd standalone_odometry && cmake -B build && cmake --build build -j4")
+        print(f"\n  ❌ E2E FAILED — exit={rc}, poses={poses}, frames={frames}")
+        print(f"  日志: {log_path}")
+        # 失败时保留现场便于排查
+        print(f"  数据目录保留: {out_dir}")
         sys.exit(1)
 
-    # Clean up old processes
-    kill_odometry()
-    time.sleep(1)
-
-    # Clean old results
-    for d in ["temp", "traj", "PCD"]:
-        dpath = os.path.join(RESULT_DIR, d)
-        if os.path.isdir(dpath):
-            for f in os.listdir(dpath):
-                fp = os.path.join(dpath, f)
-                if os.path.isfile(fp):
-                    os.remove(fp)
-
-    # Phase 1: Discover topics (流式转换在发送时进行，不预载数据)
-    print("\n" + "=" * 60)
-    print("PHASE 1: input data via datatools (standard ROS2 proto)")
-    print("=" * 60)
-    print(f"File: {MCAP_FILE}")
-    sys.stdout.flush()
-
-    from datatools.source.rosbag_source import RosbagSource
-    src = RosbagSource(MCAP_FILE)
-    src.open()
-    print(f"  Container   : {src.format}")
-    topics = src.discover()
-    lidar_count = imu_count = 0
-    for t in topics:
-        print(f"  {t.name}: {t.schema_name} (count={t.message_count})")
-        if "PointCloud2" in t.schema_name or "CustomMsg" in t.schema_name:
-            lidar_count = t.message_count
-        elif "Imu" in t.schema_name:
-            imu_count = t.message_count
-    src.close()
-    if max_frames > 0:
-        lidar_count = min(lidar_count, max_frames)
-    if lidar_count == 0:
-        print("❌ No LiDAR data found!")
-        sys.exit(1)
-    print(f"\n📊 Data: {lidar_count} LiDAR + {imu_count} IMU (streaming conversion)")
-    sys.stdout.flush()
-
-    # Phase 2: Start WebSocket server
-    print("\n" + "=" * 60)
-    print(f"PHASE 2: WebSocket server on port {WS_PORT}")
-    print("=" * 60)
-    sys.stdout.flush()
-
-    # Phase 2: Start WebSocket server (流式生成器在连接建立后才开始消费)
-    print("\n" + "=" * 60)
-    print(f"PHASE 2: WebSocket server on port {WS_PORT}")
-    print("=" * 60)
-    sys.stdout.flush()
-
-    stream_gen = build_stream_gen(MCAP_FILE, max_frames)
-    server_ready = threading.Event()
-    run_websocket_server(stream_gen, WS_PORT, server_ready)
-
-    # Phase 3: Start standalone_odometry
-    print("\n" + "=" * 60)
-    print(f"PHASE 3: standalone_odometry (standard ROS2 proto)")
-    print("=" * 60)
-    print(f"Config: {CONFIG_FILE}")
-    sys.stdout.flush()
-
-    odom_log = os.path.join(SCRIPT_DIR, "odometry_test.log")
-    with open(odom_log, 'w') as lf:
-        proc = subprocess.Popen(
-            [ODOMETRY_BIN, f"--config_file={CONFIG_FILE}", f"--ws_url=ws://localhost:{WS_PORT}"],
-            stdout=lf, stderr=subprocess.STDOUT, cwd=SCRIPT_DIR,
-        )
-        print(f"PID: {proc.pid}", flush=True)
-
-        t0 = time.time()
-        last_count = 0
-        while time.time() - t0 < timeout:
-            time.sleep(5)
-
-            if proc.poll() is not None:
-                print(f"Odometry exited with code {proc.poll()} at {time.time()-t0:.0f}s", flush=True)
-                break
-
-            try:
-                with open(odom_log) as f:
-                    log = f.read()
-            except:
-                log = ""
-
-            if "Standalone Odometry Node Ends" in log:
-                print(f"✅ Odometry finished at {time.time()-t0:.0f}s!", flush=True)
-                time.sleep(2)
-                break
-
-            frame_lines = [l for l in log.split('\n') if 'Lidar frame' in l]
-            current = len(frame_lines)
-            if current > last_count:
-                print(f"  {current}/{lidar_count} frames ({time.time()-t0:.0f}s)", flush=True)
-                last_count = current
-
-            if "connected" in log.lower() and last_count == 0:
-                print(f"  ✅ Connected to WS server!", flush=True)
-
-            for line in log.split('\n')[-3:]:
-                if 'ERROR' in line or 'WARNING' in line or 'Lidar' in line:
-                    print(f"     {line.strip()}", flush=True)
-
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except:
-                proc.kill()
-            print(f"⏹️  Terminated after {time.time()-t0:.0f}s", flush=True)
-
-    # Cleanup
-    kill_odometry()
-    time.sleep(1)
-
-    # Phase 4: Check results
-    check_results()
+    if not args.keep:
+        import shutil
+        shutil.rmtree(out_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

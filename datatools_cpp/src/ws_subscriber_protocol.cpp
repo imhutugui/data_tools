@@ -120,18 +120,25 @@ DecodedFrame decode_frame(WsSubProtocol protocol, const std::string& data,
             }
             return out;
         }
-        // [8B 大端 ts_ns][payload]，channel 来自 binary 头
-        if (data.size() < 8) {
+        // R3 统一帧格式: [8B 大端 ts_ns][1B schema_ver][payload]，channel 来自 binary 头
+        if (data.size() < FRAME_HEADER_SIZE) {
             return out;
         }
         uint64_t be = 0;
         for (int i = 0; i < 8; ++i) {
             be = (be << 8) | static_cast<uint8_t>(data[i]);
         }
+        const uint8_t schema_ver = static_cast<uint8_t>(data[TS_PREFIX_SIZE]);
         out.ok = true;
         out.channel_id = pending_channel;
         out.timestamp_ns = static_cast<int64_t>(be);
-        out.payload = data.substr(8);
+        if (schema_ver == SCHEMA_VERSION_EOF) {
+            // R4: EOF 控制帧 → channel 置 0（约定为 EOF 分发）
+            out.channel_id = 0;
+            out.payload.clear();
+        } else {
+            out.payload = data.substr(FRAME_HEADER_SIZE);
+        }
         return out;
     }
 

@@ -17,6 +17,7 @@ import struct
 from typing import Any, Dict, Optional
 
 from datatools.backend.base import Backend, BackendConfig, ChannelId
+from datatools.backend import frame_format as ff
 
 _logger = get_logger(__name__)
 
@@ -384,13 +385,46 @@ class WsBackend(Backend):
 
     async def _broadcast_message(self, ch_id: ChannelId, ts_ns: int, payload: bytes) -> None:
         """向所有已连接客户端广播二进制消息。"""
-        # Foxglove 协议 v1: binary message = [8B timestamp_ns] + [payload]
-        binary_payload = struct.pack(">q", ts_ns) + payload
+        # R3 统一帧格式: [8B BE ts_ns] + [1B schema_ver] + [payload]
+        binary_payload = ff.pack_frame(payload, ts_ns)
         frame = json.dumps({
             "op": "binary",
             "channel": str(ch_id),
         }).encode()
         # 先发 JSON 头，再发二进制（对每个已连接客户端直接 send）
+        for cid in list(self._ws_clients):
+            conn = self._ws_connections.get(cid)
+            if conn is None:
+                continue
+            try:
+                await conn.send(frame)
+                await conn.send(binary_payload)
+            except Exception:
+                pass
+
+    def publish_eof(self, timestamp_ns: int) -> None:
+        """R4: 数据源读完后发流结束控制帧（raw 模式 binary 帧，schema_ver=0x00）。
+
+        ⚠️ 消费端必须同时实现超时兜底——发布端可能异常退出而永远不发 EOF。
+        """
+        if not self._started:
+            return
+        if self._mode == "foxglove":
+            _logger.warning("[ws] publish_eof not supported in foxglove mode (no raw binary channel)")
+            return
+        if self._ws_loop is not None:
+            try:
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._broadcast_eof(timestamp_ns), self._ws_loop,
+                )
+                fut.add_done_callback(_swallow_future_exception)
+            except RuntimeError:
+                pass
+
+    async def _broadcast_eof(self, ts_ns: int) -> None:
+        """向所有客户端广播 EOF 控制帧（与 _broadcast_message 同通道封装）。"""
+        frame = json.dumps({"op": "binary", "channel": str(ff.EOF_TOPIC)}).encode()
+        binary_payload = ff.pack_eof_frame(ts_ns)
         for cid in list(self._ws_clients):
             conn = self._ws_connections.get(cid)
             if conn is None:

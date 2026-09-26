@@ -112,7 +112,16 @@ def main() -> None:
     )
     p_serve.add_argument(
         "--speed", type=float, default=1.0,
-        help="Playback speed multiplier (default: 1.0)",
+        help="Playback speed multiplier (0 = full speed, default: 1.0)",
+    )
+    p_serve.add_argument(
+        "--max-inflight", type=int, default=0,
+        help="ZMQ backpressure: max unacked in-flight messages (0 = disabled). "
+             "Consumers must ACK on port+1 with 8B BE seq.",
+    )
+    p_serve.add_argument(
+        "--eof-topic", default=None,
+        help="Topic name for end-of-stream control frame (default: __eof)",
     )
     p_serve.add_argument(
         "--start", type=float, default=None,
@@ -438,7 +447,11 @@ def _cmd_serve(args) -> None:
             max_frames=args.max_frames,
             backend=args.backend,
             playback_speed=args.speed,
+            max_inflight=args.max_inflight,
         )
+        if args.eof_topic:
+            from datatools.backend import frame_format as ff
+            ff.EOF_TOPIC = args.eof_topic
         if "zmq" in args.backend:
             config.backend_config.zmq_bind_addr = args.bind
             config.backend_config.zmq_ipc = args.ipc
@@ -448,7 +461,10 @@ def _cmd_serve(args) -> None:
 
     print(f"  Data source : {ctx._config.source_path}")
     print(f"  Backend(s)  : {ctx._config.backend}")
-    print(f"  Speed       : {ctx._config.playback_speed}x")
+    print(f"  Speed       : {ctx._config.playback_speed}x"
+          + (" (full speed)" if ctx._config.playback_speed == 0 else ""))
+    if args.max_inflight > 0:
+        print(f"  Backpressure: max_inflight={args.max_inflight} (zmq ack channel)")
     if ctx._config.topic_filter:
         print(f"  Topic filter: {ctx._config.topic_filter}")
     print()

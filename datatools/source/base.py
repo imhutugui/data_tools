@@ -91,3 +91,21 @@ class DataSource(ABC):
     def close(self) -> None:
         """释放资源。"""
         ...
+
+    # ------------------------------------------------------------------
+    # 真 seek（R8，可选能力）：按时间戳定位，避免从头回放。
+    # 基类默认不支持（返回 False），各数据源按容器能力覆写。
+    # ------------------------------------------------------------------
+
+    def seek_to(self, timestamp_ns: int) -> bool:
+        """
+        定位到 timestamp_ns 的下一条消息（含），后续 iter_messages() 从这里继续。
+
+        Returns:
+            是否支持并成功定位；默认 False（数据源不支持随机访问）。
+        """
+        return False
+
+    def supports_seek(self) -> bool:
+        """是否支持 seek_to()。"""
+        return False

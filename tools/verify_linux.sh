@@ -54,8 +54,27 @@ fi
 echo "cc           : $(command -v gcc || command -v clang || echo NOT-FOUND)"
 echo "python       : $(command -v "$PYTHON" || echo NOT-FOUND)"
 
+# ⚠️ WSL 的 /mnt/<drive> 是 9p 挂载，不是 Linux 原生文件系统：
+#    现场编译 PCL / Ceres / TBB 会明显变慢，而且能直接看到 Windows 侧残留的
+#    build/ 产物，两个平台的问题容易混在一起排查。不是硬错误，但强烈建议换盘。
+case "$PROJECT_ROOT" in
+    /mnt/*)
+        echo ""
+        echo "⚠️  项目位于 $PROJECT_ROOT —— 这是 WSL 的 9p 挂载（Windows 盘）。"
+        echo "    xmake 现场编译 PCL/Ceres/TBB 会明显变慢，且会看到 Windows 侧的"
+        echo "    build/ 残留产物。建议先复制到 WSL 原生盘再验证："
+        echo "      cp -r \"$PROJECT_ROOT\" ~/data_tools"
+        echo "      cd ~/data_tools && bash tools/verify_linux.sh"
+        echo "    （复制前可先删掉 build/ 与 .xmake_tests/ 省时间与空间）"
+        echo ""
+        ;;
+esac
+
 # ------------------------------------------------------- 阶段 1: Python datatools
 hr "stage 1: datatools (Python)"
+# 固定到项目根：run_ctest.sh 内部用绝对路径找测试文件，但 test_e2e.py 等脚本
+# 对 cwd 的依赖记录并不完整（历史上出现过从非根目录跑时随机失败）。
+cd "$PROJECT_ROOT" || exit 1
 if ! command -v "$PYTHON" >/dev/null 2>&1; then
     note_skip "python-suites (no $PYTHON)"
 else
@@ -79,10 +98,17 @@ EOF
         echo "  datatools 包导入失败（需要在仓库根目录运行，或 PYTHONPATH 未包含项目根）"
         note_skip "python-suites (import failed)"
     else
-        if PYTHON="$PYTHON" bash "$PROJECT_ROOT/datatools/tests/run_ctest.sh"; then
+        # ⚠️ run_ctest.sh 缺依赖时以退出码 77 表示 SKIP（CTest 约定），
+        #    不能把它和真实失败一样记成 FAIL —— 否则 Linux 上会报出假的
+        #    "python-suites FAIL"，让人误判成移植问题。
+        PYTHON="$PYTHON" bash "$PROJECT_ROOT/datatools/tests/run_ctest.sh"
+        rc=$?
+        if [ "$rc" = "0" ]; then
             echo "  → PASS: python-suites"
+        elif [ "$rc" = "77" ]; then
+            note_skip "python-suites (run_ctest.sh 返回 77 = 缺依赖跳过)"
         else
-            note_fail "python-suites"
+            note_fail "python-suites (exit=$rc)"
         fi
     fi
 fi

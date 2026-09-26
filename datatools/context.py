@@ -46,7 +46,10 @@ class Config:
     backend_config: BackendConfig = field(default_factory=BackendConfig)
 
     # 回放
-    playback_speed: float = 1.0
+    playback_speed: float = 1.0         # 0 = 全速（不 sleep）
+
+    # R5 背压（仅 ZMQ）：>0 时启用 ack 通道，在途未确认消息超限即阻塞发布
+    max_inflight: int = 0
 
 
 @dataclass
@@ -106,6 +109,7 @@ class Context:
         self._playback = PlaybackControl(speed=config.playback_speed)
         self._stats = RunStats()
         self._stopped = False
+        self._last_published_ts: int = 0   # R4: 最后一条消息的传感器时间戳
 
     # ------------------------------------------------------------------
     # 工厂方法
@@ -159,8 +163,14 @@ class Context:
         self._registry = ConverterRegistry()
         self._registry.register_standard_types()
 
-        # 3. 后端 (支持多后端)
-        self._backends = BackendFactory.create_from_strings(self._config.backend)
+        # 3. 后端 (支持多后端；把 CLI/YAML 的 backend_config 作为模板传入，
+        # 否则 --bind/--ws-port 等参数会被默认值静默覆盖)
+        self._backends = BackendFactory.create_from_strings(
+            self._config.backend, base_config=self._config.backend_config)
+        # R5: 背压配置透传给 ZMQ 后端
+        for b in self._backends:
+            if b.name == "zmq" and self._config.max_inflight > 0:
+                b._config.zmq_max_inflight = self._config.max_inflight
 
     # ------------------------------------------------------------------
     # 公共 API
@@ -193,6 +203,14 @@ class Context:
         self._stopped = True
         _logger.info("[ctx] Context stopped")
 
+    # seek 支持（R8：真 seek 时由 run 循环外的控制线程调用）
+    def request_seek(self, target_ns: int) -> bool:
+        """请求 seek 到 target_ns；数据源支持时返回 True。"""
+        seek_to = getattr(self._source, "seek_to", None)
+        ok = bool(seek_to and seek_to(target_ns))
+        self._playback.request_seek(target_ns)
+        return ok
+
     def run(self, stop_event: Optional[asyncio.Event] = None) -> RunStats:
         """
         主循环：读取 → 转换 → 发布。
@@ -201,6 +219,9 @@ class Context:
         阻塞直到数据读完或 stop_event 被设置。
         """
         self._stats.start_time = time.time()
+
+        # R5: speed=0 表示全速回放（不 sleep），靠 tick 内部短路实现
+        full_speed = self._playback.speed == 0.0
 
         for idx, raw in enumerate(
             self._source.iter_messages(
@@ -214,8 +235,9 @@ class Context:
             if stop_event is not None and stop_event.is_set():
                 break
 
-            # 回放时间控制（含暂停等待 + 倍速 sleep）
-            self._playback.tick(raw.log_time_ns)
+            # 回放时间控制（含暂停等待 + 倍速 sleep）；全速模式直接跳过
+            if not full_speed:
+                self._playback.tick(raw.log_time_ns)
 
             # 如果当前暂停，阻塞等待恢复
             while self._playback.is_paused:
@@ -244,6 +266,14 @@ class Context:
                 if ch is not None:
                     backend.publish(ch, converted.payload, converted.timestamp_ns)
                     self._stats.messages_published += 1
+            self._last_published_ts = converted.timestamp_ns
+
+        # R4: 数据源读完 → 发流结束控制帧（消费端仍须实现超时兜底）
+        if not self._stopped:
+            for backend in self._backends:
+                eof = getattr(backend, "publish_eof", None)
+                if callable(eof):
+                    eof(self._last_published_ts)
 
         self._stats.end_time = time.time()
         _logger.info("[ctx] Run complete: %s", self._stats.summary())
@@ -282,8 +312,11 @@ class Context:
         self._playback.resume()
 
     def set_speed(self, speed: float) -> None:
-        """设置回放倍速 (0.1x ~ 100x)。"""
-        self._playback.set_speed(speed)
+        """设置回放倍速（0 = 全速，0.1 ~ 100.0 = 倍速）。"""
+        if speed == 0.0:
+            self._playback.speed = 0.0
+        else:
+            self._playback.set_speed(speed)
 
     def seek(self, target_ns: int) -> None:
         """

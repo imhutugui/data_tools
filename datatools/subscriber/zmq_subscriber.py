@@ -1,12 +1,15 @@
 """
 datatools.subscriber.zmq_subscriber — ZMQ SUB 订阅端。
 
-与 ZmqBackend (PUB) 配对，解析多帧消息 [topic, 1B_schema + payload]。
-后台线程轮询 recv，按 topic 分发给注册的回调。
-
-线上格式与 C++ datatools::MessageConsumer 完全一致：
+与 ZmqBackend (PUB) 配对，解析多帧消息：
   Frame 0: topic (UTF-8)
-  Frame 1: [1B schema_version] + [protobuf payload]
+  Frame 1: [8B BE timestamp_ns] + [1B schema_ver] + [protobuf payload]
+           （schema_ver=0x01 数据帧 / 0x00 EOF 控制帧，见 backend/frame_format.py）
+
+回调签名 cb(topic, payload, timestamp_ns)；EOF 控制帧（topic "__eof"）
+也会以 payload=b"" 分发，消费端应实现超时兜底（发布端可能异常退出）。
+
+线上格式与 C++ datatools::MessageConsumer 完全一致。
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from typing import Callable, Dict, List, Optional
 import zmq
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
+from datatools.backend import frame_format as ff
 
 _logger = get_logger(__name__)
 
@@ -90,7 +94,12 @@ class ZmqSubBackend(SubBackend):
         return h
 
     def add_callback(self, handle: SubscriptionHandle, cb: Callable[[str, bytes], None]) -> None:
-        """给某个订阅句柄注册回调。payload 已去掉 1B schema 前缀。"""
+        """给某个订阅句柄注册回调。
+
+        payload 已去掉 8B ts + 1B schema 前缀；EOF 控制帧会以
+        (topic="__eof", payload=b"", timestamp_ns=<最后一条消息 ts>) 分发。
+        回调也接受可选第三参 timestamp_ns（向后兼容两参回调）。
+        """
         topic = self._handles.get(handle, "")
         with self._lock:
             self._callbacks.setdefault(topic, []).append(cb)
@@ -106,7 +115,6 @@ class ZmqSubBackend(SubBackend):
 
     def _recv_loop(self) -> None:
         """后台轮询 recv，解析多帧消息，分发回调。"""
-        import time
         while self._running:
             try:
                 events = dict(self._poller.poll(timeout=100))
@@ -122,17 +130,38 @@ class ZmqSubBackend(SubBackend):
                     continue
                 topic = frames[0].decode("utf-8", errors="replace")
                 frame1 = frames[1]
-                if len(frame1) < 1:
+                parsed = ff.parse_frame(frame1)
+                if parsed is None:
                     continue
-                payload = frame1[1:]  # 去掉 1B schema_version
-                self._dispatch(topic, payload)
+                ts_ns, schema_ver, payload = parsed
+                if schema_ver == ff.SCHEMA_VERSION_EOF or topic == ff.EOF_TOPIC:
+                    # R4: EOF 控制帧 → 以约定 topic 分发，payload 为空
+                    self._dispatch(ff.EOF_TOPIC, b"", ts_ns)
+                    continue
+                self._dispatch(topic, payload, ts_ns)
 
-    def _dispatch(self, topic: str, payload: bytes) -> None:
+    def _dispatch(self, topic: str, payload: bytes, timestamp_ns: int = 0) -> None:
         with self._lock:
-            cbs = list(self._callbacks.get(topic, []))
+            if topic == ff.EOF_TOPIC:
+                # EOF 是流级事件：分发给所有已注册回调（每个 cb 收到 ("__eof", b"", ts)）
+                seen = set()
+                cbs = []
+                for cbs_list in self._callbacks.values():
+                    for cb in cbs_list:
+                        if id(cb) not in seen:
+                            seen.add(id(cb))
+                            cbs.append(cb)
+            else:
+                cbs = list(self._callbacks.get(topic, []))
+                cbs += list(self._callbacks.get("*", []))
         for cb in cbs:
             try:
-                cb(topic, payload)
+                # 新签名 cb(topic, payload, timestamp_ns)；旧两参回调
+                # （cb(topic, payload)）调用时抛 TypeError → 降级重试。
+                try:
+                    cb(topic, payload, timestamp_ns)
+                except TypeError:
+                    cb(topic, payload)
             except Exception as e:
                 _logger.warning("[zmq-sub] Callback error on %s: %s", topic, e)
 

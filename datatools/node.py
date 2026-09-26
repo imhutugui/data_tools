@@ -366,8 +366,8 @@ class Node:
 
         handle = self._sub_backend.subscribe(topic)
         sub = Subscription(self._sub_backend, handle, topic, msg_type, callback)
-        # 注册底层回调（分发解析后的 proto）
-        self._sub_backend.add_callback(handle, lambda t, p: sub._on_raw(t, p))
+        # 注册底层回调（分发解析后的 proto；ts 由帧头携带，Subscription 内部使用）
+        self._sub_backend.add_callback(handle, lambda t, p, ts=0: sub._on_raw(t, p))
         self._subscriptions.append(sub)
         _logger.debug("[node] Created subscription for %s", topic)
         return sub

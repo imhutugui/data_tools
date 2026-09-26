@@ -3,6 +3,9 @@
 // 内部依赖 ZMQ C++ API（zmq.h）。
 
 #include "datatools_cpp/message_consumer.hpp"
+// R3 帧格式常量（FRAME_HEADER_SIZE / TS_PREFIX_SIZE / SCHEMA_VERSION_* / EOF_TOPIC）。
+// MSVC 下此前靠其它头文件的传递包含侥幸可见，GCC 严格按 include 列表——补上。
+#include "datatools_cpp/proto_utils.hpp"
 
 #include <atomic>
 #include <thread>
@@ -120,23 +123,29 @@ void MessageConsumer::run()
                 break;  // 不完整消息，跳过
             }
 
-            auto pdata = zmq_msg_data(&payload_frame);
+            auto pdata = static_cast<const uint8_t*>(zmq_msg_data(&payload_frame));
             auto plen  = zmq_msg_size(&payload_frame);
 
             TopicMessage msg;
             msg.topic = topic;
-            if (plen > 1) {
-                // 跳过 1 字节 schema_version 前缀
-                msg.payload.assign(static_cast<uint8_t*>(pdata) + 1,
-                                   static_cast<uint8_t*>(pdata) + plen);
+            // R3 统一帧格式: [8B BE ts][1B schema_ver][payload]
+            if (plen >= FRAME_HEADER_SIZE) {
+                uint64_t be_val = 0;
+                for (int i = 0; i < 8; ++i) {
+                    be_val = (be_val << 8) | pdata[i];
+                }
+                msg.timestamp_ns = static_cast<int64_t>(be_val);
+                const uint8_t schema_ver = pdata[TS_PREFIX_SIZE];
+                msg.payload.assign(pdata + FRAME_HEADER_SIZE, pdata + plen);
+                if (schema_ver == SCHEMA_VERSION_EOF || topic == EOF_TOPIC) {
+                    // R4: EOF 控制帧 → 以约定 topic 分发空 payload
+                    msg.topic = EOF_TOPIC;
+                    msg.payload.clear();
+                }
             } else {
+                msg.timestamp_ns = 0;
                 msg.payload.clear();
             }
-
-            // 时间戳在 eCAL 后端中以 8B 大端附加在 payload 前部；
-            // ZMQ 后端的时间戳由 publish() 传入，但此处暂默认 0
-            // （C++ 端需要自己从 protobuf 的 header 字段获取时间戳）
-            msg.timestamp_ns = 0;
 
             zmq_msg_close(&payload_frame);
 

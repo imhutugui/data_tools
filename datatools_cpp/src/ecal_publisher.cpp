@@ -106,13 +106,15 @@ void EcalPublisher::publish(const std::string& topic,
     }
     eCAL::CPublisher* pub = _impl->ensure(topic);
 
-    // 附加 8B 大端时间戳前缀（与 Python EcalBackend.publish 一致）
+    // R3 统一帧格式: [8B BE ts][1B schema_ver][payload]
+    // （与 Python EcalBackend.publish / frame_format.pack_frame 一致）
     std::vector<uint8_t> frame;
-    frame.reserve(TS_PREFIX_SIZE + payload_size);
+    frame.reserve(FRAME_HEADER_SIZE + payload_size);
     uint64_t be = static_cast<uint64_t>(timestamp_ns);
     for (int i = 7; i >= 0; --i) {
         frame.push_back(static_cast<uint8_t>((be >> (i * 8)) & 0xFF));
     }
+    frame.push_back(SCHEMA_VERSION_PROTO);
     if (payload != nullptr && payload_size > 0) {
         frame.insert(frame.end(), payload, payload + payload_size);
     }

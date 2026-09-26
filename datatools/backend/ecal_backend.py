@@ -12,6 +12,7 @@ import sys
 from typing import Dict, Optional
 
 from datatools.backend.base import Backend, BackendConfig, ChannelId
+from datatools.backend import frame_format as ff
 from datatools.platform_compat import describe_platform, require_platform
 
 _logger = get_logger(__name__)
@@ -105,10 +106,21 @@ class EcalBackend(Backend):
         pub = self._publishers.get(channel_id)
         if pub is None:
             raise RuntimeError(f"Unknown eCAL channel {channel_id}")
-        # 附加 8 字节大端时间戳前缀（与 ZMQ/WS 风格一致）
-        header = timestamp_ns.to_bytes(8, "big")
-        pub.send(header + payload)
+        # R3 统一帧格式: [8B BE ts][1B schema_ver][payload]
+        pub.send(ff.pack_frame(payload, timestamp_ns))
         self._counters[channel_id] = self._counters.get(channel_id, 0) + 1
+
+    def publish_eof(self, timestamp_ns: int) -> None:
+        """R4: 数据源读完后发流结束控制帧。
+
+        ⚠️ 消费端必须同时实现超时兜底——发布端可能异常退出而永远不发 EOF。
+        """
+        if not self._started:
+            return
+        ecal_topic = f"proto:{ff.EOF_TOPIC.lstrip('/')}"
+        pub = self._ecal.publisher(ecal_topic, "proto")
+        pub.send(ff.pack_eof_frame(timestamp_ns))
+        _logger.info("[ecal] EOF frame published to %s (ts=%d)", ecal_topic, timestamp_ns)
 
     def is_healthy(self) -> bool:
         return self._started and self._ecal is not None

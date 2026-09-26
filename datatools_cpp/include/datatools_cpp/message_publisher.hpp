@@ -1,7 +1,8 @@
 // datatools_cpp — C++ ZMQ 发布端。
 //
 // 对齐 Python datatools.backend.zmq_backend.ZmqBackend：
-// 使用 ZMQ PUB socket，多帧 [topic_utf8, 1B_schema + payload] 格式发布 protobuf 消息。
+// 使用 ZMQ PUB socket，多帧 [topic_utf8, 帧] 格式发布 protobuf 消息。
+// 帧格式（R3 统一）: [8B BE timestamp_ns][1B schema_ver][protobuf payload]
 //
 // 用法:
 //
@@ -13,7 +14,7 @@
 //     sensor_msgs::Imu imu;
 //     imu.mutable_header()->mutable_stamp()->set_sec(100);
 //     imu.mutable_linear_acceleration()->set_z(9.81);
-//     pub.publish_proto("/sensor_msgs/Imu", imu);
+//     pub.publish_proto("/sensor_msgs/Imu", imu, /*timestamp_ns=*/ts);
 
 #ifndef DATATOOLS_CPP_MESSAGE_PUBLISHER_HPP
 #define DATATOOLS_CPP_MESSAGE_PUBLISHER_HPP
@@ -39,27 +40,31 @@ public:
     MessagePublisher(const MessagePublisher&) = delete;
     MessagePublisher& operator=(const MessagePublisher&) = delete;
 
-    /// 发布单条消息（ZMQ 多帧 [topic, 1B_schema + payload]）
-    /// @param topic    topic 名，如 "/sensor_msgs/Imu"
-    /// @param payload  protobuf 序列化 bytes（不含 1B schema 前缀）
-    /// @param schema_version  默认 0x01（protobuf）
+    /// 发布单条消息（ZMQ 多帧 [topic, 8B_ts + 1B_ver + payload]，ts=0 表示未提供）
     void publish(const std::string& topic,
                  const uint8_t* payload, size_t payload_size,
                  uint8_t schema_version = SCHEMA_VERSION_PROTO);
 
-    /// 便捷：发布 proto 消息（自动 pack + 1B 前缀 + topic 组装）
+    /// 发布单条消息（带时间戳；R3 统一帧格式）
+    void publish(const std::string& topic,
+                 const uint8_t* payload, size_t payload_size,
+                 int64_t timestamp_ns,
+                 uint8_t schema_version = SCHEMA_VERSION_PROTO);
+
+    /// 便捷：发布 proto 消息（自动 pack + 帧头 + topic 组装）
     template <typename T>
-    void publish_proto(const std::string& topic, const T& msg) {
-        auto packed = pack_proto(msg);
+    void publish_proto(const std::string& topic, const T& msg,
+                       int64_t timestamp_ns = 0) {
+        auto packed = pack_proto(msg, timestamp_ns);
         publish(topic, packed.data(), packed.size());
     }
 
     /// 便捷：发布 proto 消息并指定 schema 版本号
     template <typename T>
     void publish_proto(const std::string& topic, const T& msg,
-                       uint8_t schema_version) {
-        auto packed = pack_proto(msg, schema_version);
-        publish(topic, packed.data(), packed.size(), schema_version);
+                       int64_t timestamp_ns, uint8_t schema_version) {
+        auto packed = pack_proto(msg, timestamp_ns, schema_version);
+        publish(topic, packed.data(), packed.size(), timestamp_ns, schema_version);
     }
 
     /// 是否已启动

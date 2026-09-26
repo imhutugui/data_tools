@@ -6,6 +6,8 @@ datatools.backend.factory — 后端工厂。
 
 from __future__ import annotations
 
+import dataclasses
+
 from datatools.lpp_log import get_logger
 from typing import Optional
 
@@ -31,17 +33,25 @@ class BackendFactory:
             raise ValueError(f"Unknown backend: {config.name}")
 
     @staticmethod
-    def create_from_strings(backend_names: str, **kwargs) -> list[Backend]:
+    def create_from_strings(backend_names: str,
+                            base_config: Optional[BackendConfig] = None,
+                            **kwargs) -> list[Backend]:
         """
         从逗号分隔的后端名称字符串创建多个后端。
 
         Args:
             backend_names: "zmq", "zmq,ws", "ecal,ws" 等
+            base_config:   可选的公共配置模板（CLI/YAML 的 backend_config）；
+                           每个后端只替换 name 字段。此前该参数缺失导致
+                           CLI 的 --bind/--ws-port 等被静默忽略。
         """
         names = [n.strip() for n in backend_names.split(",")]
         backends = []
         for n in names:
-            config = BackendConfig(name=n, **kwargs)
+            if base_config is not None:
+                config = dataclasses.replace(base_config, name=n)
+            else:
+                config = BackendConfig(name=n, **kwargs)
             backends.append(BackendFactory.create(config))
         return backends
 

@@ -34,6 +34,7 @@ from datatools.source.mcap_source import McapSource
 from datatools.transform.registry import ConverterRegistry
 from datatools.backend.zmq_backend import ZmqBackend
 from datatools.backend.base import BackendConfig
+from datatools.backend import frame_format as ff
 
 # proto
 import datatools.proto
@@ -234,9 +235,11 @@ def start_zmq_consumer(
         if sub in socks:
             topic_b, frame_b = sub.recv_multipart()
             topic = topic_b.decode("utf-8")
-            version = frame_b[0] if len(frame_b) > 0 else 0
-            payload = frame_b[1:] if len(frame_b) > 1 else b""
-            ts_ns = 0  # timestamp 在 payload 内部 (protobuf 字段)
+            # R3 统一帧格式: [8B BE ts][1B schema_ver][payload]
+            parsed = ff.parse_frame(frame_b)
+            if parsed is None:
+                continue
+            ts_ns, version, payload = parsed
 
             results[topic] = CollectedMsg(
                 topic=topic, payload=payload, version=version, timestamp_ns=ts_ns

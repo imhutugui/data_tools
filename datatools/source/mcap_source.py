@@ -32,6 +32,10 @@ class McapSource(DataSource):
         self._file_handle = None
         self._topics: List[TopicInfo] = []
         self._opened = False
+        # R8 seek 状态（seek_to() 设置，iter_messages() 消费）
+        self._seek_target_ns: Optional[int] = None
+        self._seek_chunk_offset: Optional[int] = None
+        self._seek_eof: bool = False
 
     def open(self) -> None:
         """打开 MCAP 文件。"""
@@ -84,13 +88,27 @@ class McapSource(DataSource):
         if not self._opened:
             self.open()
 
-        # 重新 seek 到文件头
-        self._file_handle.seek(0)
+        # R8: seek 过的迭代从目标 chunk 起读，跳过早于目标时间的消息
+        if self._seek_eof:
+            return
+        if self._seek_chunk_offset is not None:
+            self._file_handle.seek(self._seek_chunk_offset)
+            skip_before_ns = self._seek_target_ns
+            self._seek_chunk_offset = None
+        else:
+            # 重新 seek 到文件头
+            self._file_handle.seek(0)
+            skip_before_ns = None
         reader = make_reader(self._file_handle)
 
         count = 0
         for schema, channel, message in reader.iter_messages():
             topic = channel.topic
+
+            # R8: seek 后跳过早于目标时间的消息（chunk 内线性跳过，
+            # 只发生在目标 chunk 内，量级 = 单 chunk 消息数）
+            if skip_before_ns is not None and message.log_time < skip_before_ns:
+                continue
 
             # topic 过滤
             if topic_filter and topic not in topic_filter:
@@ -123,6 +141,49 @@ class McapSource(DataSource):
             self._file_handle.close()
             self._file_handle = None
             self._opened = False
+
+    # ------------------------------------------------------------------
+    # 真 seek（R8）：MCAP summary section 有按 log_time 排序的 chunk index，
+    # 可二分定位到目标时间所在的 chunk，而不是从头读。
+    # ------------------------------------------------------------------
+
+    def supports_seek(self) -> bool:
+        return True
+
+    def seek_to(self, timestamp_ns: int) -> bool:
+        """定位到 timestamp_ns 的下一条消息（按 log_time）。
+
+        用 mcap 库的 summary 索引找包含目标时间的 chunk，把文件指针
+        seek 到该 chunk 起点；iter_messages() 会重新seek(0)，因此这里
+        记录目标时间，由下次迭代从 chunk 内跳过更早的消息。
+        """
+        if not self._opened:
+            self.open()
+        try:
+            self._file_handle.seek(0)
+            reader = make_reader(self._file_handle)
+            summary = reader.get_summary()
+            if summary is None or not summary.chunk_indexes:
+                return False
+            # chunk_indexes: (log_time_min, log_time_max, chunk_start_offset, ...)
+            target_chunk = None
+            for ci in summary.chunk_indexes:
+                if ci.log_time_max >= timestamp_ns:
+                    target_chunk = ci
+                    if ci.log_time_min >= timestamp_ns:
+                        break   # 完整在目标之后的最早 chunk
+            if target_chunk is None:
+                # 目标时间晚于全部数据：定位到文件尾（空迭代）
+                self._seek_target_ns = None
+                self._seek_eof = True
+                return True
+            # 记录 seek 状态；iter_messages() 起始时先 seek 到该 chunk
+            self._seek_chunk_offset = target_chunk.chunk_start_offset
+            self._seek_target_ns = timestamp_ns
+            self._seek_eof = False
+            return True
+        except Exception:
+            return False
 
     @property
     def path(self) -> str:

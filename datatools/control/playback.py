@@ -43,8 +43,11 @@ class PlaybackControl:
     # ------------------------------------------------------------------
 
     def set_speed(self, speed: float) -> None:
-        """设置回放倍速（0.1 ~ 100.0）。"""
-        self.speed = max(0.1, min(speed, 100.0))
+        """设置回放倍速（0 = 全速不 sleep，0.1 ~ 100.0）。"""
+        if speed == 0.0:
+            self.speed = 0.0
+        else:
+            self.speed = max(0.1, min(speed, 100.0))
 
     def pause(self) -> None:
         """暂停回放。"""
@@ -72,6 +75,11 @@ class PlaybackControl:
           3. 本次消息的"目标墙钟" = t0 + (log_time_ns - base) / 1e9 / speed - paused_ns/1e9
           4. sleep(max(0, target_wall - now))
         """
+        if self.speed == 0.0:
+            # 全速回放：只推进 last，不 sleep（R5）
+            self._last_ns = log_time_ns
+            return
+
         if self._clock_t0 is None:
             self._clock_t0 = time.time()
             self._base_ns = log_time_ns

@@ -226,6 +226,7 @@ def parse_cdr_pointcloud2(data: bytes) -> Optional[Dict[str, Any]]:
         return {
             "timestamp": timestamp,
             "num_points": num_points,
+            "is_dense": _dense,   # R6: 透传源头的 is_dense（NaN 保留语义）
             "x": x_vals,
             "y": y_vals,
             "z": z_vals,

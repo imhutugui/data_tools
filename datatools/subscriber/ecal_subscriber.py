@@ -4,9 +4,11 @@ datatools.subscriber.ecal_subscriber — eCAL 5 订阅端。
 与 EcalBackend (publish) 对称，从 eCAL 订阅 proto:{topic}，
 解析 8B_ts + payload，按 topic 分发给注册的回调。
 
-线上格式约定（与 EcalBackend.publish 一致）：
-  单帧: [8B big_endian timestamp_ns] + [protobuf payload]
+线上格式约定（R3 统一后，与 EcalBackend.publish 一致）：
+  单帧: [8B BE timestamp_ns] + [1B schema_ver] + [protobuf payload]
   topic 名: "proto:{topic.lstrip('/')}"
+
+回调签名 cb(topic, payload, timestamp_ns)；EOF 控制帧以 ("__eof", b"", ts) 分发。
 
 实现说明：
   - 使用 eCAL subscriber 的内建回调机制（set_callback / set_receive_callback），
@@ -30,6 +32,7 @@ import threading
 from typing import Callable, Dict, List, Optional
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
+from datatools.backend import frame_format as ff
 from datatools.platform_compat import describe_platform, require_platform
 
 _logger = get_logger(__name__)
@@ -45,18 +48,22 @@ def _import_ecal_core():
 
 
 def _make_sub_callback(topic: str, dispatch: Callable[[str, bytes], None]):
-    """构造 eCAL 订阅回调，去掉 8B 时间戳前缀后转发给 dispatch。
+    """构造 eCAL 订阅回调，解析统一帧格式后转发给 dispatch。
 
     回调签名兼容两种 eCAL API：旧版 f(topic, payload)，新版 f(topic, payload, time)。
     """
 
     def _on_receive(ecal_topic: str, payload: bytes, time=None):
         # eCAL 回调在 eCAL 内部接收线程中运行；保持轻量，不做重活
-        if payload is None or len(payload) < 9:
+        parsed = ff.parse_frame(payload) if payload else None
+        if parsed is None:
             return
-        # 去掉 8B big_endian timestamp_ns 前缀
-        proto_payload = payload[8:]
-        dispatch(topic, proto_payload)
+        ts_ns, schema_ver, proto_payload = parsed
+        if schema_ver == ff.SCHEMA_VERSION_EOF:
+            # R4: EOF 控制帧 → 约定 topic，payload 为空
+            dispatch(ff.EOF_TOPIC, b"", ts_ns)
+            return
+        dispatch(topic, proto_payload, ts_ns)
 
     return _on_receive
 
@@ -154,7 +161,11 @@ class EcalSubBackend(SubBackend):
         return h
 
     def add_callback(self, handle: SubscriptionHandle, cb: Callable[[str, bytes], None]) -> None:
-        """给某个订阅句柄注册 Python 侧回调。payload 已去掉 8B 时间戳前缀。"""
+        """给某个订阅句柄注册 Python 侧回调。
+
+        payload 已去掉 8B ts + 1B schema 前缀；EOF 控制帧以 ("__eof", b"", ts) 分发。
+        回调也接受可选第三参 timestamp_ns（向后兼容两参回调）。
+        """
         topic = self._topics.get(handle, "")
         with self._lock:
             self._callbacks.setdefault(topic, []).append(cb)
@@ -168,12 +179,26 @@ class EcalSubBackend(SubBackend):
         # 占位：eCAL 回调机制已就绪，无需额外线程
         _logger.debug("[ecal-sub] eCAL sub recv thread not needed (eCAL drives callbacks)")
 
-    def _dispatch(self, topic: str, payload: bytes) -> None:
+    def _dispatch(self, topic: str, payload: bytes, timestamp_ns: int = 0) -> None:
         with self._lock:
-            cbs = list(self._callbacks.get(topic, []))
+            if topic == ff.EOF_TOPIC:
+                # EOF 是流级事件：分发给所有已注册回调
+                seen = set()
+                cbs = []
+                for cbs_list in self._callbacks.values():
+                    for cb in cbs_list:
+                        if id(cb) not in seen:
+                            seen.add(id(cb))
+                            cbs.append(cb)
+            else:
+                cbs = list(self._callbacks.get(topic, []))
+                cbs += list(self._callbacks.get("*", []))
         for cb in cbs:
             try:
-                cb(topic, payload)
+                try:
+                    cb(topic, payload, timestamp_ns)
+                except TypeError:
+                    cb(topic, payload)
             except Exception as e:
                 _logger.warning("[ecal-sub] Callback error on %s: %s", topic, e)
 

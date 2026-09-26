@@ -227,9 +227,13 @@ class LivoxCustomMsgConverter(TopicConverter):
 
 
 def _accept_point(x: float, y: float, z: float) -> bool:
-    """NaN 过滤 + 0 点过滤（Mid-360 常见空扫描点）。"""
-    if not (x == x and y == y and z == z):
-        return False
+    """是否保留该点。
+
+    ⚠️ R6 契约（DATATOOLS_REQUIREMENTS.md）：**NaN/inf 原样保留，不做清洗**。
+    slam_common 抽取时原样保留（apps/slam_runner/main.cpp 注释明确），proto3
+    float 能表示 NaN/inf —— 过滤会让逐点索引错位、t_offset 对不上点。
+    只过滤 (0,0,0) 假点（Mid-360 空扫描常见，无信息量且会污染地图）。
+    """
     if x == 0.0 and y == 0.0 and z == 0.0:
         return False
     return True

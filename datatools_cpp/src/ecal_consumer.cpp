@@ -29,7 +29,7 @@ struct EcalConsumer::Impl {
 
     std::atomic<size_t> received{0};
 
-    /// eCAL 接收回调：校验 8B 前缀 → 剥离 → 分发。
+    /// eCAL 接收回调：解析统一帧格式 [8B BE ts][1B ver][payload] → 分发。
     /// 本机 eCAL（5.12+/6.x）签名为
     /// (const STopicId&, const SDataTypeInformation&, const SReceiveCallbackData&)，
     /// 字段名为 buffer / buffer_size（旧版是 buf / size）。
@@ -40,20 +40,26 @@ struct EcalConsumer::Impl {
         }
         const auto* raw = static_cast<const uint8_t*>(data->buffer);
         const size_t size = static_cast<size_t>(data->buffer_size);
-        if (size < TS_PREFIX_SIZE) {
-            return;  // 非法帧（缺少时间戳前缀）
+        if (size < FRAME_HEADER_SIZE) {
+            return;  // 非法帧（帧头不完整）
         }
 
-        // 8B big-endian int64 时间戳
+        // 8B big-endian int64 时间戳 + 1B schema_ver
         uint64_t be = 0;
         for (int i = 0; i < 8; ++i) {
             be = (be << 8) | raw[i];
         }
+        const uint8_t schema_ver = raw[TS_PREFIX_SIZE];
 
         TopicMessage msg;
-        msg.topic = topic;
         msg.timestamp_ns = static_cast<int64_t>(be);
-        msg.payload.assign(raw + TS_PREFIX_SIZE, raw + size);
+        msg.payload.assign(raw + FRAME_HEADER_SIZE, raw + size);
+        if (schema_ver == SCHEMA_VERSION_EOF) {
+            // R4: EOF 控制帧 → 以约定 topic 分发空 payload
+            msg.topic = EOF_TOPIC;
+        } else {
+            msg.topic = topic;
+        }
 
         received.fetch_add(1, std::memory_order_relaxed);
 

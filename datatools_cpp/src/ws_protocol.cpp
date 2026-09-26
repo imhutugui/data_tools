@@ -161,8 +161,10 @@ std::vector<Frame> encode_message(WsProtocol protocol, int channel_id,
 
         Frame body;
         body.binary = true;
-        body.data.reserve(8 + payload.size());
+        // R3 统一帧格式: [8B BE ts][1B schema_ver][payload]
+        body.data.reserve(8 + 1 + payload.size());
         append_u64_be(body.data, static_cast<uint64_t>(timestamp_ns));
+        body.data.push_back(static_cast<char>(SCHEMA_VERSION_PROTO));
         body.data.append(payload);
         frames.push_back(std::move(body));
         return frames;

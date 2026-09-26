@@ -50,8 +50,9 @@ TESTS_DIR = Path(__file__).resolve().parent
 CPP_DIR = TESTS_DIR.parent
 PROJECT_ROOT = CPP_DIR.parent
 
-# 预生成的 proto 目录（datatools_cpp 的 .proto 源在 standalone_odometry 下）
-PROTO_SRC_DIR = PROJECT_ROOT / "standalone_odometry" / "proto_gen" / "cpp" / "ros2_std"
+# proto 单一事实来源（R1 迁移后在本仓库 proto/ros2_std/，
+# 原先借用 standalone_odometry/proto_gen/cpp/ros2_std）
+PROTO_SRC_DIR = PROJECT_ROOT / "proto" / "ros2_std"
 
 XMAKE = shutil.which("xmake") or "xmake"
 
@@ -207,7 +208,10 @@ def xmake_build(builddir: Path, targets: list[str] | None = None, timeout=1800) 
 
 def find_binary(builddir: Path, name: str) -> Path | None:
     """在构建目录里找到可执行文件（Windows 会带 .exe）。"""
-    names = [name, name + ".exe"] if IS_WINDOWS else [name]
+    # ⚠️ Windows 上必须优先 .exe：.xmake_tests 可能同时留有另一平台的同名产物
+    # （Linux ELF 与 Windows exe 同名无后缀差异的部分），先试裸名会拿到别的
+    # 平台的可执行文件，运行时报 WinError 193（不是有效的 Win32 应用程序）。
+    names = [name + ".exe", name] if IS_WINDOWS else [name]
     for n in names:
         for p in builddir.rglob(n):
             if p.is_file():

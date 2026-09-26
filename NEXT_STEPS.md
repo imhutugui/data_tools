@@ -1,0 +1,237 @@
+# 项目现状梳理与下一步任务
+
+> 梳理日期: 2026-09-25
+> 方法: 代码级核查 + 全量测试实测复跑（不引用文档结论）
+> 配套: `PROJECT_SUMMARY.md`（交接文档）、`datatools/ARCHITECTURE.md`（架构文档）
+
+---
+
+## 0. 结论（先看这里）
+
+**框架主体已经做完了，而且是扎实的。真正的缺口只有一个半。**
+
+1. **`rosservice` 类服务 = 0 行实现。** 这是 `IDEA.md` 原始需求里写死的第三条，
+   从项目第一天到今天，代码、设计文档、规划清单里**一次都没出现过**。
+   不是排期靠后，是漏项。
+2. **C++ 侧缺 rosbag2 (.db3) 数据源。** Python 侧 09-23 刚补齐（commit `e662491`），
+   C++ 侧至今没有 —— 双侧能力不对称。
+3. 其余（Linux 未验证、SLAM 回环为 0、e2e 并发 flaky）属于风险与质量问题，不是功能缺口。
+
+---
+
+## 1. 实测证据（2026-09-25 复跑，非引用文档）
+
+| 侧 | 套件 | 结果 |
+|---|---|---|
+| Python | e2e / node / cross / ws | **4/4 PASS** |
+| Python | converters / ros1_parser / source_ros1 / rosbag1 / rosbag2 | **5/5 PASS** |
+| C++ | unit / proto / source / ws / ws_sub / ecal / xlang | **7/7 PASS**（2m37s） |
+
+两侧合计 **16/16 全绿**，`PROJECT_SUMMARY.md` 0.2 节的结论成立。
+
+### 1.1 修正：不是"并发 flaky"，是两处真实缺陷（本轮已修）
+
+首次批量跑 Python 套件时 `e2e` FAILED。当时我判为"并发干扰"，**这个判断是错的**。
+深入复现后确认是两处独立缺陷，其中一处是**产品代码 bug**：
+
+**缺陷 A —— `test_e2e.py` 的 ZMQ 慢加入等待写反了（测试缺陷）**
+
+`test_e2e.py:304` 原本是 `time.sleep(0.1)`，且放在 `consumer_thread.start()`
+**之前** —— 那时消费者根本没启动，纯属白等；消费者启动后一秒都不等就开始发布。
+
+而 ZMQ PUB/SUB 是 at-most-once：PUB 在收到 SUB 的订阅消息之前**直接丢弃**消息。
+发布一轮只要 ~10ms，握手没完成就全丢光。症状是 `Published 15 msgs` 但
+`Validation` 报 `no message received`。
+
+> 对照：`node` 场景等 1.0s、`cross` 场景等 1.5s，**只有 e2e 是 0.1s** 且位置还错。
+
+**缺陷 B —— `WsSubBackend.subscribe()` 竞态，订阅永久丢失（产品 bug）**
+
+`datatools/subscriber/ws_subscriber.py` 的 Foxglove 握手原本只有两条路径，且都可能失效：
+
+1. 连接建立时发一次初始 subscribe（`:156`）—— 但那一刻 `_handles` 往往是空的
+   （调用方"先 `start()` 再 `subscribe()`"是常见顺序），`_subscribe_payload()`
+   直接返回 `None`（`:198`），一条都不发。
+2. 收到 `advertise` 后补发（`:255`）—— 但**服务端若在客户端连上之前就已 advertise
+   完毕**（单 channel 短生命周期场景很常见），客户端永远等不到 advertise，
+   这条补救路径同样失效。
+
+两条都断 → **订阅永久丢失**。服务端日志表现：有 `Connection opened`、**没有**
+`Got message: subscribe`，客户端稳定收 0 帧。本机 3 轮复现 2 次。
+
+**关键对照：C++ 侧本来就是对的。** `datatools_cpp/src/ws_subscriber.cpp:239`
+对用户未订阅的 channel"只记下、不订阅"，并在用户调用 `subscribe()` 时**主动补订**
+（`:361-362`）。Python 侧就是漏了这一步 —— 不是设计取舍，是漏实现。
+
+**修复**：
+
+| 文件 | 改动 |
+|---|---|
+| `datatools/tests/test_e2e.py` | 等待移到 `consumer_thread.start()` **之后**并延到 1.0s；发布改为"转换缓存 + 未收齐则重发（最多 3 轮）" |
+| `datatools/subscriber/ws_subscriber.py` | 新增 `_resend_subscribe_async()`，`subscribe()` 里线程安全补发一次，与 C++ 行为对齐 |
+| `tools/verify_linux.sh` | ① 阶段 1 前 `cd` 到项目根 ② `run_ctest.sh` 的退出码 77（SKIP）不再记成 FAIL ③ 检测 `/mnt/*` 9p 挂载并告警 |
+
+**验证**：ws 套件连跑 **5 轮全过**（收帧 20/20、30/30 满额；失败时是 0/30）；
+完整套件连跑 **3 轮 3/3 PASS**（修复前 3 轮挂 2 轮）。
+
+> ⚠️ **这条直接决定 Linux 验证的成败**：修复前 `tools/verify_linux.sh` 在 Linux 上
+> 大概率报假的 `python-suites FAIL`，把时序问题误判成移植问题。所以**必须先修、
+> 再跑 Linux 验证**。
+
+---
+
+## 2. 能力矩阵（Python `datatools` vs C++ `datatools_cpp`）
+
+| 能力 | Python | C++ | 证据 |
+|---|---|---|---|
+| MCAP 数据源 | ✅ | ✅ | `datatools/source/mcap_source.py` / `datatools_cpp/src/source/mcap_reader.cpp` |
+| ROS1 bag 数据源 | ✅ | ✅ | `rosbag1_source.py` / `rosbag1_reader.cpp` |
+| **rosbag2 .db3 数据源** | ✅ | ❌ | Python: `datatools/source/rosbag2_source.py`；C++ `src/source/` 下只有 mcap + rosbag1 |
+| CDR → proto 转换 | ✅ | ✅ | `transform/converters/`（6 个）/ `src/transform/convert.cpp` |
+| ROS1 msg → proto 转换 | ✅ | ✅ | `transform/ros1_parser.py` / `src/transform/ros1_decode.cpp` |
+| ZMQ 发布 / 订阅 | ✅ | ✅ | `backend/zmq_backend.py` / `message_publisher.cpp` + `message_consumer.cpp` |
+| eCAL 发布 / 订阅 | ✅ | ✅ | `backend/ecal_backend.py` / `ecal_publisher.cpp` + `ecal_consumer.cpp` |
+| WebSocket 发布 / 订阅 | ✅ | ✅ | `backend/ws_backend.py` / `ws_publisher.cpp` + `ws_subscriber.cpp` |
+| ROS 风格 Node API | ✅ | — | `datatools/node.py:193`（rclpy 风格） |
+| 回放控制（倍速/暂停/seek） | ✅ | — | `datatools/control/playback.py` |
+| **Service / RPC** | ❌ | ❌ | 全仓库无实现，见 §3.1 |
+
+**已打通的关键链路**：`run_slam_test_v2.py` 走 `datatools.source` + `datatools.transform`
+读 MCAP → 标准 ROS2 proto → WebSocket → `standalone_odometry` C++ SLAM。
+即 **SLAM 消费端已经在吃 datatools 的输出**，这条线是通的。
+
+---
+
+## 3. 缺口清单（按严重度）
+
+### 3.1 【需求漏项】Service / RPC 层完全缺失
+
+- **需求原文**（`IDEA.md:1`）："...通过通信中间件发布出去，供 slam、导航等算法使用，
+  **并提供类似 rosservice 之类的服务供算法使用**"
+- **现状**：Python 侧 `datatools/` 无任何 `service/rpc` 代码；C++ 侧
+  `datatools_cpp/include|src/` 无 `Service`/`REQ`/`REP` 相关实现。
+- **规划文档也没有**：`datatools/ARCHITECTURE.md:1035` 第 12 章"后续开发建议"
+  共 10 条（P0/P1/P2），**没有一条提到 service**。
+- **为什么这件事重要（不是凑需求）**：
+  pub/sub 只能"持续推流"，而 AGV 落地真实需要的是**请求-应答**语义：
+  - 导航侧问"当前位姿是多少 / 定位置信度如何" → 需要**查一次**
+  - 上层请求"重定位到地图 A 的 P 点" → 需要**下一次指令**
+  - 参数在线调整、保存地图、切换地图 → 都是 RPC，不是流
+  这类交互 pub/sub 表达不了（要么 hack 成一堆 topic，要么做不了）。
+  **研究阶段可以没有，落地到 AGV 必须有。**
+
+### 3.2 【能力不对称】C++ 侧缺 rosbag2 (.db3)
+
+- Python 侧已支持，并兼容两种年代 schema（有无 `messages.encoding` 列）。
+- C++ 侧 `datatools_cpp/src/source/` 只有 `mcap_reader.cpp`、`rosbag1_reader.cpp`。
+- 影响：C++ 独立部署时读不了旧版 rosbag2 录制文件，必须先用 Python 侧预处理。
+- 代价：**低**。db3 是标准 SQLite，C++ 侧引 sqlite3（xrepo 有包）即可；
+  解析逻辑可从 `rosbag2_source.py` 平移。
+
+### 3.3 【最大风险敞口】Linux 从未验证
+
+- 三份 `xmake.lua` + 全部测试**只在 Windows/MSVC 上跑过**，Linux 一次没跑。
+- 项目定位却是 Ubuntu 优先。已备好 `tools/verify_linux.sh`（5 阶段 + vcpkg 污染回潮检查），
+  但**至今未执行**，脚本本身也没做过 `bash -n` 自检。
+- 阻塞点：本机 `wsl.exe` 被安全策略列入程序黑名单，无法调用；
+  连 Git Bash 执行 `.sh` 都走同一拦截。发行版本身是好的（Ubuntu-22.04 在 `E:\WSL\Ubuntu-2204`）。
+- **解除方式**：安全中心 → 命令安全 → 程序黑名单 → 移除 `wsl.exe`。
+  这是**唯一需要王工动手**的一项，解除后我立刻能跑。
+
+### 3.4 【质量问题】SLAM 侧
+
+- `quality_report.md`（09-21 跑）：3931 位姿、394.80 m、配准率均值 0.799，
+  但 **回环边数 = 0**、`standalone_odometry` 无自动化测试。
+- 回环为 0 有两种可能：394 m 的 L 形路径本就没有回环（正常），或回环检测有 bug。
+  **先确认需求，再决定是否投入** —— 不要先动代码。
+
+### 3.5 【协议不一致】ZMQ 帧格式与 eCAL/WS 不统一
+
+- ZMQ 帧：`[1B schema][protobuf]`，时间戳藏在 proto `header.stamp` 里。
+- eCAL/WS：带 8B 大端时间戳前缀。
+- 后果：C++ 消费端为拿时间戳必须先反序列化 proto，SLAM 同步逻辑被迫多一步。
+- 改动会**破坏线上协议兼容性**（双侧需同步升级），要排期做，不能顺手改。
+
+---
+
+## 4. 下一步任务建议
+
+### P0 — 必须做
+
+**P0-1　设计并实现 Service / RPC 层**（唯一的真需求缺口）
+
+- 范围建议（三后端分期，不要一次全上）：
+  1. **先做 ZMQ**：`REQ/REP` 或 `DEALER/ROUTER`。理由：全平台支持、语义最直接、
+     现有 `Node` API 可直接扩展成 `node.create_service()` / `node.create_client()`
+     对齐 rclpy，学习成本最低。
+  2. **再做 eCAL**：eCAL 原生有 service 机制，Linux 落地场景需要。
+  3. **WS 最后**：Foxglove 协议有 service call 扩展，但优先级最低（可视化侧用不上）。
+- 必须先定的事：**请求/应答的 proto 约定与超时语义**。
+  建议新增 `datatools/proto/datatools_msgs/srv/`，每个服务一对 `Request`/`Response`
+  （与 ROS2 `.srv` 一一对应，便于以后接 ROS 生态）。
+- 首批服务建议只做 3 个，验证机制即可：
+  - `GetPose`（查当前位姿 + 协方差）
+  - `Relocalize`（请求重定位到指定地图/位姿）
+  - `SetParam` / `GetParam`（在线调参）
+- 交付物：Python + C++ 双侧可用的 service/client，带 e2e 测试（进现有套件矩阵）。
+- 代价：**这是本清单里最重的一项**。pub/sub 与 req/rep 是不同语义，
+  不是"再加一个 backend"就完事 —— `Backend`/`SubBackend` 抽象需要新增一条
+  Service 维度，消费端也要新增阻塞式调用 API。建议预留一个完整迭代。
+
+**P0-2　解除 `wsl.exe` 程序黑名单，跑一次 Linux 全量验证**
+
+- 需要王工操作（安全中心 → 命令安全 → 程序黑名单）。
+- 解除后动作：先 `bash -n tools/verify_linux.sh` 自检 → 再按阶段跑。
+- 代价：**极低**，且这是唯一能消掉"最大风险敞口"的办法。**性价比最高的一项。**
+
+### P1 — 应该做
+
+**P1-1　C++ 侧补 rosbag2 (.db3) 数据源**
+
+- 对称性修复，代价低（SQLite 直读，逻辑可从 Python 平移）。
+- 顺带把 C++ `source` 套件加上 db3 用例（现在只有 bag + mcap）。
+
+**P1-2　确认真实数据 E2E（全链路）**
+
+- `ARCHITECTURE.md:1035` P0-2 提的"C++ consumer_example 订阅 datatools serve +
+  proto 字段值校验（而非只数消息数）"**至今未做**。
+- 现在链路各段都测过，但**没有一条测试是从真实 MCAP 一路打到 C++ 消费端的**。
+- 建议加 `--validate` 用 proto 反射校字段完整性。
+- 代价：中等。需要一个真实数据集（`E:\dataset` 下有 .bag/.mcap）。
+
+### P2 — 可选
+
+- **P2-1　ZMQ 帧格式统一**（加 8B 时间戳前缀）：属破坏性变更，等 P0-1 定型后一起做更划算。
+- **P2-2　SLAM 回环**：先确认 394 m 场景是否需要回环，**确认前不要动代码**。
+- ~~**P2-3　修 e2e 并发 flaky**~~ ✅ **本轮已修**（实为两处真实缺陷，含 1 个产品 bug，见 §1.1）
+- **P2-4　`standalone_odometry` 自动化测试**：依赖重（PCL/Ceres/TBB）+ 需要数据集，
+  投入产出比目前偏低，排在最后。
+
+### 不建议现在做
+
+- Prometheus 指标、Docker 化（`ARCHITECTURE.md` P1-7/P1-8）：
+  服务还没定型，现在做监控是把临时接口固化。
+- Python CDR 解析层性能优化（P1-5）：当前 ~1500 msg/s，对 10Hz LiDAR + 100Hz IMU
+  **够用**。没有实测瓶颈前不优化。
+
+---
+
+## 5. 一句话优先级
+
+> **Flaky 已修（Linux 验证的前置障碍已清）→ 解 WSL 黑名单跑 Linux 验证（低成本消最大风险）
+> → 集中一个迭代把 Service/RPC 做出来（补唯一需求缺口）→ 补 C++ 的 db3 与真实数据全链路 E2E。**
+
+---
+
+## 附：本次核查的原始命令
+
+```bash
+# Python 侧 9 套件
+C:/Python314/python.exe datatools/tests/test_e2e.py {e2e,node,cross,ws}
+C:/Python314/python.exe datatools/tests/test_{converters,ros1_parser,source_ros1,rosbag1_source,rosbag2_source}.py
+
+# C++ 侧 7 套件（约 2.5 分钟）
+cd datatools_cpp && C:/Python314/python.exe tests/run_tests.py
+```
+
+> ⚠️ 两侧测试**不要并行跑**（见 §1.1），否则 `e2e` 会假失败。

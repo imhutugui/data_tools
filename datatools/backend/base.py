@@ -21,6 +21,9 @@ class BackendConfig:
     zmq_bind_addr: str = "tcp://*:5555"
     zmq_hwm: int = 10000
     zmq_ipc: bool = False                 # True 时用 ipc:// 共享内存 (Linux/Windows)
+    # R5 背压：>0 时启用 ack 通道（数据端口+1），在途未确认消息超限即阻塞发布
+    zmq_max_inflight: int = 0
+    zmq_ack_bind_addr: str = ""           # 留空 = 数据端口 + 1
     # --- eCAL specific ---
     ecal_process_name: str = "data_bridge"
     ecal_ipc: bool = True

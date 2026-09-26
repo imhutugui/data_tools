@@ -9,8 +9,10 @@ datatools.subscriber.ws_subscriber — Foxglove WebSocket 订阅端。
   1. 标准 Foxglove WS（WsBackend 或 Foxglove Studio 作为 server）：
      - 客户端收 JSON: {"op":"serverInfo",...} / {"op":"advertise","channel":{...}}
      - 客户端发 JSON: {"op":"subscribe","channels":[...]}
-     - 服务端发 binary frame: [8B_ts_ns(big-endian, signed)] + [payload]
-       （前导的 JSON header {"op":"binary","channel":"id"} 与 binary 帧配对）
+     - 服务端发 binary frame（R3 统一帧格式）:
+       [8B_ts_ns(big-endian, signed)] + [1B schema_ver] + [payload]
+       （前导的 JSON header {"op":"binary","channel":"id"} 与 binary 帧配对；
+        schema_ver=0x00 为 EOF 控制帧，以 ("__eof", b"", ts) 分发）
   2. 简单 1B-type 前缀流（run_slam_test_v2.py 的简易 WS server）：
      每帧 = [1B msg_type] + [protobuf payload]，无 Foxglove 握手。
      通过 config.ws_raw_prefix=True 启用。
@@ -28,6 +30,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
+from datatools.backend import frame_format as ff
 
 _logger = get_logger(__name__)
 
@@ -290,8 +293,9 @@ class WsSubBackend(SubBackend):
                 self._dispatch(topic, payload)
             return
         else:
-            # raw 回退实现：[8B_ts_ns(signed big-endian)] + [payload]
-            if len(data) < 9:
+            # raw 回退实现（R3 统一帧格式）：
+            #   [8B_ts_ns(signed big-endian)] + [1B schema_ver] + [payload]
+            if len(data) < ff.HEADER_SIZE:
                 return
             # 兼容说明：Python WsBackend 把 {"op":"binary"} JSON 头经
             # json.dumps().encode() 以二进制帧发出。protobuf 载荷首字节
@@ -302,21 +306,29 @@ class WsSubBackend(SubBackend):
                 except Exception:
                     return
                 if isinstance(msg, dict) and msg.get("op") == "binary":
+                    # channel 字段是 EOF topic 时，载荷是 EOF 控制帧
+                    if msg.get("channel") == ff.EOF_TOPIC:
+                        parsed = ff.parse_frame(data)
+                        if parsed is not None:
+                            ts_ns, _ver, _p = parsed
+                            self._dispatch(ff.EOF_TOPIC, b"", ts_ns)
                     return
-            ts_ns = struct.unpack(">q", data[:8])[0]
-            payload = data[8:]
-            # 优先用 advertise 建立的 channel→topic 映射；
-            # 若映射为空（advertise 晚于 subscribe 或未收到），
-            # 回退到已注册订阅的 topic，再回退到已注册回调的 topic。
-            targets = list(self._topic_by_channel.values())
-            if not targets:
-                targets = [t for t in self._handles.values() if t]
-            if not targets:
-                # 兜底：向所有已注册回调的 topic 分发
-                with self._lock:
-                    targets = list(self._callbacks.keys())
-            for topic in targets:
-                self._dispatch(topic, payload)
+            ts_ns, schema_ver, payload = ff.parse_frame(data)
+            if schema_ver == ff.SCHEMA_VERSION_EOF:
+                self._dispatch(ff.EOF_TOPIC, b"", ts_ns)
+            else:
+                # 优先用 advertise 建立的 channel→topic 映射；
+                # 若映射为空（advertise 晚于 subscribe 或未收到），
+                # 回退到已注册订阅的 topic，再回退到已注册回调的 topic。
+                targets = list(self._topic_by_channel.values())
+                if not targets:
+                    targets = [t for t in self._handles.values() if t]
+                if not targets:
+                    # 兜底：向所有已注册回调的 topic 分发
+                    with self._lock:
+                        targets = list(self._callbacks.keys())
+                for topic in targets:
+                    self._dispatch(topic, payload, ts_ns)
 
     # ------------------------------------------------------------------
     # SubBackend 接口
@@ -330,10 +342,40 @@ class WsSubBackend(SubBackend):
         # 在 Foxglove 模式下，channel id 在 server advertise 后才分配；
         # 这里先用 topic 占位，_topic_by_channel 会在 receive advertise 后填充。
         self._handles[h] = topic
+        # 服务端可能早已 advertise 完毕（单 channel 短生命周期场景常见），
+        # 此时"收 advertise 后补订"的路径已错过 —— 必须在此补发一次 subscribe，
+        # 否则订阅永久丢失（对齐 C++ ws_subscriber.cpp 的主动补订行为）。
+        if not self._raw_prefix:
+            self._schedule_resend_subscribe()
         _logger.debug("[ws-sub] Subscribed to WS topic %s → handle %d", topic, self._counter)
         return h
 
+    def _schedule_resend_subscribe(self) -> None:
+        """线程安全地调度一次 subscribe 补发（无已 advertise channel 时不发）。"""
+        if self._loop is None or self._ws is None:
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(self._resend_subscribe(), self._loop)
+            fut.add_done_callback(lambda f: f.exception())
+        except RuntimeError:
+            pass
+
+    async def _resend_subscribe(self) -> None:
+        payload = self._subscribe_payload()
+        if payload is None or self._ws is None:
+            return
+        try:
+            await self._ws.send(json.dumps(payload))
+            _logger.debug("[ws-sub] subscribe() 补发 subscribe: %s", payload)
+        except Exception:
+            pass
+
     def add_callback(self, handle: SubscriptionHandle, cb: Callable[[str, bytes], None]) -> None:
+        """给某个订阅句柄注册回调。
+
+        payload 已去掉 8B ts + 1B schema 前缀；EOF 控制帧以 ("__eof", b"", ts) 分发。
+        回调也接受可选第三参 timestamp_ns（向后兼容两参回调）。
+        """
         topic = self._handles.get(handle, "")
         with self._lock:
             self._callbacks.setdefault(topic, []).append(cb)
@@ -346,12 +388,26 @@ class WsSubBackend(SubBackend):
         """WS 连接已在 start() 时建立，后台接收循环已运行；此方法为接口对齐。"""
         _logger.debug("[ws-sub] WS sub recv already running (established in start())")
 
-    def _dispatch(self, topic: str, payload: bytes) -> None:
+    def _dispatch(self, topic: str, payload: bytes, timestamp_ns: int = 0) -> None:
         with self._lock:
-            cbs = list(self._callbacks.get(topic, []))
+            if topic == ff.EOF_TOPIC:
+                # EOF 是流级事件：分发给所有已注册回调
+                seen = set()
+                cbs = []
+                for cbs_list in self._callbacks.values():
+                    for cb in cbs_list:
+                        if id(cb) not in seen:
+                            seen.add(id(cb))
+                            cbs.append(cb)
+            else:
+                cbs = list(self._callbacks.get(topic, []))
+                cbs += list(self._callbacks.get("*", []))
         for cb in cbs:
             try:
-                cb(topic, payload)
+                try:
+                    cb(topic, payload, timestamp_ns)
+                except TypeError:
+                    cb(topic, payload)
             except Exception as e:
                 _logger.warning("[ws-sub] WS callback error on %s: %s", topic, e)
 

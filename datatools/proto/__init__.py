@@ -1,15 +1,14 @@
 """
 datatools.proto — Protobuf 生成代码。
 
-包含两套 proto：
-  - ros2_std:          标准 ROS2 消息（从 proto/interfaces/proto_from_ros2 生成）
-  - standalone_odometry: 项目自定义 LidarFrame/ImuData
+proto 单一事实来源在仓库根 proto/ros2_std/（R1 迁移），datatools/ros2_std
+是 Python 侧生成代码。standalone_odometry 自定义 LidarImuData 已废弃删除
+（R1），转换器统一输出标准 ROS2 proto。
 
 import 方式（datatools.proto 导入时自动注入 sys.path）：
   from datatools.proto.ros2_std.sensor_msgs.msg import Imu_pb2
   from datatools.proto.ros2_std.nav_msgs.msg import Odometry_pb2, Path_pb2
   from datatools.proto.ros2_std.sensor_msgs.msg import PointCloud2_pb2, LaserScan_pb2
-  from datatools.proto.standalone_odometry.msg import LidarImuData_pb2
 """
 
 from __future__ import annotations

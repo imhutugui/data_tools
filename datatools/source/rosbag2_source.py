@@ -79,6 +79,7 @@ class Ros2BagSource(DataSource):
         self._counts: Dict[int, int] = {}
         self._has_encoding_col = False  # 新版 messages 表才有 encoding 列
         self._opened = False
+        self._seek_start_ns: Optional[int] = None   # R8: seek 目标
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -115,6 +116,20 @@ class Ros2BagSource(DataSource):
         self._topics.clear()
         self._counts.clear()
         self._opened = False
+        self._seek_start_ns = None   # R8: seek 目标（iter_messages() 消费）
+
+    # ------------------------------------------------------------------
+    # 真 seek（R8）：db3 是 SQLite，WHERE timestamp >= ? 即随机访问
+    # ------------------------------------------------------------------
+
+    def supports_seek(self) -> bool:
+        return True
+
+    def seek_to(self, timestamp_ns: int) -> bool:
+        """定位到 timestamp_ns 的下一条消息（SQL 索引级，O(log n)）。"""
+        self._check_open()
+        self._seek_start_ns = int(timestamp_ns)
+        return True
 
     # ------------------------------------------------------------------
     # 元信息加载
@@ -162,6 +177,10 @@ class Ros2BagSource(DataSource):
         max_frames: int = -1,
     ) -> Iterator[RawMessage]:
         self._check_open()
+        # R8: seek_to() 设置的目标优先（一次迭代消费后即失效）
+        if self._seek_start_ns is not None:
+            start_time_ns = self._seek_start_ns
+            self._seek_start_ns = None
         enc_col = ", m.encoding" if self._has_encoding_col else ""
         sql = (
             "SELECT t.name, t.type, t.serialization_format, m.timestamp, m.data"

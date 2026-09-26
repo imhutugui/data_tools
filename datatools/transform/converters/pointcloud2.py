@@ -129,7 +129,9 @@ class PointCloud2Converter(TopicConverter):
         pcl.point_step            = point_step
         pcl.row_step              = point_step * num_points
         pcl.data                  = blob
-        pcl.is_dense              = True
+        # R6: 数据源本身可能含 NaN/inf（原样保留，不做清洗），
+        # is_dense 只在源头声明 dense 时才为 True。
+        pcl.is_dense              = parsed.get("is_dense", False)
 
         # 注：protobuf 3.6.1 的 C++ 扩展 RepeatedCompositeContainer 无 append()，
         # 需用 extend()/add()（path.py 等已用 add()）。
