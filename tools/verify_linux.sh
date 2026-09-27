@@ -10,6 +10,9 @@
 #   bash tools/verify_linux.sh --with-zstd     # 额外验证 --zstd=y（需联网）
 #   bash tools/verify_linux.sh --skip-odometry # 跳过最重的 standalone_odometry
 #
+#   # 阶段 6 默认用 RESPLE HelmDyn01.db3，可用环境变量换数据集：
+#   DATATOOLS_REAL_DATASET=/mnt/e/dataset/xxx/x.mcap bash tools/verify_linux.sh
+#
 # 各阶段独立记录结果，最后汇总；单个阶段失败不中断其余阶段。
 # 退出码：0=全绿，1=有失败项。缺依赖的阶段记 SKIP（不算失败）。
 #
@@ -192,6 +195,29 @@ if [ "$SKIP_ODOMETRY" = "0" ]; then
     fi
 else
     note_skip "standalone_odometry (--skip-odometry)"
+fi
+
+# --------------------------------------- 阶段 6: 真实数据全链路 E2E（P1-2 / P0-2）
+hr "stage 6: real-data E2E (真实数据 -> serve -> C++ 消费端 + proto 字段校验)"
+cd "$PROJECT_ROOT" || exit 1
+# 数据集可用 DATATOOLS_REAL_DATASET 覆盖；默认用 RESPLE HelmDyn01.db3
+REAL_DATASET="${DATATOOLS_REAL_DATASET:-/mnt/e/dataset/RESPLE_dataset/HelmDyn01/HelmDyn01.db3}"
+# 消费端由阶段 2 产出（需 --ws=y --examples=y，见 stage 2 的 CFG）
+REAL_BIN="$PROJECT_ROOT/datatools_cpp/build/linux/x86_64/release/datatools_ws_consumer_example"
+if [ ! -f "$REAL_DATASET" ]; then
+    note_skip "real-e2e (数据集不存在: $REAL_DATASET；用 DATATOOLS_REAL_DATASET 指定)"
+elif [ ! -x "$REAL_BIN" ]; then
+    note_skip "real-e2e (C++ 消费端缺失: $REAL_BIN；阶段 2 需带 --ws=y --examples=y)"
+else
+    echo "  dataset : $REAL_DATASET"
+    PYTHON="$PYTHON" bash "$PROJECT_ROOT/tools/verify_real_e2e.sh" "$REAL_DATASET"
+    rc=$?
+    if [ "$rc" = "0" ]; then
+        echo "  → PASS: real-e2e (真实数据 -> C++ 消费端，字段校验全过)"
+    else
+        echo "  ---- 详细日志见 .e2e_real/consumer.log 与 .e2e_real/serve.log ----"
+        note_fail "real-e2e (exit=$rc)"
+    fi
 fi
 
 # ------------------------------------------------------------------------ 汇总

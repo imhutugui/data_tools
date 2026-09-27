@@ -206,13 +206,19 @@ eCAL 是 slam_runner 部署环境的原生件，service 需求（导航查位姿
 - `Ros2BagReader`（sqlite3 只读）双平台 PASS；source 套件已加 db3 用例
   （内置合成双 schema + 真实 RESPLE 数据对拍）。
 
-**P1-2　确认真实数据 E2E（全链路）**
+**P1-2　~~确认真实数据 E2E（全链路）~~** ✅ **2026-09-26 已完成**
 
-- `ARCHITECTURE.md:1035` P0-2 提的"C++ consumer_example 订阅 datatools serve +
-  proto 字段值校验（而非只数消息数）"**至今未做**。
-- 现在链路各段都测过，但**没有一条测试是从真实 MCAP 一路打到 C++ 消费端的**。
-- 建议加 `--validate` 用 proto 反射校字段完整性。
-- 代价：中等。需要一个真实数据集（`E:\dataset` 下有 .bag/.mcap）。
+- 链路已打通并脚本化：**真实 `RESPLE HelmDyn01.db3` → `datatools serve --backend ws`
+  → C++ `datatools_ws_consumer_example` 消费 + proto 字段值校验**。
+- 交付：`tools/verify_real_e2e.sh`（参数化 dataset/port/topics/max_msgs，默认 HelmDyn01），
+  WSL 实测 `received=1381 malformed=0 VALIDATE ok=1381 fail=0 topics_validated=2/2`，
+  `/livox/imu` 与 `/livox/lidar` 两个 topic 全覆盖。
+- `--validate` 已落地（`ws_consumer_example.cpp` 第 6 个参数）：真解析 proto 校验字段，
+  IMU 校 `header.stamp` 非零 + 加速度/角速度有限 + `|acc|` 落在 0.5~100；
+  PointCloud2 校 `width/height/point_step` 非零 + 含 x/y/z 字段 + `data` 长度足够。
+- **踩坑（脚本已规避）**：serve 发完即退出，必须**先启动消费端**再启动 serve，
+  否则消费端连上时服务器已关（首次跑即因此 FAIL）。
+- 说明：WSL 内未装 `foxglove_websocket`，后端回落 `raw`，故消费端用 `protocol=raw`。
 
 ### P2 — 可选
 

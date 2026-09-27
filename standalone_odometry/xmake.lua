@@ -593,6 +593,15 @@ target("standalone_odometry")
     set_kind("binary")
     add_files("src/main.cc")
     add_deps("standalone_odometry_lib")
+    if is_plat("linux") then
+        -- xrepo 的 ceres-solver 配方未将 LAPACK/BLAS 纳入 xmake 依赖链
+        -- (add_deps 仅 cmake/eigen/glog)，但 cmake 配置时 find_package(LAPACK)
+        -- 命中系统 liblapack-dev 后 libceres.a 会引用 dpotrf_/dpotrs_/dgeqrf_
+        -- 等 Fortran 符号。链接 standalone_odometry 时若不在命令行补 LAPACK/BLAS
+        -- 即报 undefined reference。WSL/Ubuntu 已装 liblapack-dev/libblas-dev，
+        -- 直接链系统库即可（Windows 走 vcpkg 自带 lapack，无需此项）。
+        add_syslinks("lapack", "blas")
+    end
     -- `xmake run` 的默认工作目录是目标输出目录（build/<plat>/<arch>/<mode>），
     -- 而本程序用相对路径读 config/*.yaml。若不固定工作目录，`xmake run` 会因
     -- 找不到 config/config_lio.yaml 而以 0xC0000409（fail-fast）退出。
