@@ -49,6 +49,19 @@
   宏（按参数个数重载）会打架。保留 glog，不要在那边混用两套。
 - 新依赖接入时别再引入第三套日志格式。
 
+### 日志落文件（2026-09-27 加）
+- 环境变量 **`LPP_LOG_FILE`**，C++ 与 Python 读同一个；也可
+  `openLogFile(path, append=true)` / `install(log_file=...)` 显式开。终端照旧、文件多写
+  **同一行**（格式不会两边漂移），`LPP_LOG_LEVEL` 对两处同时生效。
+- **lpp 上游没有文件输出能力**：`Logging::setLoggingFunction()` 是**覆盖式**单 callback
+  （不是 add），无 tee / 多 sink / 滚动；`MODE_SYSD` 走 journald（仅 Linux）也不是文件。
+  文件输出是本项目在 install() 回调里旁路实现的（`FileSink`），别指望上游。
+- C++ 侧**不逐条 flush**（热路径代价大），崩溃时会丢尾部几条；关键节点手动
+  `flushLogFile()`。
+- **查并发问题以文件为准**：终端输出是多个 `<<`，跨线程不保证整行原子（屏幕上会看到
+  两行粘在一起）；`FileSink::write()` 内部加锁，文件里每行完整。
+- Python 侧 `install()` 会 `close()` 掉旧 handler（否则 FileHandler 泄漏句柄撞 ulimit -n）。
+
 ## 环境事实（本机 macOS）
 - xmake 在 `/Users/wenbow/.local/bin/xmake`（v3.0.9），**不在 PATH**。
 - Python 用 `/Users/wenbow/.workbuddy/binaries/python/envs/datatools/bin/python`。
@@ -70,4 +83,13 @@
   `-I.` 不能省（否则 "does not reside within any path"）。protobuf 只保证 **runtime ≥ gencode**，
   所以生成器越旧兼容性越好；本机 `/opt/homebrew/bin/protoc` 是 36.2，产出 gencode 7.36.2
   比 venv runtime 7.36.1 还新，会直接 VersionError。**不要顺手用最新 protoc 重生成。**
+- **本机 macOS 开了系统代理**（HTTP + SOCKS 都在 `127.0.0.1:7897`，`scutil --proxy` 可见）。
+  websockets ≥14 的 `connect()` 默认 `proxy=True`（trust environment）会读它，连
+  `ws://localhost:8765` 也被送去 SOCKS，报 `ImportError: connecting through a SOCKS
+  proxy requires python-socks` —— 这条信息与"连不上本机服务"毫无关联，极易查错方向。
+  它**不读系统 ExceptionsList**，所以系统设置里给 localhost 配了例外也没用。
+  已在 `datatools/subscriber/ws_subscriber.py::_ws_connect()` 对环回地址传 `proxy=None`
+  直连。语义反直觉：`proxy=None`=直连，`proxy=True`=读环境，`proxy=False`=非法值
+  （抛 InvalidProxy）。**新写任何 WS 客户端都要走这个包装。**
+  注：`127.0.0.1` 直连没问题，只有 `localhost`（解析到 ::1）会踩坑。
 - **bash 的 grep 对 `\|` 转义失效**（疑似 rg 伪装成 grep），正则检索一律用 Grep 工具。

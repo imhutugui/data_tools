@@ -13,6 +13,7 @@
 //      这是当初没改成流式 `<<` 的唯一理由，得有测试钉住）；
 //   5. LPP_LOG_LEVEL 过滤生效，取值集合与 Python 侧 datatools/lpp_log.py 对齐
 //      （含单字母 D/I/W/E/F 与"未设置 = 不过滤"）。
+//   6. 文件 sink：终端照旧输出，同时把**同一行**写进文件（格式不漂移）。
 //
 // 不测 FATAL：lpp 的 FATAL 语义是终止进程，不适合放进测试。
 
@@ -20,9 +21,12 @@
 
 #include <atomic>
 #include <cctype>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -274,6 +278,125 @@ void test_env_filter() {
   datatools::logging::install();  // 还原，免得影响后续
 }
 
+/// 文件 sink（tee）：终端照旧，同时把同一行写进文件。
+///
+/// 只测 `openLogFile()` / `install(, path)` 两条入口。`LPP_LOG_FILE` 那条路
+/// 在**静态初始化期**就被消费掉了（本头有每 TU 自动安装机制），进程内再
+/// setenv 已经来不及，所以这里只验 `logFileFromEnv()` 的解析；端到端靠
+/// 手动跑 `LPP_LOG_FILE=/tmp/x.log ./bin` 确认。
+void test_file_sink() {
+  const std::string path =
+      (std::filesystem::temp_directory_path() / "dt_logging_file_sink.log")
+          .string();
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+
+  check(datatools::logging::openLogFile(path, false),
+        "openLogFile 打开成功（覆盖模式）");
+  check(datatools::logging::logFilePath() == path, "logFilePath 回读一致");
+  check(datatools::logging::FileSink::instance().isOpen(), "FileSink 已打开");
+
+  std::vector<std::string> outs, errs;
+  {
+    Capture cap;
+    cap.begin();
+    LOG(I, "[test] 落文件的信息");
+    LOG(E, "[test] 落文件的错误");
+    cap.end();
+    outs = cap.outLines();
+    errs = cap.errLines();
+  }
+  check(outs.size() == 1 && errs.size() == 1,
+        "终端输出不受文件 sink 影响（stdout/stderr 各 1 行）");
+
+  // 幂等：每 TU 自动安装会让 install() 跑很多次，同路径重复 open 不能重开
+  check(datatools::logging::openLogFile(path, false),
+        "同路径重复 open 幂等成功（不能截断已有内容）");
+
+  datatools::logging::flushLogFile();
+
+  std::ifstream in(path);
+  std::vector<std::string> lines;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty()) lines.push_back(line);
+  }
+  in.close();
+
+  check(lines.size() == 2, "文件里有 2 行");
+  if (lines.size() == 2) {
+    check(lineMatches(lines[0], "INFO "), "文件行格式与终端一致 (INFO )");
+    check(lineMatches(lines[1], "ERROR"), "文件行格式与终端一致 (ERROR)");
+    check(lines[0].find("[test] 落文件的信息") != std::string::npos,
+          "文件内容含完整消息");
+    if (!outs.empty()) {
+      check(outs[0] == lines[0], "终端行与文件行逐字符相同（格式不会漂移）");
+    }
+  }
+
+  {
+    Capture cap;
+    cap.begin();
+    LOG(I, "[test] 追加的第二条");
+    cap.end();
+  }
+  datatools::logging::flushLogFile();
+  std::ifstream in2(path);
+  std::size_t n = 0;
+  std::string l;
+  while (std::getline(in2, l)) {
+    if (!l.empty()) ++n;
+  }
+  check(n == 3, "追加模式：再打一条后共 3 行（不是被覆盖成 1 行）");
+
+  // 并发：终端侧是多个 `<<`，跨线程**不保证整行原子**（上面
+  // test_concurrent_sinks 的输出里能看到两行粘在一起）。文件 sink 内部加锁，
+  // 每一行都必须完整 —— 这正是"查并发问题以文件为准"的依据。
+  //
+  // 这里**不能**用 Capture 静音：Capture 把 rdbuf 换成 ostringstream，而
+  // ostringstream 本身不是线程安全的，多线程同时写会直接 abort（实测 SIGABRT）。
+  // 所以让这 200 行进真实 stdout，代价只是测试输出长一点。
+  {
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([t] {
+        for (int i = 0; i < 50; ++i) LOGF(I, "[t%d] i%d", t, i);
+      });
+    }
+    for (auto& w : workers) w.join();
+  }
+  datatools::logging::flushLogFile();
+
+  std::ifstream in3(path);
+  std::vector<std::string> all;
+  std::string l3;
+  while (std::getline(in3, l3)) {
+    if (!l3.empty()) all.push_back(l3);
+  }
+  check(all.size() == 3 + 200, "并发 200 条全部落文件（无丢失）");
+  std::size_t bad = 0;
+  for (const auto& s : all) {
+    bool ok = false;
+    for (const char* lv : {"DEBUG", "INFO ", "WARN ", "ERROR", "FATAL"}) {
+      if (lineMatches(s, lv)) { ok = true; break; }
+    }
+    if (!ok) ++bad;
+  }
+  check(bad == 0, "文件里没有交错/截断的行（终端会有，文件不会）");
+
+  set_env("LPP_LOG_FILE", path.c_str());
+  check(datatools::logging::logFileFromEnv() == path,
+        "logFileFromEnv 读到 LPP_LOG_FILE");
+  clear_env("LPP_LOG_FILE");
+  check(datatools::logging::logFileFromEnv().empty(),
+        "未设置时 logFileFromEnv 为空（= 不写文件）");
+
+  datatools::logging::closeLogFile();
+  check(!datatools::logging::FileSink::instance().isOpen(),
+        "closeLogFile 后已关闭（免得影响后续用例）");
+  std::filesystem::remove(path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -283,6 +406,7 @@ int main() {
   test_sink();
   test_concurrent_sinks();
   test_env_filter();
+  test_file_sink();
 
   if (g_failed == 0) {
     LOGF(I, "[logging] PASS (%d checks)", g_total);

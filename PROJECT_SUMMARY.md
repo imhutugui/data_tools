@@ -201,6 +201,37 @@ log.info("[zmq] 已发布 %d 帧", n)
 **CLI 的表格/列表输出不是日志**，继续用 `print()`。判断标准：这条信息是"程序的结果"
 （用户要的数据）还是"程序的状态"（排障用的旁白）。
 
+#### 日志同时写文件
+
+**注意：lpp 上游没有文件输出能力，也没有 tee / 多 sink 概念** —— 它唯一的扩展点
+`Logging::setLoggingFunction()` 是**覆盖式**赋值（不是 add），默认只往 stdout 打。
+`MODE_SYSD` 那条路走 systemd journald（仅 Linux），不是"写到指定文件"。
+所以文件输出是本项目自己在 install() 的回调里旁路做的：终端照旧，另外把**同一行**
+写进文件，格式不可能两边漂移。
+
+环境变量 **`LPP_LOG_FILE`**（C++ 与 Python 读同一个）：
+
+```bash
+LPP_LOG_FILE=/tmp/run.log ./your_program          # 环境变量，最省事
+```
+
+```cpp
+datatools::logging::openLogFile("/tmp/run.log");        // 追加
+datatools::logging::openLogFile("/tmp/run.log", false); // 覆盖
+datatools::logging::flushLogFile();                     // 默认不逐条 flush
+```
+
+```python
+install(log_file="/tmp/run.log")     # 追加；不可写时不抛异常，只在 stderr 提示
+```
+
+追加模式（默认）；`LPP_LOG_LEVEL` 过滤对终端与文件**同时**生效，不会出现"终端没有
+但文件里有"的对不上。文件不区分 stdout/stderr —— 终端分流是为了 `2>err.log` 现场
+单捞，落盘时合并一处更便于按时间排序回看。
+
+**查并发问题以文件为准**：终端输出是多个 `<<`，跨线程不保证整行原子（屏幕上会看到
+两行粘在一起）；`FileSink::write()` 内部加锁，文件里每行都是完整的。
+
 ### 0.7 Service / RPC 层（R7）
 
 **2026-09-26 三期全部落地**（`NEXT_STEPS.md` §3.1 曾列为本项目唯一真需求缺口，已消除）。

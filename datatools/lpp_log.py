@@ -63,6 +63,28 @@ C++ 侧逐帧的 `LOG(D, ...)` 调试输出若默认过滤会改变既有行为�
 `datatools_logging.hpp`。Python 侧默认 INFO 是因为库里 `log.debug` 多是
 逐消息级别（每帧一条），默认全开会把正常输出淹掉。
 
+## 同时写文件（tee）
+##
+## 终端照旧输出，另外把同样格式的一行追加写进文件。三种开法任一生效：
+##
+## ```bash
+## LPP_LOG_FILE=/tmp/run.log python -m datatools ...     # 环境变量
+## ```
+##
+## ```python
+## from datatools.lpp_log import install
+## install(log_file="/tmp/run.log")      # 追加（默认）
+## ```
+##
+## 文件与终端的行**格式逐字符一致**（同一个 LppFormatter），所以
+## `grep ERROR run.log` 和看终端得到同样的东西；`LPP_LOG_LEVEL` 过滤对
+## 两处同时生效 —— 不会出现"终端没有但文件里有"的对不上。
+##
+## 与 C++ 侧 `thirdparty/lpp/datatools_logging.hpp` 读**同一个**环境变量
+## `LPP_LOG_FILE`，所以一次导出就能让两侧的进程都落盘到同一个文件。
+## 注意文件不区分 stdout/stderr：终端的分流是为了 `2>err.log` 现场单捞，
+## 落盘时合并成一处更便于按时间排序回看。
+
 ## 什么时候不该用它
 
 **CLI 的表格/列表输出不是日志**，应当继续用 `print()`。判断标准：这条信息是
@@ -125,19 +147,36 @@ def _root_level() -> int:
     }.get(name, logging.INFO)
 
 
-def install(level: Optional[int] = None) -> None:
+def _log_file_from_env() -> str:
+    """读 LPP_LOG_FILE（与 C++ 侧同一个环境变量）。未设置/只有空白 = ""（不写文件）。"""
+    return os.environ.get("LPP_LOG_FILE", "").strip()
+
+
+def install(level: Optional[int] = None, log_file: Optional[str] = None) -> None:
     """给 root logger 装上 lpp 格式的 handler。
 
     - INFO 及以下 → stdout
     - WARNING 及以上 → stderr（与 C++ 侧 "ERROR 及以上走 stderr" 略有差异：
       Python 侧把 WARNING 也放 stderr，因为 Python 生态惯例如此；ERROR 的分流
       行为与 C++ 一致）
+    - 若指定/配置了日志文件，额外挂一个 FileHandler（追加模式）
+
+    Args:
+        level: root logger 级别；None = 读 `LPP_LOG_LEVEL`（默认 INFO）。
+        log_file: 日志文件路径；None = 读 `LPP_LOG_FILE`；"" = 明确不写文件。
+            文件打开失败不会抛异常（日志写不出来不该让程序起不来），只在
+            stderr 打一条提示。
     """
     root = logging.getLogger()
     root.setLevel(level if level is not None else _root_level())
-    # 重复调用时不要叠加 handler
+    # 重复调用时不要叠加 handler。必须 close()：FileHandler 持有文件描述符，
+    # 只 removeHandler 会泄漏句柄（跑久了撞 ulimit -n）。
     for h in list(root.handlers):
         root.removeHandler(h)
+        try:
+            h.close()
+        except Exception:  # noqa: BLE001 - 关不掉就算了，不能因此起不来
+            pass
 
     fmt = LppFormatter(_FMT, datefmt=_DATEFMT)
 
@@ -151,6 +190,18 @@ def install(level: Optional[int] = None) -> None:
     err.setFormatter(fmt)
     err.setLevel(logging.WARNING)
     root.addHandler(err)
+
+    path = _log_file_from_env() if log_file is None else log_file
+    if path:
+        try:
+            fh = logging.FileHandler(path, mode="a", encoding="utf-8")
+        except OSError as e:
+            # 打不到日志文件也要让程序继续跑 —— 只是没文件而已
+            print(f"无法打开日志文件 {path}: {e}", file=sys.stderr)
+        else:
+            fh.setFormatter(fmt)
+            fh.setLevel(logging.DEBUG)
+            root.addHandler(fh)
 
 
 def get_logger(name: str = "datatools") -> logging.Logger:

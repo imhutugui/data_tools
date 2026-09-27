@@ -13,7 +13,9 @@
 3. `LPP_LOG_LEVEL` 过滤生效，取值集合与 C++ 侧一致（含单字母 `D/I/W/E/F`）；
 4. 级别名与 C++ 侧 `thirdparty/lpp/datatools_logging.hpp` **不漂移** ——
    直接去读那个头文件里 `display_level = "..."` 的字面量比对；
-5. `get_logger()` 幂等：重复 install 不会叠加 handler（否则每条日志打 N 遍）。
+5. `get_logger()` 幂等：重复 install 不会叠加 handler（否则每条日志打 N 遍）；
+6. 文件 sink：`LPP_LOG_FILE` / `install(log_file=...)` 打开后，终端照旧输出、
+   文件里是**同一行**（格式不会两边漂移）。
 
 用法:
     python3 datatools/tests/test_lpp_log.py
@@ -57,26 +59,34 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         FAILURES.append(msg)
 
 
-def capture(fn, level: int | None = None) -> tuple[str, str]:
+def capture(fn, level: int | None = None, log_file: str | None = None) -> tuple[str, str]:
     """install() 后执行 fn，分别返回 (stdout, stderr) 文本。
 
     注意不能用 `contextlib.redirect_stdout`：StreamHandler 在**创建时**就持有
     了 sys.stdout 这个对象，之后替换 sys.stdout 对它无效（这是很容易踩的坑，
     表现为"断言拿到的永远是空字符串"）。这里直接换掉 handler 的 stream。
-    install() 保证 handlers == [out(stdout), err(stderr)] 这个顺序。
+    install() 保证 handlers == [out(stdout), err(stderr), file?] 这个顺序。
+    FileHandler **必须跳过**：给它 setStream 会把文件句柄顶掉，日志就写不进
+    文件了（而且症状是"文件为空"，很容易误判成 FileHandler 没挂上）。
     """
-    install(level=level)
+    install(level=level, log_file=log_file)
     root = logging.getLogger()
     handlers = list(root.handlers)
-    saved = [h.stream for h in handlers]
 
     out, err = io.StringIO(), io.StringIO()
-    for i, h in enumerate(handlers):
-        h.setStream(out if i == 0 else err)
+    streams = [out, err]
+    saved = []
+    idx = 0
+    for h in handlers:
+        if isinstance(h, logging.FileHandler):
+            continue
+        saved.append((h, h.stream))
+        h.setStream(streams[idx])
+        idx += 1
     try:
         fn()
     finally:
-        for h, stream in zip(handlers, saved):
+        for h, stream in saved:
             h.setStream(stream)
     return out.getvalue(), err.getvalue()
 
@@ -195,6 +205,8 @@ def test_cpp_alignment() -> None:
 
 def test_install_idempotent() -> None:
     print("\n[5] install() 幂等（不叠加 handler）")
+    # 清掉 LPP_LOG_FILE：否则下面"2 个 handler"的断言会变成 3 个（多一个 FileHandler）
+    os.environ.pop("LPP_LOG_FILE", None)
     root = logging.getLogger()
     install()
     n1 = len(root.handlers)
@@ -219,6 +231,85 @@ def test_formatter_does_not_mutate_record() -> None:
           rec.levelname == "WARNING", f"实际 {rec.levelname!r}")
 
 
+def test_file_sink() -> None:
+    print("\n[7] 文件 sink：终端照旧 + 文件同样格式")
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "run.log")
+
+        # A) install(log_file=...) 显式指定
+        install(level=logging.DEBUG, log_file=path)
+        root = logging.getLogger()
+        n_file = sum(1 for h in root.handlers if isinstance(h, logging.FileHandler))
+        check("挂载了 FileHandler", n_file == 1, f"实际 {n_file} 个")
+
+        def emit() -> None:
+            log = get_logger("t")
+            log.info("[file] 落文件的信息")
+            log.error("[file] 落文件的错误")
+
+        out, err = capture(emit, level=logging.DEBUG, log_file=path)
+        check("终端仍有输出（文件 sink 不影响终端）",
+              "落文件的信息" in out and "落文件的错误" in err,
+              f"out={out!r} err={err!r}")
+
+        text = Path(path).read_text(encoding="utf-8")
+        lines = [ln for ln in text.splitlines() if ln]
+        check("文件里有 2 行", len(lines) == 2, f"实际 {len(lines)} 行: {lines!r}")
+        if len(lines) == 2:
+            m0, m1 = _LINE.match(lines[0]), _LINE.match(lines[1])
+            check("文件行格式与终端一致", m0 is not None and m1 is not None,
+                  f"{lines!r}")
+            if m0 and m1:
+                check("文件里的级别顺序正确",
+                      [m0.group("level"), m1.group("level")] == ["INFO ", "ERROR"],
+                      f"{[m0.group('level'), m1.group('level')]}")
+            # 终端行与文件行逐字符相同（格式不会漂移）
+            term = [ln for ln in (out + err).splitlines() if ln]
+            check("终端行与文件行逐字符相同", term == lines,
+                  f"terminal={term!r} file={lines!r}")
+
+        # B) 追加：再 install 一次同路径后写一条，应是 3 行而不是被截断
+        install(level=logging.DEBUG, log_file=path)
+        get_logger("t").info("[file] 追加的第二条")
+        lines2 = [ln for ln in Path(path).read_text(encoding="utf-8").splitlines()
+                  if ln]
+        check("追加模式：第二条后共 3 行", len(lines2) == 3, f"实际 {len(lines2)} 行")
+
+        # C) 环境变量 LPP_LOG_FILE（与 C++ 侧同一个变量）
+        env_path = os.path.join(tmp, "env.log")
+        old = os.environ.get("LPP_LOG_FILE")
+        os.environ["LPP_LOG_FILE"] = env_path
+        try:
+            install(level=logging.DEBUG)
+            get_logger("t").info("[file] 由环境变量打开")
+            check("LPP_LOG_FILE 生效", Path(env_path).exists(),
+                  f"{env_path} 未创建")
+            if Path(env_path).exists():
+                got = Path(env_path).read_text(encoding="utf-8")
+                check("环境变量打开的文件内容正确", "由环境变量打开" in got,
+                      f"{got!r}")
+        finally:
+            if old is None:
+                os.environ.pop("LPP_LOG_FILE", None)
+            else:
+                os.environ["LPP_LOG_FILE"] = old
+
+        # D) 打不开的路径不能让程序崩，且不拖累终端输出
+        install(level=logging.DEBUG, log_file="/nonexistent_dir_xyz/a.log")
+        try:
+            get_logger("t").info("[file] 仍应输出")
+            ok = True
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            check(f"不可写路径不应抛异常: {e}", False)
+        check("不可写路径不影响终端日志", ok)
+
+    install()  # 还原成不带文件的配置
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -232,6 +323,7 @@ def main() -> int:
     test_cpp_alignment()
     test_install_idempotent()
     test_formatter_does_not_mutate_record()
+    test_file_sink()
 
     print("\n" + "-" * 64)
     if FAILURES:

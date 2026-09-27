@@ -195,15 +195,22 @@ def xmake_build(builddir: Path, targets: list[str] | None = None, timeout=1800) 
     注意：`xmake build` **不认** `-o/--builddir`（会报 `Invalid option: -o <dir>`，
     已实测），只有 `xmake f` 支持。构建目录由前面的 `xmake f -o` 持久化在项目配置里，
     所以这里不再重复传，只用 builddir 参数定位产物。
+
+    另：本机实测 xmake 3.0.9 的 `build` 一次只接受**一个** target 位置参数，
+    传两个会报 `invalid argument: <第二个 target>`（与 Windows/CI 上旧版行为不同，
+    旧版可一次吃多个 target）。逐个构建以兼容各版本；xmake 走增量编译，重复构建
+    代价很小。
     """
-    cmd = [XMAKE, "build", "-y"]
-    if targets:
-        cmd += targets
-    p = run(cmd, cwd=CPP_DIR, timeout=timeout)
-    if p.returncode != 0:
-        log("  ERROR: xmake build failed (see below)")
-        log((p.stdout or "")[-3000:])
-        return False
+    if not targets:
+        cmds: list[list[str]] = [[XMAKE, "build", "-y"]]
+    else:
+        cmds = [[XMAKE, "build", "-y", t] for t in targets]
+    for cmd in cmds:
+        p = run(cmd, cwd=CPP_DIR, timeout=timeout)
+        if p.returncode != 0:
+            log("  ERROR: xmake build failed (see below)")
+            log((p.stdout or "")[-3000:])
+            return False
     return True
 
 

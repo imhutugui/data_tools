@@ -37,6 +37,31 @@
  * 各带一个尾空格，为了混排时一眼扫开）+ 空格 + 消息。
  * Python 侧 `datatools/lpp_log.py` 输出完全相同的格式。
  *
+ * ## 同时写文件（tee）
+ *
+ * lpp 上游**没有**文件输出能力，也没有 tee / 多 sink 概念（详见 FileSink
+ * 注释）。这里补齐：终端照旧输出，同时把同一行追加写进文件。三种开法，
+ * 任一生效：
+ *
+ * ```cpp
+ * // 1) 环境变量（最省事，不用改代码）
+ * //    LPP_LOG_FILE=/tmp/run.log ./your_program
+ *
+ * // 2) 显式调用（要在日志产生前，比如 main() 开头）
+ * datatools::logging::openLogFile("/tmp/run.log");   // 追加
+ * datatools::logging::openLogFile("/tmp/run.log", false);  // 覆盖
+ *
+ * // 3) install 参数
+ * datatools::logging::install(true, "/tmp/run.log");
+ * ```
+ *
+ * 文件与终端的行**格式逐字符一致**，所以 `grep ERROR run.log` 与看终端得
+ * 到同样的东西；级别过滤（`LPP_LOG_LEVEL`）对两处同时生效。
+ *
+ * 注意：**不逐条 flush**（热路径每次 flush 会明显拖慢），进程崩溃时可能
+ * 丢失最后几条。关键节点（如退出前、长任务告一段落）手动
+ * `datatools::logging::flushLogFile()`。
+ *
  * ## 本项目定制的三件事
  *
  * lpp 的 `MODE_LPP` 默认只输出 `INFO  <msg>`，**没有时间戳**。这里用
@@ -88,6 +113,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -167,6 +194,123 @@ inline void dispatchLogSinks(const LogEvent& event) {
     }
   }
 }
+
+/// 日志文件 sink —— 终端照旧输出，同时把同一行追加写进指定文件。
+///
+/// ## 为什么 lpp 没有、而我们得自己加
+///
+/// lpp 上游唯一的输出扩展点是 `lpp::internal::Logging::setLoggingFunction()`：
+/// 它是**覆盖式赋值**（不是 add），一个进程只能装一个 callback，默认实现只
+/// 往 `std::cout` 打。上游既没有 tee，也没有文件 sink，更没有按大小滚动。
+/// `MODE_SYSD` 那条路走的是 systemd journald（只有 Linux 有），跟"写到我
+/// 指定的文件"不是一回事 —— 排查现场常常得把日志拷走，journald 拷不走。
+///
+/// 所以这里做成旁路：install() 的 callback 拼好行之后，既写终端又写文件。
+/// **没有**用 `addLogSink()` 实现 —— 那是给测试观察用的，sink 里抛异常会被
+/// 吞掉，文件写失败就没人知道了。
+///
+/// ## 线程安全
+///
+/// `write()` 内部加锁，因此**文件里不会出现两行交错**。这顺带绕开了终端侧
+/// 的既有问题：终端输出是多个 `<<`，跨线程不保证整行原子（log++.h 的行为），
+/// 并发日志在屏幕上仍可能串行错位 —— 要查并发问题，以文件为准。
+class FileSink {
+ public:
+  static FileSink& instance() {
+    static FileSink sink;  // C++11 起：局部静态初始化线程安全
+    return sink;
+  }
+
+  /// 打开日志文件，成功返回 true。
+  ///
+  /// 同一路径重复调用视为**幂等成功**：本头有"每个翻译单元自动安装"的机制，
+  /// install() 会在每个 .cpp 里各跑一次，不能因此开出一堆句柄。
+  ///
+  /// @param append true = 追加（默认，多次运行能连着看）；false = 覆盖重写
+  bool open(const std::string& path, bool append = true) {
+    if (path.empty()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (opened_ && path_ == path) return true;
+
+    std::ofstream file(path, append ? (std::ios::out | std::ios::app)
+                                    : (std::ios::out | std::ios::trunc));
+    if (!file.is_open()) return false;
+    if (os_.is_open()) os_.close();  // 换目标文件：先关掉旧的
+    os_ = std::move(file);
+    path_ = path;
+    opened_ = true;
+    return true;
+  }
+
+  /// 追加一行（不含换行符）。未打开时静默忽略 —— 日志写不出来不该把业务搞崩。
+  void write(const std::string& line) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!os_.is_open()) return;
+    os_ << line << '\n';  // 不用 std::endl：避免逐条 flush
+  }
+
+  void flush() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (os_.is_open()) os_.flush();
+  }
+
+  void close() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (os_.is_open()) {
+      os_.flush();
+      os_.close();
+    }
+    opened_ = false;
+  }
+
+  bool isOpen() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return os_.is_open();
+  }
+
+  std::string path() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return path_;
+  }
+
+ private:
+  FileSink() = default;
+  ~FileSink() {
+    // 正常退出时保证落盘（崩溃时救不回来，见文件头"注意"）
+    if (os_.is_open()) {
+      os_.flush();
+      os_.close();
+    }
+  }
+  FileSink(const FileSink&) = delete;
+  FileSink& operator=(const FileSink&) = delete;
+
+  std::mutex mutex_;
+  std::ofstream os_;
+  std::string path_;
+  bool opened_ = false;
+};
+
+/// `LPP_LOG_FILE` —— 与 Python 侧 `datatools/lpp_log.py` 读**同一个**环境变量。
+/// 未设置或只有空白 = 不写文件。
+inline std::string logFileFromEnv() {
+  const char* raw = std::getenv("LPP_LOG_FILE");
+  if (raw == nullptr) return {};
+  std::string v(raw);
+  const auto not_space = [](unsigned char c) { return !std::isspace(c); };
+  v.erase(v.begin(), std::find_if(v.begin(), v.end(), not_space));
+  v.erase(std::find_if(v.rbegin(), v.rend(), not_space).base(), v.end());
+  return v;
+}
+
+/// @brief 打开日志文件（追加/覆盖）。见 FileSink::open()。
+inline bool openLogFile(const std::string& path, bool append = true) {
+  return FileSink::instance().open(path, append);
+}
+/// 把缓冲里的日志刷到磁盘。见文件头"注意"：默认不逐条 flush。
+inline void flushLogFile() { FileSink::instance().flush(); }
+inline void closeLogFile() { FileSink::instance().close(); }
+inline std::string logFilePath() { return FileSink::instance().path(); }
 
 inline std::string formatLogTimestamp() {
   const auto now = std::chrono::system_clock::now();
@@ -256,8 +400,24 @@ inline std::string format(const char* fmt, ...) {
 /// 每次调用都会**重新读取** `LPP_LOG_LEVEL`，因此 setenv 之后再调一次即生效。
 ///
 /// @param use_stderr_for_error  ERROR / FATAL 是否输出到 stderr（便于重定向分流）
-inline void install(bool use_stderr_for_error = true) {
+/// @param log_file              日志文件路径；留空则读 `LPP_LOG_FILE`；
+///                              两者都为空 = 只写终端。详见文件头"同时写文件"。
+inline void install(bool use_stderr_for_error = true,
+                    const std::string& log_file = "") {
   const lpp::internal::BaseSeverity min_level = minLevelFromEnv();
+
+  const std::string want_file = log_file.empty() ? logFileFromEnv() : log_file;
+  if (!want_file.empty() && !FileSink::instance().open(want_file)) {
+    // 打开失败只在第一次报一次：每 TU 自动安装会让 install() 跑 N 遍，
+    // 不加这个闸门的话启动时会刷 N 条同样的警告。
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      std::cerr << formatLogTimestamp()
+                << " WARN  无法打开日志文件: " << want_file << std::endl;
+    }
+  }
+
   lpp::internal::logging.setLoggingFunction(
       [use_stderr_for_error, min_level](lpp::internal::BaseSeverity severity,
                                         const std::string& msg) {
@@ -293,8 +453,18 @@ inline void install(bool use_stderr_for_error = true) {
         const std::string timestamp = formatLogTimestamp();
         dispatchLogSinks(LogEvent{timestamp, level, msg, stream});
 
+        std::string line = timestamp;
+        line += ' ';
+        line += display_level;
+        line += ' ';
+        line += msg;
+
+        // 终端与文件写**同一行**，格式不可能漂移；级别过滤在上面已做，
+        // 所以文件里不会出现"终端没有但文件里有"这种对不上的情况。
+        FileSink::instance().write(line);
+
         auto& out = (to_err && use_stderr_for_error) ? std::cerr : std::cout;
-        out << timestamp << ' ' << display_level << ' ' << msg << std::endl;
+        out << line << std::endl;
       });
 }
 

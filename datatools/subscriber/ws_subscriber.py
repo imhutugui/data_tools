@@ -28,11 +28,46 @@ from datatools.lpp_log import get_logger
 import struct
 import threading
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
 from datatools.backend import frame_format as ff
 
 _logger = get_logger(__name__)
+
+
+def _is_loopback_host(host: str) -> bool:
+    """hostname 是否是环回地址（localhost / 127.x.x.x / ::1）。"""
+    h = (host or "").strip().lower().strip("[]")
+    return h in ("localhost", "::1", "0:0:0:0:0:0:0:1", "") or h.startswith("127.")
+
+
+async def _ws_connect(ws_lib, url: str, **kwargs):
+    """建立 WS 连接；**环回地址不走系统代理**。
+
+    为什么需要这层包装：websockets ≥14 的 `connect()` 默认 `proxy=True`
+    （trust environment），在 macOS 上会去读**系统代理配置**
+    （`urllib.request.getproxies()` 内部走 SystemConfiguration）。于是连
+    `ws://localhost:8765` 也会被送去 SOCKS 代理，代理用不了时报的错是
+
+        ImportError: connecting through a SOCKS proxy requires python-socks
+
+    这条信息与"连不上本机服务"毫无关联，能让人查半天。而且 websockets 只取
+    代理地址、**不读系统的 ExceptionsList**，所以即便系统设置里把 localhost
+    配成了例外也不管用 —— 只能自己判断。
+
+    语义有点反直觉，别写错：`proxy=None` = 直连，`proxy=True`（默认）= 读环境，
+    `proxy=False` 是非法值（抛 InvalidProxy）。
+    """
+    if _is_loopback_host(urlparse(url).hostname or ""):
+        try:
+            import inspect
+
+            if "proxy" in inspect.signature(ws_lib.connect).parameters:
+                kwargs["proxy"] = None  # 老版本 websockets 没有这个参数，跳过
+        except (TypeError, ValueError):  # 拿不到签名就按老版本处理
+            pass
+    return await ws_lib.connect(url, **kwargs)
 
 
 class WsSubBackend(SubBackend):
@@ -151,7 +186,7 @@ class WsSubBackend(SubBackend):
         async def _connect_and_recv():
             """建立连接并进入接收循环。"""
             import websockets as ws_lib
-            self._ws = await ws_lib.connect(self._config.ws_url)
+            self._ws = await _ws_connect(ws_lib, self._config.ws_url)
             _logger.debug("[ws-sub] WS connected to %s", self._config.ws_url)
             self._ready_event.set()
 
