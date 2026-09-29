@@ -196,6 +196,7 @@ def parse_cdr_pointcloud2(data: bytes) -> Optional[Dict[str, Any]]:
         z_vals: List[float] = [0.0] * num_points
         intensity_vals: List[float] = [0.0] * num_points
         time_vals: List[float] = [0.0] * num_points
+        line_vals: List[int] = [0] * num_points
 
         has_x = "x" in field_map
         has_y = "y" in field_map
@@ -210,6 +211,17 @@ def parse_cdr_pointcloud2(data: bytes) -> Optional[Dict[str, Any]]:
                     time_key = k
                     break
 
+        # R6.2 前置：layer/ring 号。缺失时 yaw 时间外推无法进行
+        # （time_extrap.yaw_time_offsets 会显式报错，不静默返回全 0）。
+        # 三种常见命名：Livox 用 line，Ouster/Velodyne 用 ring，部分驱动用 channel。
+        has_line = any(k in field_map for k in ("line", "ring", "channel"))
+        line_key = None
+        if has_line:
+            for k in ("line", "ring", "channel"):
+                if k in field_map:
+                    line_key = k
+                    break
+
         for i in range(num_points):
             po = i * point_step
             if has_x:
@@ -222,6 +234,8 @@ def parse_cdr_pointcloud2(data: bytes) -> Optional[Dict[str, Any]]:
                 intensity_vals[i] = _read_value(point_data, po + field_map["intensity"]["offset"], field_map["intensity"]["datatype"])
             if has_time and time_key is not None:
                 time_vals[i] = _read_value(point_data, po + field_map[time_key]["offset"], field_map[time_key]["datatype"])
+            if has_line and line_key is not None:
+                line_vals[i] = int(_read_value(point_data, po + field_map[line_key]["offset"], field_map[line_key]["datatype"]))
 
         return {
             "timestamp": timestamp,
@@ -232,6 +246,12 @@ def parse_cdr_pointcloud2(data: bytes) -> Optional[Dict[str, Any]]:
             "z": z_vals,
             "intensity": intensity_vals,
             "time_offset": time_vals,
+            # R6.2：必须能区分"有 time 字段"和"没 time 字段"。
+            # time_vals 无论有无字段都是长度 N 的列表（没字段时全 0），
+            # 光看 len() 永远为真 —— 曾经就是这么判的，导致 hw 模式永不报错。
+            "has_time_field": has_time,
+            # R6.2：无 time field 时靠 layer 号做 yaw 外推；无该字段时为 None
+            "line": line_vals if has_line else None,
         }
     except Exception:
         return None

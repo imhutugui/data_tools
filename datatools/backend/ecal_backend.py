@@ -3,14 +3,24 @@ datatools.backend.ecal_backend — eCAL 5 发布端。
 
 使用 eCAL 共享内存传输 (本机跨进程零拷贝)。
 仅限 Linux/Windows，macOS 不推荐。
+
+R5 背压（2026-09-29 补）：
+    eCAL 原生 QOS 无法表达"在途超限就阻塞发布端"——history depth 满载丢最旧、
+    reliable 只保证重传保序，都不是背压。因此这里复用与 ZMQ 后端**完全相同**
+    的 ack 通道（DEALER + [8B BE seq]），由 ``backend/backpressure.py`` 统一实现，
+    两个后端语义逐字一致，消费端只写一次 ack 逻辑。
+
+    启用方式：``ecal_max_inflight > 0``（CLI ``--ecal-max-inflight``）。消费端需
+    connect ``ecal_ack_bind_addr``（默认 tcp://*:5556）并**先发 hello ack**。
+    未启用时行为与改造前一致（裸 send，无额外依赖）。
 """
 
 from __future__ import annotations
 
 from datatools.lpp_log import get_logger
-import sys
 from typing import Dict, Optional
 
+from datatools.backend.backpressure import AckBackpressure
 from datatools.backend.base import Backend, BackendConfig, ChannelId
 from datatools.backend import frame_format as ff
 from datatools.platform_compat import describe_platform, require_platform
@@ -21,7 +31,7 @@ _logger = get_logger(__name__)
 def _import_ecal_core():
     """导入 eCAL Python 核心 API，兼容新旧两种包结构。
 
-    新版 pip ecal5（>=5.12）把 initialize/publisher/subscriber 等放在
+    新版 pip ecal（>=5.12）把 initialize/publisher/subscriber 等放在
     ecal.core.core 子模块；旧版直接放在 ecal.core 命名空间。这里统一
     返回可用的模块对象，调用方无需感知差异。
     """
@@ -32,8 +42,50 @@ def _import_ecal_core():
     return core_mod
 
 
+def _ecal_major_version(ecal) -> int:
+    """取 eCAL 主版本号（拿不到时返回 0）。
+
+    eCAL 6 起 ``initialize()`` 签名从 ``(argv, unit_name)`` 变成了
+    ``(unit_name, components)``，按 v5 写法调用会直接 TypeError。
+    版本探测失败时按 0 处理，交给下面的"两种都试"兜底。
+    """
+    getver = getattr(ecal, "getversion_components", None)
+    if callable(getver):
+        try:
+            comp = getver()
+            return int(comp[0]) if comp else 0
+        except Exception:  # noqa: BLE001
+            return 0
+    return 0
+
+
+def _initialize_ecal(ecal, process_name: str) -> None:
+    """按实际安装的 eCAL 版本调用 initialize（v5 / v6 签名不同）。"""
+    import sys as _sys
+
+    argv = getattr(_sys, "argv", [process_name])
+    major = _ecal_major_version(ecal)
+    if major >= 6:
+        ecal.initialize(process_name)
+        return
+    try:
+        ecal.initialize(argv, process_name)
+    except TypeError:
+        # 探测不到版本但装的是 v6 —— 退回 v6 签名
+        _logger.warning(
+            "[ecal] initialize(argv, name) 被拒，按 eCAL 6 签名重试 "
+            "initialize(unit_name)")
+        ecal.initialize(process_name)
+
+
 class EcalBackend(Backend):
-    """eCAL 5 发布端。"""
+    """eCAL 发布端（兼容 v5 / v6，两者 initialize 签名不同）。
+
+    ⚠️ 默认行为会丢帧：eCAL 共享内存层默认只保留最新若干条（本机 v6.1.1 实测
+    3000 条只活下来 2 条），且 **send() 永不阻塞**。对 SLAM 来说丢 IMU 会让
+    去畸变直接崩、丢点云表现为偶发漂移（不报错、极难定位），
+    因此接 eCAL 时必须开背压（``ecal_max_inflight > 0``）。
+    """
 
     def __init__(self, config: BackendConfig):
         self._config = config
@@ -44,9 +96,24 @@ class EcalBackend(Backend):
         self._counter: int = 0
         self._started: bool = False
 
+        # R5 背压：默认关闭（=0），此时不 import zmq、不建 ack 通道，
+        # 行为与改造前完全一致。
+        self._bp = AckBackpressure(
+            max_inflight=getattr(config, "ecal_max_inflight", 0),
+            ack_bind_addr=getattr(config, "ecal_ack_bind_addr", "") or "",
+            ack_timeout=getattr(config, "ecal_ack_timeout", 10.0),
+            owner="ecal",
+        )
+        self._ack_ctx = None
+
     @property
     def name(self) -> str:
         return "ecal"
+
+    @property
+    def backpressure(self) -> AckBackpressure:
+        """R5 背压闸（测试/监控用）。"""
+        return self._bp
 
     def start(self) -> None:
         # macOS 无 eCAL 官方构建（共享内存 IPC 不可用）—— 显式拒绝，
@@ -63,16 +130,42 @@ class EcalBackend(Backend):
                 "eCAL not installed. Install with: pip install ecal5"
             )
         ecal = self._ecal
-        ecal.initialize(sys.argv, self._config.ecal_process_name)
-        ecal.mon_initialize()
+        _initialize_ecal(ecal, self._config.ecal_process_name)
+        # eCAL 6 起 mon_initialize/mon_finalize 已废弃为 no-op
+        if hasattr(ecal, "mon_initialize"):
+            ecal.mon_initialize()
         self._started = True
         # 版本 + 平台写进日志：Windows/Linux 的 eCAL 版本可能不一致，
         # 且 eCAL 与它自带的 protobuf 运行时强绑定，出符号错时靠这条日志定位。
         _logger.info(
-            "[ecal] eCAL backend started (process=%s, %s)",
+            "[ecal] eCAL backend started (process=%s, eCAL v%d, %s)",
             self._config.ecal_process_name,
+            _ecal_major_version(self._ecal),
             describe_platform(),
         )
+        self._start_backpressure()
+
+    def _start_backpressure(self) -> None:
+        """R5：bind ack 通道（仅 ecal_max_inflight > 0 时）。
+
+        eCAL 没有"数据端口 +1"可推导，地址必须显式给或用默认值；两个后端同时
+        启用时务必配成不同地址，否则 bind 冲突 → 背压自动关闭（有 ERROR 日志）。
+        """
+        if self._bp.configured_max_inflight <= 0:
+            return
+        try:
+            import zmq
+        except ImportError:
+            self._bp.disable("未安装 pyzmq，无法建立 ack 通道")
+            return
+        self._ack_ctx = zmq.Context()
+        if not self._bp.start(self._ack_ctx):
+            # start() 内部已打 ERROR；清理 context，避免泄漏
+            try:
+                self._ack_ctx.term()
+            except Exception:  # noqa: BLE001
+                pass
+            self._ack_ctx = None
 
     def stop(self) -> None:
         for pub in self._publishers.values():
@@ -81,12 +174,20 @@ class EcalBackend(Backend):
             except Exception:
                 pass
         self._publishers.clear()
+        self._bp.stop()
         if self._ecal is not None:
             try:
-                self._ecal.mon_finalize()
+                if hasattr(self._ecal, "mon_finalize"):
+                    self._ecal.mon_finalize()
                 self._ecal.finalize()
             except Exception:
                 pass
+        if self._ack_ctx is not None:
+            try:
+                self._ack_ctx.term()
+            except Exception:  # noqa: BLE001
+                pass
+            self._ack_ctx = None
         self._started = False
         self._ecal = None
         _logger.info("[ecal] eCAL backend stopped")
@@ -106,6 +207,8 @@ class EcalBackend(Backend):
         pub = self._publishers.get(channel_id)
         if pub is None:
             raise RuntimeError(f"Unknown eCAL channel {channel_id}")
+        # R5 背压：与 ZMQ 后端同一套语义（阻塞而非丢弃）
+        self._bp.acquire()
         # R3 统一帧格式: [8B BE ts][1B schema_ver][payload]
         pub.send(ff.pack_frame(payload, timestamp_ns))
         self._counters[channel_id] = self._counters.get(channel_id, 0) + 1

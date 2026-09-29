@@ -24,9 +24,14 @@ class BackendConfig:
     # R5 背压：>0 时启用 ack 通道（数据端口+1），在途未确认消息超限即阻塞发布
     zmq_max_inflight: int = 0
     zmq_ack_bind_addr: str = ""           # 留空 = 数据端口 + 1
+    zmq_ack_timeout: float = 10.0         # 连续阻塞这么久仍无 ack → 降级关闭背压
     # --- eCAL specific ---
     ecal_process_name: str = "data_bridge"
     ecal_ipc: bool = True
+    # R5 背压（eCAL）：语义与 ZMQ 完全一致，ack 通道复用同一套 [8B BE seq] 帧
+    ecal_max_inflight: int = 0
+    ecal_ack_bind_addr: str = ""          # 留空 = tcp://*:5556
+    ecal_ack_timeout: float = 10.0
     # --- WebSocket specific ---
     ws_host: str = "0.0.0.0"
     ws_port: int = 8765

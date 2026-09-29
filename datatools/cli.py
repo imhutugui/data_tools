@@ -82,6 +82,23 @@ def main() -> None:
     p_decode.add_argument("--max-list", type=int, default=3,
                           help="Array preview length when truncating (default 3)")
 
+    # ── validate 命令（R11 契约自检） ──
+    p_validate = subparsers.add_parser(
+        "validate",
+        help="契约自检：抽取前校验字段是否满足 SLAM 消费方要求")
+    p_validate.add_argument("file", help="Path to MCAP / rosbag2 / ROS1 bag file")
+    p_validate.add_argument("--time-mode", choices=("hw", "yaw", "auto"),
+                            default="auto", help="R6.2 逐点时刻策略")
+    p_validate.add_argument("--n-scans", type=int, default=6,
+                            help="雷达线数，yaw 外推用 (MID360 = 6)")
+    p_validate.add_argument("--scan-rate", type=float, default=10.0,
+                            help="扫描频率 Hz，yaw 外推用")
+    p_validate.add_argument("--samples", type=int, default=3,
+                            help="每个 topic 抽几条做校验 (默认 3)")
+    p_validate.add_argument("--strict", action="store_true",
+                            help="有任何 FAIL 就以退出码 1 结束（默认同样如此，"
+                                 "此开关用于显式表达意图）")
+
     # ── serve 命令 ──
     p_serve = subparsers.add_parser("serve", help="Start serving data via middleware backend")
     p_serve.add_argument("file", nargs="?", default=None,
@@ -116,8 +133,35 @@ def main() -> None:
     )
     p_serve.add_argument(
         "--max-inflight", type=int, default=0,
-        help="ZMQ backpressure: max unacked in-flight messages (0 = disabled). "
-             "Consumers must ACK on port+1 with 8B BE seq.",
+        help="ZMQ 背压: 最大在途未确认消息数 (0 = 关闭)。"
+             "消费端须 connect 数据端口+1 的 ack 通道，先发 hello ack 再逐条回 8B BE seq。",
+    )
+    p_serve.add_argument(
+        "--ecal-max-inflight", type=int, default=0,
+        help="eCAL 背压: 最大在途未确认消息数 (0 = 关闭)。语义与 --max-inflight 一致，"
+             "ack 通道默认 tcp://*:5556（可用 --ecal-ack-addr 覆盖）。",
+    )
+    p_serve.add_argument(
+        "--ack-timeout", type=float, default=10.0,
+        help="背压降级阈值: 连续阻塞这么久仍无任何 ack 则关闭背压并继续发布 (秒, 默认 10)。"
+             "防止无人应答时永久挂死。",
+    )
+    p_serve.add_argument(
+        "--time-mode", choices=("hw", "yaw", "auto"), default="auto",
+        help="R6.2 逐点时刻策略: hw=只用硬件时刻(缺则报错) / yaw=强制 yaw 外推 / "
+             "auto=有硬件时刻就用，没有就走 yaw 外推 (默认)。",
+    )
+    p_serve.add_argument(
+        "--n-scans", type=int, default=6,
+        help="雷达线数，yaw 外推用 (MID360 = 6)。layer >= n_scans 的点会被丢弃。",
+    )
+    p_serve.add_argument(
+        "--scan-rate", type=float, default=10.0,
+        help="扫描频率 Hz，yaw 外推用 (决定固定角速度 omega = 0.361 * scan_rate deg/ms)。",
+    )
+    p_serve.add_argument(
+        "--validate", action="store_true",
+        help="R11: 开跑前先做契约自检，有 FAIL 就不启动（避免等 SLAM 跑飞才发现）",
     )
     p_serve.add_argument(
         "--eof-topic", default=None,
@@ -161,6 +205,8 @@ def main() -> None:
         _cmd_topic(args.file, args.topic, args.no_definition)
     elif args.command == "decode":
         _cmd_decode(args)
+    elif args.command == "validate":
+        _cmd_validate(args)
     elif args.command == "serve":
         _cmd_serve(args)
 
@@ -412,8 +458,40 @@ def _cmd_decode(args) -> None:
         ctx.stop()
 
 
+def _cmd_validate(args) -> None:
+    """R11 契约自检：抽取前校验字段是否满足 SLAM 消费方要求。"""
+    from datatools.validate import summarize, validate_contract
+
+    results = validate_contract(
+        args.file,
+        time_mode=args.time_mode,
+        n_scans=args.n_scans,
+        scan_rate=args.scan_rate,
+        samples=args.samples,
+    )
+    ok = summarize(results)
+    sys.exit(0 if ok else 1)
+
+
 def _cmd_serve(args) -> None:
     """启动数据服务。"""
+
+    # R11：开跑前先做契约自检，有 FAIL 就不启动
+    if getattr(args, "validate", False):
+        from datatools.validate import summarize, validate_contract
+
+        print("  --validate：开跑前契约自检")
+        results = validate_contract(
+            args.file or (args.config and ""),
+            time_mode=getattr(args, "time_mode", "auto"),
+            n_scans=getattr(args, "n_scans", 6),
+            scan_rate=getattr(args, "scan_rate", 10.0),
+        )
+        if not summarize(results):
+            print("\n  serve 已中止（--validate 发现 FAIL）。"
+                  "加 --time-mode 或修数据源后重试；确认要忽略请用不带 --validate 的命令行。")
+            sys.exit(1)
+        print()
 
     # 若使用 --config，以 YAML 为基础，CLI 参数覆盖
     if args.config:
@@ -448,6 +526,11 @@ def _cmd_serve(args) -> None:
             backend=args.backend,
             playback_speed=args.speed,
             max_inflight=args.max_inflight,
+            ecal_max_inflight=getattr(args, "ecal_max_inflight", 0),
+            ack_timeout=getattr(args, "ack_timeout", 10.0),
+            time_mode=getattr(args, "time_mode", "auto"),
+            n_scans=getattr(args, "n_scans", 6),
+            scan_rate=getattr(args, "scan_rate", 10.0),
         )
         if args.eof_topic:
             from datatools.backend import frame_format as ff
@@ -464,7 +547,14 @@ def _cmd_serve(args) -> None:
     print(f"  Speed       : {ctx._config.playback_speed}x"
           + (" (full speed)" if ctx._config.playback_speed == 0 else ""))
     if args.max_inflight > 0:
-        print(f"  Backpressure: max_inflight={args.max_inflight} (zmq ack channel)")
+        print(f"  Backpressure: max_inflight={args.max_inflight} "
+              f"(zmq ack channel, timeout={args.ack_timeout}s)")
+    if getattr(args, "ecal_max_inflight", 0) > 0:
+        print(f"  Backpressure: ecal_max_inflight={args.ecal_max_inflight} "
+              f"(ack channel, timeout={args.ack_timeout}s)")
+    print(f"  Time mode   : {args.time_mode}"
+          + (f" (n_scans={args.n_scans}, scan_rate={args.scan_rate}Hz)"
+             if args.time_mode in ("yaw", "auto") else ""))
     if ctx._config.topic_filter:
         print(f"  Topic filter: {ctx._config.topic_filter}")
     print()

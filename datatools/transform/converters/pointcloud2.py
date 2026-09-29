@@ -11,8 +11,11 @@ from __future__ import annotations
 import struct
 from typing import Optional
 
+import numpy as np
+
 from datatools.transform.base import ConvertedMessage, TopicConverter
 from datatools.transform.cdr_parser import parse_cdr_pointcloud2
+from datatools.transform.time_extrap import TimeExtrapError, time_offsets_for_frame
 
 try:
     from datatools.proto.ros2_std.sensor_msgs.msg import PointCloud2_pb2
@@ -56,7 +59,46 @@ def _pack_point_blob(
 
 
 class PointCloud2Converter(TopicConverter):
-    """将 CDR 编码的 sensor_msgs/PointCloud2 转换为标准 PointCloud2 protobuf。"""
+    """将 CDR 编码的 sensor_msgs/PointCloud2 转换为标准 PointCloud2 protobuf。
+
+    R6.2 逐点时刻（2026-09-29 下沉到 converter 层）：
+
+        之前这块逻辑只在 e2e 脚本 ``run_slam_test_v2.py`` 里有一份**死代码**
+        ``extrap_yaw``（零调用点），而且单位写错了（归一化到 [0,1] 而不是秒）。
+        正式链路（``datatools serve`` / ``RosbagSource``）根本拿不到这个能力。
+        现在外推由 ``transform/time_extrap.py`` 提供，converter 按 ``time_mode``
+        决定用哪个：
+
+        ============  =====================================================
+        ``time_mode``  行为
+        ============  =====================================================
+        ``"hw"``       只认硬件时刻；源数据没有 time/t 字段 → 报错
+        ``"yaw"``      强制走 yaw 外推（即使源数据有硬件时刻）
+        ``"auto"``     有硬件时刻就用，没有则走 yaw 外推（**默认**）
+        ============  =====================================================
+
+        三种情况都**不静默返回全 0** —— 那会让去畸变拿到错误输入且不报错。
+
+    Args:
+        time_mode: 见上表
+        n_scans:   雷达线数（yaw 外推用，MID360 = 6）
+        scan_rate: 扫描频率 Hz（yaw 外推用，决定固定角速度 ω）
+    """
+
+    def __init__(
+        self,
+        time_mode: str = "auto",
+        n_scans: int = 6,
+        scan_rate: float = 10.0,
+    ):
+        if time_mode not in ("hw", "yaw", "auto"):
+            raise ValueError(
+                f"time_mode 必须是 hw/yaw/auto 之一，实际 {time_mode!r}")
+        self.time_mode = time_mode
+        self.n_scans = n_scans
+        self.scan_rate = scan_rate
+        # 实际使用的模式（供 --validate / 统计上报）
+        self.last_time_mode: Optional[str] = None
 
     def can_convert(self, schema_name: str) -> bool:
         return "PointCloud2" in schema_name
@@ -77,14 +119,59 @@ class PointCloud2Converter(TopicConverter):
 
         num_points = parsed["num_points"]
         has_intensity = len(parsed.get("intensity", [])) > 0
-        has_time = len(parsed.get("time_offset", [])) > 0
+        # R6.2：用解析器给的显式标志，不要用 len(time_offset) —— 后者在无 time
+        # 字段时也是长度 N 的全 0 列表，判不出"有没有字段"。
+        has_time = bool(parsed.get("has_time_field", False))
+
+        x = parsed["x"]
+        y = parsed["y"]
+        z = parsed["z"]
+        intensity = parsed.get("intensity", [])
+        time_offset = parsed.get("time_offset", [])
+        line = parsed.get("line")           # R6.2：无该字段时为 None
+
+        if self.time_mode == "hw" and not has_time:
+            raise TimeExtrapError(
+                f"topic={topic}：time_mode=hw 但该帧 PointCloud2 没有 time/t 字段，"
+                "无法给出逐点时刻。请改用 --time-mode yaw（yaw 外推）或 "
+                "--time-mode auto（有硬件时刻就用，没有就外推）。"
+                "不做静默返回全 0 —— 那会让去畸变拿到错误输入且不报错。"
+            )
+
+        need_extrap = (self.time_mode == "yaw") or (
+            self.time_mode == "auto" and not has_time)
+        if need_extrap:
+            xyzi = np.column_stack([
+                np.asarray(x, dtype=np.float32),
+                np.asarray(y, dtype=np.float32),
+                np.asarray(z, dtype=np.float32),
+                np.asarray(intensity, dtype=np.float32) if has_intensity
+                else np.zeros(num_points, dtype=np.float32),
+            ])
+            out, _keep, used = time_offsets_for_frame(
+                xyzi, line, has_hw_time=has_time,
+                time_mode=self.time_mode,
+                n_scans=self.n_scans, scan_rate=self.scan_rate,
+            )
+            self.last_time_mode = used
+            # 外推会丢点（越界 layer + 每条 line 的锚点），Blob 必须同步裁剪，
+            # 否则整帧逐点对齐会整体错位。
+            x = out[:, 0].tolist()
+            y = out[:, 1].tolist()
+            z = out[:, 2].tolist()
+            intensity = out[:, 3].tolist()
+            time_offset = out[:, 4].tolist()
+            has_time = True
+            has_intensity = True
+            num_points = out.shape[0]
+        else:
+            self.last_time_mode = "hw"
+
+        if num_points == 0:
+            return None
 
         # 二进制 blob: x,y,z[,intensity[,time]]
-        blob = _pack_point_blob(
-            parsed["x"], parsed["y"], parsed["z"],
-            parsed.get("intensity", []),
-            parsed.get("time_offset", []),
-        )
+        blob = _pack_point_blob(x, y, z, intensity, time_offset)
 
         # 构建 PointField 描述
         point_fields = []

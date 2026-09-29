@@ -9,10 +9,17 @@ datatools.backend.zmq_backend — ZMQ PUB/SUB 发布端。
            （schema_ver=0x01 数据帧 / 0x00 EOF 控制帧，见 backend/frame_format.py）
 
 背压（R5，可选）：config.zmq_max_inflight > 0 时额外 bind DEALER ack 通道
-（地址 = 数据端口 + 1，或 config.zmq_ack_bind_addr），协作型消费端每处理完
-一条消息回发 [8B BE seq]；在途未确认数超限时阻塞发布。消费端必须先订阅数据
-端口 +1 的 ack 通道并逐条回 ack，否则发布端会在 max_inflight 条后永久阻塞
-——非协作消费端请勿启用。
+（地址 = 数据端口 + 1，或 config.zmq_ack_bind_addr），协作型消费端 connect 后
+**先发一条 hello ack**，此后每处理完一条消息再回发 [8B BE seq]；在途未确认数
+超限时阻塞发布。
+
+消费端契约（改动点，2026-09-29）：
+  * 必须先发 hello ack。发布端在途数满后会停止发送数据帧，晚连上的消费端若
+    不发 hello，就永远没东西可 ack → 死锁。
+  * 连续 ack_timeout 秒收不到任何 ack 时，发布端会打印 ERROR 并降级关闭背压
+    （fail-open，退化为传输层 HWM 丢帧），不会永久挂死。
+
+实现在 backend/backpressure.py（eCAL 后端复用同一套，语义逐字一致）。
 """
 
 from __future__ import annotations
@@ -20,10 +27,9 @@ from __future__ import annotations
 from datatools.lpp_log import get_logger
 from typing import Dict, Optional
 
-import threading
-import time
 import zmq
 
+from datatools.backend.backpressure import AckBackpressure
 from datatools.backend.base import Backend, BackendConfig, ChannelId
 from datatools.backend import frame_format as ff
 
@@ -52,22 +58,27 @@ class ZmqBackend(Backend):
         self._counter: int = 0
         self._started = False
 
-        # R5 背压状态
-        self._max_inflight: int = getattr(config, "zmq_max_inflight", 0)
-        self._ack_bind_addr: str = getattr(config, "zmq_ack_bind_addr", "") or ""
-        self._ack_sock: Optional[zmq.Socket] = None
-        self._inflight: int = 0
-        self._publish_seq: int = 0
-        self._ack_seen: bool = False
-        self._ack_lock = threading.Lock()
+        # R5 背压（与 eCAL 共用同一套 ack 闸，见 backend/backpressure.py）
+        self._bp = AckBackpressure(
+            max_inflight=getattr(config, "zmq_max_inflight", 0),
+            ack_bind_addr=getattr(config, "zmq_ack_bind_addr", "") or "",
+            ack_timeout=getattr(config, "zmq_ack_timeout", 10.0),
+            owner="zmq",
+        )
 
     @property
     def name(self) -> str:
         return "zmq"
 
+    @property
+    def backpressure(self) -> AckBackpressure:
+        """R5 背压闸（测试/监控用）。"""
+        return self._bp
+
     def _ack_addr(self) -> str:
-        if self._ack_bind_addr:
-            return self._ack_bind_addr
+        explicit = getattr(self._config, "zmq_ack_bind_addr", "") or ""
+        if explicit:
+            return explicit
         # 默认：数据端口 + 1（tcp://*:5555 → tcp://*:5556）
         addr = self._config.zmq_bind_addr
         if addr.startswith("tcp://*:"):
@@ -95,54 +106,25 @@ class ZmqBackend(Backend):
         self._pub.bind(bind_addr)
         self._started = True
 
-        # R5: 背压 ack 通道（DEALER bind，消费端 connect）
-        if self._max_inflight > 0:
+        # R5: 背压 ack 通道（DEALER bind，消费端 connect 后先发 hello ack）
+        if self._bp.configured_max_inflight > 0:
             ack_addr = self._ack_addr()
             if not ack_addr:
-                _logger.warning(
-                    "[zmq] max_inflight=%d but cannot derive ack address from %s; "
-                    "backpressure disabled", self._max_inflight, self._config.zmq_bind_addr)
-                self._max_inflight = 0
+                self._bp.disable(
+                    f"max_inflight={self._bp.configured_max_inflight} 但无法从 "
+                    f"{self._config.zmq_bind_addr} 推导 ack 地址")
             else:
-                self._ack_sock = self._ctx.socket(zmq.DEALER)
-                self._ack_sock.bind(ack_addr)
-                self._ack_sock.setsockopt(zmq.RCVHWM, self._max_inflight)
-                _logger.info("[zmq] ack channel bound to %s (max_inflight=%d, "
-                             "consumers must send 8B BE seq after processing)",
-                             ack_addr, self._max_inflight)
-
-    def _drain_acks(self) -> None:
-        """收取全部 pending ack，更新在途计数。"""
-        if self._ack_sock is None:
-            return
-        while True:
-            try:
-                frame = self._ack_sock.recv(zmq.NOBLOCK)
-                seq = ff.parse_ack(frame)
-                if seq is None:
-                    continue
-                with self._ack_lock:
-                    if not self._ack_seen:
-                        # 首个 ack：慢加入期被 PUB 丢弃的帧永远不会被确认，
-                        # 以首个 ack 为基准把在途数归零，避免永久死锁。
-                        self._ack_seen = True
-                        self._inflight = 0
-                        _logger.info("[zmq] first ack received (seq=%d); "
-                                     "inflight reset to 0", seq)
-                    self._inflight = max(0, self._inflight - 1)
-            except zmq.Again:
-                break
-            except Exception as e:
-                _logger.debug("[zmq] ack recv error: %s", e)
-                break
+                self._bp._ack_bind_addr = ack_addr
+                self._bp.start(self._ctx)
 
     def stop(self) -> None:
         if self._pub is not None:
-            self._pub.close()
+            # linger=0：关闭时不等待未发出/未送达的帧。
+            # 默认 linger=-1 会在队列非空时**无限阻塞** —— 回放工具停机时不该被
+            # 一个已经不读的消费端卡死（这次就踩到过一次长时间挂起）。
+            self._pub.close(linger=0)
             self._pub = None
-        if self._ack_sock is not None:
-            self._ack_sock.close(linger=0)
-            self._ack_sock = None
+        self._bp.stop()
         if self._ctx is not None:
             self._ctx.term()
             self._ctx = None
@@ -165,23 +147,12 @@ class ZmqBackend(Backend):
             return
 
         # R5: 背压——在途未确认数超限时阻塞（阻塞而非丢弃：丢 IMU 会破坏去畸变）
-        if self._max_inflight > 0:
-            while True:
-                self._drain_acks()
-                with self._ack_lock:
-                    if self._inflight < self._max_inflight or not self._ack_seen:
-                        if self._ack_seen:
-                            self._inflight += 1
-                        break
-                time.sleep(0.005)
+        # 与 eCAL 后端共用 AckBackpressure，语义完全一致。
+        self._bp.acquire()
 
         # 多帧: [topic, 8B_ts + 1B_ver + payload]（R3 统一帧格式）
         frame1 = ff.pack_frame(payload, timestamp_ns)
         self._pub.send_multipart([topic.encode("utf-8"), frame1])
-
-        if self._max_inflight > 0:
-            with self._ack_lock:
-                self._publish_seq += 1
         # EOF 控制帧走 publish_eof()
 
     def publish_eof(self, timestamp_ns: int) -> None:

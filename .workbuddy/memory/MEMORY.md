@@ -1,5 +1,28 @@
 # data_tools 项目长期约定
 
+## 背压（R5）与逐点时刻（R6.2）的硬约定（2026-09-29 落地）
+
+1. **背压语义 = 阻塞发布端，不是丢弃**。两个后端（ZMQ / eCAL）共用
+   `datatools/backend/backpressure.py::AckBackpressure`，语义必须逐字一致，
+   否则 slam_common 要写两套消费逻辑。
+2. **消费端必须发 hello ack**：connect ack 通道后先发 `ff.pack_ack(0)` 再逐条回 ack。
+   原因：在途满后发布端会**停止发帧**，晚连上的消费端若不发 hello 就永远没东西可 ack
+   → 死锁。`ack_timeout`（默认 10s）兜底会 ERROR + fail-open，不永久挂死。
+3. **ack 是计数令牌不是序号确认**：R3 帧格式 `[8B ts][1B ver][payload]` 没地方塞 seq，
+   发布端按条数递减，不校验 seq 值。
+4. **eCAL 链路必须显式开背压**（`--ecal-max-inflight`）。实测 v6.1.1：发 3000 条只活
+   2 条，发布端 0.008s 跑完全不阻塞。Python 绑定**没有 QOS 接口**（publisher 只有
+   `send`/`destroy`），设 history depth 这条路在 Python 侧不存在。
+5. **R6.2 外推会丢点**（越界 layer + 每条 line 锚点），返回数组比输入短，
+   调用方必须用 `keep_mask` 同步裁剪其它列，否则整帧逐点对齐错位。
+   **`max(t_off)` 必须在 0.1 s 量级；落在 1.0 附近 = 又写成归一化值（历史错误形态）。**
+6. **不要静默返回全 0 时刻**：缺 line/ring、或 `time_mode=hw` 缺 time 字段 →
+   抛 `TimeExtrapError`。静默全 0 会让 SLAM 拿到"所有点同一时刻"的输入，不报错、极难定位。
+7. **判断"有没有 time 字段"要用 `parsed["has_time_field"]`**，不要用
+   `len(time_offset) > 0` —— 解析器无字段时也返回长度 N 的全 0 列表，判据恒为真。
+8. **配置必须在建后端之前写进 `backend_config`**：后端 `__init__` 就把 `max_inflight`
+   读进 AckBackpressure 了，构造后赋值无效（这个 bug 让 `--max-inflight` 一直是死参数）。
+
 ## 跨平台与 eCAL（硬性，务必遵守）
 
 开发主战场是 **Windows**，但项目定位 Ubuntu/macOS 优先。跨平台时：
@@ -61,6 +84,21 @@
 - **查并发问题以文件为准**：终端输出是多个 `<<`，跨线程不保证整行原子（屏幕上会看到
   两行粘在一起）；`FileSink::write()` 内部加锁，文件里每行完整。
 - Python 侧 `install()` 会 `close()` 掉旧 handler（否则 FileHandler 泄漏句柄撞 ulimit -n）。
+
+## 环境事实（本机 Windows，2026-09-29）
+- **跑测试/CLI 用 `C:\Python314\python.exe`**（zmq 27.2.0 / numpy / pytest 9.0.3 /
+  psutil / mcap_ros2 齐全）。默认 `python` 是裸 3.13，什么都装了没有。
+- 本机**装了 eCAL v6.1.1**（`%APPDATA%\Python\Python314\site-packages\ecal`）。
+  之前判断"装不上"是 PyPI 不可达导致的误判 —— 真实 eCAL 测试已写进
+  `datatools/tests/test_backpressure.py`（`test_ecal_real_*`）。
+- eCAL v6 的 `initialize(unit_name)` 签名与 v5 `initialize(argv, name)` 不同；
+  `mon_initialize/mon_finalize` 在 v6 是 no-op。`ecal_backend.py` 已做版本探测。
+- `datatools/tests/` 里 7 个 error 是**既有**的：test_converters.py / test_ros1_parser.py
+  是脚本式测试（依赖 `check` fixture），从来不是 pytest 原生。不是回归。
+- bash 里有 `timeout` 命令，定位挂死很好用：`timeout 90 python -m pytest <用例>`。
+- 资料库（workbuddy.cn/space/d/...）网页有登录墙，**不要用 WebFetch**；
+  用 library skill：`space_api.py space.workspace.node-info --node-id <id>` 确认 kind，
+  再 `doc/get_doc_reviews.py --page-id <id>` 取正文。
 
 ## 环境事实（本机 macOS）
 - xmake 在 `/Users/wenbow/.local/bin/xmake`（v3.0.9），**不在 PATH**。

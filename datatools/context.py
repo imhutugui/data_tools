@@ -48,8 +48,16 @@ class Config:
     # 回放
     playback_speed: float = 1.0         # 0 = 全速（不 sleep）
 
-    # R5 背压（仅 ZMQ）：>0 时启用 ack 通道，在途未确认消息超限即阻塞发布
+    # R5 背压：>0 时启用 ack 通道，在途未确认消息超限即阻塞发布。
+    # ZMQ 后端用 max_inflight / eCAL 后端用 ecal_max_inflight（语义完全一致）。
     max_inflight: int = 0
+    ecal_max_inflight: int = 0
+    ack_timeout: float = 10.0           # 连续阻塞这么久仍无 ack → 降级关闭背压
+
+    # R6.2 逐点时刻：hw=只用硬件时刻 / yaw=强制 yaw 外推 / auto=有则用、无则外推
+    time_mode: str = "auto"
+    n_scans: int = 6                    # 雷达线数（yaw 外推，MID360=6）
+    scan_rate: float = 10.0             # 扫描频率 Hz（yaw 外推）
 
 
 @dataclass
@@ -159,18 +167,31 @@ class Context:
         else:  # auto
             self._source = RosbagSource(self._config.source_path)
 
-        # 2. 转换器
+        # 2. 转换器（R6.2：time_mode 下沉到 converter 层，正式链路也能拿到外推）
         self._registry = ConverterRegistry()
-        self._registry.register_standard_types()
+        self._registry.register_standard_types(
+            time_mode=self._config.time_mode,
+            n_scans=self._config.n_scans,
+            scan_rate=self._config.scan_rate,
+        )
 
         # 3. 后端 (支持多后端；把 CLI/YAML 的 backend_config 作为模板传入，
         # 否则 --bind/--ws-port 等参数会被默认值静默覆盖)
+        #
+        # ⚠️ R5 背压参数必须在建后端**之前**写进 backend_config：后端在 __init__
+        # 里就把 max_inflight 读进 AckBackpressure 了，建完之后再改
+        # backend._config.zmq_max_inflight 是无效的（这里曾经就是这么写的，
+        # 结果 --max-inflight 一直是死参数，CLI 却照样打印 "Backpressure: ..."）。
+        bc = self._config.backend_config
+        if self._config.max_inflight > 0:
+            bc.zmq_max_inflight = self._config.max_inflight
+            bc.zmq_ack_timeout = self._config.ack_timeout
+        if self._config.ecal_max_inflight > 0:
+            bc.ecal_max_inflight = self._config.ecal_max_inflight
+            bc.ecal_ack_timeout = self._config.ack_timeout
+
         self._backends = BackendFactory.create_from_strings(
-            self._config.backend, base_config=self._config.backend_config)
-        # R5: 背压配置透传给 ZMQ 后端
-        for b in self._backends:
-            if b.name == "zmq" and self._config.max_inflight > 0:
-                b._config.zmq_max_inflight = self._config.max_inflight
+            self._config.backend, base_config=bc)
 
     # ------------------------------------------------------------------
     # 公共 API

@@ -96,45 +96,31 @@ def _prime_dll_dirs() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 时间外推（R6：无逐点时刻时按 layer 的 yaw 线性外推，与 bag_extract --time-mode
-# yaw 同逻辑）。Livox CustomMsg 自带 offset_time；普通 PointCloud2 的 time field
-# 有就用，没有才走外推。
+# 时间外推（R6.2）
+#
+# 这里**不再自己实现**。原先的 extrap_yaw() 是死代码（零调用点），而且单位是错的：
+# 它按 yaw 极差归一化到 [0, 1]，而 slam_common 的 lidar.bin 第 5 列要的是**秒**
+# ——0.1 s 的扫描会被当成 1 s，去畸变尺度错 10 倍，轨迹必崩。
+#
+# 现在外推下沉到 converter 层（datatools/transform/time_extrap.py，
+# 与 slam_common/tools/bag_extract.py::yaw_time_offsets 逐行对齐），本脚本
+# 只通过 registry.register_standard_types(time_mode=...) 消费，不再自己算。
 # ---------------------------------------------------------------------------
-
-def extrap_yaw(arr, frame_stamp, cols):
-    """按 line(layer) 分组的 yaw 线性外推逐点时刻（秒偏移）。
-
-    与 slam_common/tools/bag_extract.py:_extrap_yaw 同逻辑：
-    每个 layer 内按点的水平角 yaw 单调外推 [0, scan_time]。
-    """
-    import numpy as np
-    n = len(arr["x"])
-    t_off = np.zeros(n, dtype=np.float64)
-    if "line" not in cols:
-        return t_off
-    x, y = arr["x"], arr["y"]
-    lines = arr["line"].astype(np.int32)
-    for ln in np.unique(lines):
-        m = lines == ln
-        yaw = np.arctan2(y[m], x[m])
-        # 展开 2π 跳变，使 yaw 单调
-        for i in range(1, len(yaw)):
-            while yaw[i] - yaw[i - 1] > math.pi:
-                yaw[i] -= 2 * math.pi
-            while yaw[i] - yaw[i - 1] < -math.pi:
-                yaw[i] += 2 * math.pi
-        span = yaw[-1] - yaw[0]
-        if span > 1e-6:
-            t_off[m] = (yaw - yaw[0]) / span
-    return t_off
 
 
 # ---------------------------------------------------------------------------
 # 抽取：MCAP → 离线目录（bag_extract 同款格式）
 # ---------------------------------------------------------------------------
 
-def extract_offline_dir(mcap_path: str, out_dir: str, max_frames: int = -1) -> dict:
+def extract_offline_dir(mcap_path: str, out_dir: str, max_frames: int = -1,
+                        time_mode: str = "auto",
+                        n_scans: int = 6, scan_rate: float = 10.0) -> dict:
     """datatools 转换链路抽出离线目录。
+
+    Args:
+        time_mode: R6.2 逐点时刻策略，透传给 converter 层
+                   （hw / yaw / auto）。外推由 converter 完成，本脚本只消费
+                   结果——第 5 列 t_off 单位恒为**秒**。
 
     Returns:
         {"lidar_frames", "imu_rows", "time_mode"} 等统计。
@@ -144,7 +130,12 @@ def extract_offline_dir(mcap_path: str, out_dir: str, max_frames: int = -1) -> d
     from datatools.proto.ros2_std.sensor_msgs.msg import PointCloud2_pb2, Imu_pb2
 
     registry = ConverterRegistry()
-    registry.register_standard_types()
+    registry.register_standard_types(
+        time_mode=time_mode, n_scans=n_scans, scan_rate=scan_rate)
+    # 拿到 PointCloud2 converter 的引用，用于回读它实际用了哪种时刻策略
+    from datatools.transform.converters.pointcloud2 import PointCloud2Converter
+    pcl_conv = next((c for c in registry._converters
+                     if isinstance(c, PointCloud2Converter)), None)
 
     os.makedirs(out_dir, exist_ok=True)
     lidar_bin = open(os.path.join(out_dir, "lidar.bin"), "wb")
@@ -201,18 +192,24 @@ def extract_offline_dir(mcap_path: str, out_dir: str, max_frames: int = -1) -> d
             off = {nm: f.offset for nm, f in zip(names, pcl.fields)}
             has_i = "intensity" in off
             has_t = "time" in off or "t" in off
-            if not has_t:
-                time_mode_used = "yaw"
-
             t_name = "time" if "time" in off else ("t" if "t" in off else None)
+
+            # R6.2：外推已由 converter 层完成，这里只取结果。
+            # converter 会保证"要么有 t 列、要么直接报错"，不会静默给全 0。
+            if not (has_t and t_name):
+                raise RuntimeError(
+                    f"第 {frame_id} 帧的 PointCloud2 没有 time 列 —— "
+                    "converter 层未能产出逐点时刻，宁可报错也不要写全 0 "
+                    "（全 0 会让去畸变拿到错误输入且不报错）。"
+                    f"当前 time_mode={time_mode}。")
 
             pts = []
             for i in range(n):
                 base = i * step
                 x, y, z = struct.unpack_from("<fff", blob, base)
                 inten = struct.unpack_from("<f", blob, base + off["intensity"])[0] if has_i else 0.0
-                # R6: 逐点时刻保真（hw 模式）；NaN/inf 原样保留
-                t_off = struct.unpack_from("<f", blob, base + off[t_name])[0] if (has_t and t_name) else 0.0
+                # R6: 逐点时刻保真（单位：秒）；NaN/inf 原样保留
+                t_off = struct.unpack_from("<f", blob, base + off[t_name])[0]
                 pts.append((x, y, z, inten, t_off))
 
             frame_stamp = pcl.header.stamp.sec + pcl.header.stamp.nanosec * 1e-9
@@ -227,6 +224,8 @@ def extract_offline_dir(mcap_path: str, out_dir: str, max_frames: int = -1) -> d
         imu_csv.close()
         idx_csv.close()
 
+    # 实际用到的时刻策略以 converter 的回读为准（auto 模式下它会自己决定 hw / yaw）
+    time_mode_used = getattr(pcl_conv, "last_time_mode", None) or time_mode
     stats.update({"lidar_frames": frame_id, "imu_rows": imu_rows,
                   "time_mode": time_mode_used})
     # meta.json 仅信息用（slam_runner 不读）
@@ -266,6 +265,13 @@ def main() -> None:
     ap.add_argument("--keep", action="store_true", help="保留中间目录")
     ap.add_argument("--skip-slam", action="store_true",
                     help="只跑抽取，不调 slam_runner（校验目录格式）")
+    ap.add_argument("--time-mode", choices=("hw", "yaw", "auto"), default="auto",
+                    help="R6.2 逐点时刻: hw=只用硬件时刻 / yaw=强制 yaw 外推 / "
+                         "auto=有则用、无则外推（默认）。外推由 converter 层实现。")
+    ap.add_argument("--n-scans", type=int, default=6,
+                    help="雷达线数，yaw 外推用（MID360 = 6）")
+    ap.add_argument("--scan-rate", type=float, default=10.0,
+                    help="扫描频率 Hz，yaw 外推用（默认 10）")
     args = ap.parse_args()
 
     max_frames = args.frames
@@ -290,7 +296,9 @@ def main() -> None:
     # Phase 1: 抽取
     print("\nPHASE 1: datatools 抽取离线目录")
     t0 = time.time()
-    stats = extract_offline_dir(args.mcap, out_dir, max_frames)
+    stats = extract_offline_dir(args.mcap, out_dir, max_frames,
+                                time_mode=args.time_mode,
+                                n_scans=args.n_scans, scan_rate=args.scan_rate)
     dt = time.time() - t0
     print(f"  LiDAR frames : {stats['lidar_frames']} ({dt:.1f}s)")
     print(f"  IMU rows     : {stats['imu_rows']}")
