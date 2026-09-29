@@ -29,6 +29,9 @@
 
 namespace datatools {
 
+class AckClient;  // 前置声明（ack_client.hpp 需要 DATATOOLS_CPP_HAS_ZMQ，
+                  // 而本头不加该守卫，所以不直接 include）
+
 // ------------------------------------------------------------------
 // MessageConsumer
 // ------------------------------------------------------------------
@@ -37,8 +40,13 @@ class DATATOOLS_CPP_API MessageConsumer {
 public:
     /// @param endpoint  ZMQ SUB connect 地址，如 "tcp://localhost:5555" 或 "ipc:///tmp/datatools_pub.ipc"
     /// @param hwm       socket high-water mark（消息缓冲），默认 10000
+    /// @param ack_enabled  R5 背压：是否 connect 发布端 ack 通道并逐条回执。
+    ///                  默认开 —— 发布端一旦用 --max-inflight 启动就会阻塞等 ack，
+    ///                  不回的失败形态是"看起来配了背压、其实发布端超时后已 fail-open"。
+    ///                  显式关掉只应在"确认发布端没开背压"时使用。
     explicit MessageConsumer(std::string endpoint = "tcp://localhost:5555",
-                            int hwm = 10000);
+                            int hwm = 10000,
+                            bool ack_enabled = true);
 
     ~MessageConsumer();
 
@@ -51,11 +59,13 @@ public:
     /// 设置消息回调。run() 之前调用。
     void on_message(MessageCallback cb);
 
-    /// 启动消费线程（非阻塞）。消息到达时触发 on_message。
+    /// 建立 SUB socket、完成订阅并装配 ack 客户端（非阻塞）。
+    /// **不会**接收任何消息 —— 收包由 run() 负责。
     void start();
 
-    /// 阻塞运行，直到 stop() 被调用。
-    /// 如果在独立线程中调用 start()，可以直接 stop()。
+    /// 阻塞接收循环：poll 等待 → 分发 on_message → 数据帧回 ack（EOF 不回）。
+    /// 直到 stop() 被调用才返回。要让 start() 之后消息真正流动，必须调用它；
+    /// 通常在独立线程里跑，主线程干别的，再从别处 stop()。
     void run();
 
     /// 请求停止（线程安全）。run() 阻塞时会在下次消息检查后退出。
@@ -63,6 +73,11 @@ public:
 
     /// 是否已连接并运行中。
     bool is_running() const;
+
+    /// R5 背压 ack 客户端（start() 时装配）。未启用时为 nullptr。
+    /// 访问者需要自行 #include <datatools_cpp/ack_client.hpp>（本头不带它，
+    /// 因为该头对非 zmq 构建是 #error）。
+    AckClient* ack_client() const;
 
 private:
     struct Impl;

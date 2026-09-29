@@ -3,6 +3,11 @@
 #include <datatools_cpp/ecal_consumer.hpp>
 #include <datatools_cpp/ecal_runtime.hpp>
 #include <datatools_cpp/proto_utils.hpp>
+// R5 背压消费端 ack：eCAL 数据通道之外的独立 ZMQ 通道（对齐 Python
+// subscriber/ack_client.py）。非 zmq 构建下没有这条通道，直接编译期挡住。
+#ifdef DATATOOLS_CPP_HAS_ZMQ
+#include <datatools_cpp/ack_client.hpp>
+#endif
 
 #include <ecal/ecal.h>
 
@@ -23,6 +28,11 @@ struct EcalConsumer::Impl {
 
     std::vector<std::string> topics;
     MessageCallback callback;
+
+    bool ack_enabled = true;
+#ifdef DATATOOLS_CPP_HAS_ZMQ
+    std::unique_ptr<AckClient> ack;
+#endif
 
     mutable std::mutex mutex;  // 保护 callback
     std::vector<std::unique_ptr<eCAL::CSubscriber>> subscribers;
@@ -71,11 +81,21 @@ struct EcalConsumer::Impl {
         if (cb) {
             cb(msg);
         }
+
+#ifdef DATATOOLS_CPP_HAS_ZMQ
+        // R5：数据帧"处理完"（回调返回）后回一条 ack。
+        // EOF 控制帧不回 —— 发布端 publish_eof() 不经过 acquire()。
+        if (ack && msg.topic != EOF_TOPIC) {
+            ack->ack();
+        }
+#endif
     }
 };
 
-EcalConsumer::EcalConsumer(std::string process_name) : _impl(new Impl()) {
+EcalConsumer::EcalConsumer(std::string process_name, bool ack_enabled)
+    : _impl(new Impl()) {
     _impl->process_name = std::move(process_name);
+    _impl->ack_enabled = ack_enabled;
 }
 
 EcalConsumer::~EcalConsumer() {
@@ -114,6 +134,15 @@ void EcalConsumer::start() {
         _impl->subscribers.push_back(std::move(sub));
     }
 
+#ifdef DATATOOLS_CPP_HAS_ZMQ
+    // R5：eCAL 没有「数据端口 +1」可推导，ack 通道用发布端默认地址
+    // （Python backpressure.py::DEFAULT_ACK_ADDR = tcp://*:5556）。
+    if (_impl->ack_enabled) {
+        _impl->ack = std::make_unique<AckClient>("", true);
+        _impl->ack->start();
+    }
+#endif
+
     _impl->running = true;
 }
 
@@ -124,6 +153,14 @@ void EcalConsumer::run() {
 }
 
 void EcalConsumer::stop() {
+    // ack 拆除放在 running 判断之前：start() 中途抛异常时 running 仍为 false，
+    // 若放在后面会漏掉清理（ACK context/socket 泄漏）。
+#ifdef DATATOOLS_CPP_HAS_ZMQ
+    if (_impl->ack) {
+        _impl->ack->stop();
+        _impl->ack.reset();
+    }
+#endif
     if (!_impl->running) {
         return;
     }
@@ -138,6 +175,14 @@ bool EcalConsumer::is_running() const {
 
 size_t EcalConsumer::received_count() const {
     return _impl->received.load(std::memory_order_relaxed);
+}
+
+AckClient* EcalConsumer::ack_client() const {
+#ifdef DATATOOLS_CPP_HAS_ZMQ
+    return _impl->ack.get();
+#else
+    return nullptr;
+#endif
 }
 
 }  // namespace datatools

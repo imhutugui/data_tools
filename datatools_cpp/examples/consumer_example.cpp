@@ -36,10 +36,14 @@ int main(int argc, char* argv[]) {
     consumer.start();
     LOGF(I, "Waiting for messages on %s ... (Ctrl+C to stop)", endpoint.c_str());
 
+    // run() 是阻塞接收循环，start() 不会替你跑它 —— 放独立线程，主线程等信号。
+    std::thread runner([&] { consumer.run(); });
+
     while (!g_stop.load())
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     consumer.stop();
+    runner.join();
     LOGF(I, "\nReceived %d messages total.", count.load());
     return 0;
 }

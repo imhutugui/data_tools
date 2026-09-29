@@ -34,6 +34,12 @@ class SubConfig:
     # --- WebSocket ---
     ws_url: str = "ws://localhost:8765"
     ws_raw_prefix: bool = False  # True = 1B-type 前缀流模式（run_slam_test_v2），False = 标准 Foxglove WS
+    # --- R5 背压（消费端 ack，ZMQ/eCAL 有效；WS 走 TCP 自带背压，忽略本项）---
+    # 发布端开 --max-inflight / --ecal-max-inflight 后会阻塞等 ack；本端必须
+    # connect ack 通道并逐条回执，否则发布端撑到 ack_timeout 会 fail-open 关闭
+    # 背压（**看起来配了、其实没生效**）。协议见 backend/backpressure.py 模块文档。
+    ack_enabled: bool = True          # False = 明确不参与背压
+    ack_addr: str = ""                # 留空 = 自动推导（数据端口 +1 / eCAL 默认 5556）
 
 
 class SubBackend(ABC):

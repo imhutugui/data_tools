@@ -3,11 +3,15 @@ datatools.subscriber — 订阅端（与 Backend 发布端对称）。
 
 提供 SubBackend 抽象 + ZMQ 订阅实现，
 供 Node.create_subscription() 使用。
+
+另提供 R5 背压的消费端 ack 客户端（AckClient），ZMQ/eCAL 两个订阅后端在
+start() 时自动装配；协议见 backend/backpressure.py 模块文档。
 """
 
 from __future__ import annotations
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
+from datatools.subscriber.ack_client import AckClient, derive_ack_connect_addr
 from datatools.platform_compat import require_platform
 
 
@@ -32,4 +36,11 @@ def create_sub_backend(config: SubConfig) -> SubBackend:
         raise ValueError(f"Unknown subscriber backend: {config.name}")
 
 
-__all__ = ["SubBackend", "SubConfig", "SubscriptionHandle", "create_sub_backend"]
+__all__ = [
+    "SubBackend",
+    "SubConfig",
+    "SubscriptionHandle",
+    "create_sub_backend",
+    "AckClient",
+    "derive_ack_connect_addr",
+]

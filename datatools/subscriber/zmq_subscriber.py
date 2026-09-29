@@ -21,6 +21,7 @@ from typing import Callable, Dict, List, Optional
 import zmq
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
+from datatools.subscriber.ack_client import AckClient, make_ack_client
 from datatools.backend import frame_format as ff
 
 _logger = get_logger(__name__)
@@ -41,10 +42,17 @@ class ZmqSubBackend(SubBackend):
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._lock = threading.Lock()
+        # R5 背压消费端（见 subscriber/ack_client.py）
+        self._ack: Optional[AckClient] = None
 
     @property
     def name(self) -> str:
         return "zmq"
+
+    @property
+    def ack_client(self) -> Optional[AckClient]:
+        """R5 背压 ack 客户端（测试/监控用；未启用时为 None）。"""
+        return self._ack
 
     def start(self) -> None:
         if self._started:
@@ -63,6 +71,13 @@ class ZmqSubBackend(SubBackend):
         # 默认订阅所有 topic（空字符串 = 通配）
         self._sub.setsockopt_string(zmq.SUBSCRIBE, "")
 
+        # R5：connect ack 通道并发 hello ack（与发布端 AckBackpressure 配对）。
+        # 必须在收到数据之前完成 —— 发布端可能已经在阻塞等首个 ack 解锁慢加入。
+        self._ack = make_ack_client(self._config, data_connect_addr=connect_addr,
+                                    owner="zmq-sub", ctx=self._ctx)
+        if self._ack is not None:
+            self._ack.start()
+
         self._poller = zmq.Poller()
         self._poller.register(self._sub, zmq.POLLIN)
         self._started = True
@@ -73,6 +88,9 @@ class ZmqSubBackend(SubBackend):
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if self._ack is not None:
+            self._ack.stop()
+            self._ack = None
         if self._sub is not None:
             self._sub.close()
             self._sub = None
@@ -164,6 +182,11 @@ class ZmqSubBackend(SubBackend):
                     cb(topic, payload)
             except Exception as e:
                 _logger.warning("[zmq-sub] Callback error on %s: %s", topic, e)
+        # R5：数据帧"处理完"（分发回调跑完）后回一条 ack。
+        # EOF 控制帧不回 —— 发布端 publish_eof() 不经过 acquire()，
+        # 多回一条会让在途计数多减 1。
+        if topic != ff.EOF_TOPIC and self._ack is not None:
+            self._ack.ack()
 
     def is_healthy(self) -> bool:
         return self._started and self._sub is not None

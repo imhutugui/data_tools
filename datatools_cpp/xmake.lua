@@ -419,6 +419,10 @@ target("datatools_cpp")
     -- ----------------------------------------------------------------
     if has_config("zmq") then
         add_files("src/message_consumer.cpp", "src/message_publisher.cpp")
+        -- R5 背压消费端 ack 客户端（与 Python subscriber/ack_client.py 同协议）。
+        -- 归 zmq 块：它本质是一条独立的 ZMQ DEALER 通道，与数据走不走 eCAL 无关
+        -- （Python 侧 ecal_backend 同样是"eCAL 数据 + ZMQ ack"的组合）。
+        add_files("src/ack_client.cpp")
         -- public: proto_utils.hpp 在 DATATOOLS_CPP_HAS_ZMQ 下会 #include <zmq.hpp>，
         -- 而该宏是公开传播的，所以 zmq/cppzmq 的头文件路径也必须公开，
         -- 否则下游 target（如只测 WS 的 test_ws_subscriber）会 C1083 找不到 zmq.hpp。
@@ -588,6 +592,12 @@ end
 
 if has_config("tests") and has_config("ws") then
     datatools_add_target("datatools_cpp_ws_subscriber_test", "binary", "tests/test_ws_subscriber.cpp")
+end
+
+-- R5 背压·消费端 ack 客户端自检（协议对拍 + 非阻塞 + EOF 不回）。
+-- 只在 zmq 配置下注册：AckClient 头文件对非 zmq 构建直接 #error。
+if has_config("tests") and has_config("zmq") then
+    datatools_add_target("datatools_cpp_ack_test", "binary", "tests/test_ack_client.cpp")
 end
 
 -- ============================================================================

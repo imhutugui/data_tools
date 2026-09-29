@@ -42,10 +42,18 @@
 
 namespace datatools {
 
+class AckClient;  // 前置声明（ack_client.hpp 需要 DATATOOLS_CPP_HAS_ZMQ）
+
 class DATATOOLS_CPP_API EcalConsumer {
 public:
     /// @param process_name  eCAL 进程名（进程级，仅在首次初始化时生效）
-    explicit EcalConsumer(std::string process_name = "datatools_sub");
+    /// @param ack_enabled   R5 背压：是否 connect 发布端 ack 通道并逐条回执。
+    ///                      **eCAL 这条链路尤其需要** —— eCAL 的 Python/C++ QOS
+    ///                      都表达不了"在途超限就阻塞发布端"，实际默认行为是
+    ///                      慢消费端下大量丢帧（实测 3000 条只活 2 条），
+    ///                      只有外挂 ack 通道能拿到与 ZMQ 一致的语义。
+    explicit EcalConsumer(std::string process_name = "datatools_sub",
+                          bool ack_enabled = true);
     ~EcalConsumer();
 
     EcalConsumer(const EcalConsumer&) = delete;
@@ -71,6 +79,10 @@ public:
 
     /// 已收到的消息数（已通过前缀校验）。
     size_t received_count() const;
+
+    /// R5 背压 ack 客户端（start() 时装配）。未启用/未构建 ZMQ 时为 nullptr。
+    /// 访问者需自行 #include <datatools_cpp/ack_client.hpp>。
+    AckClient* ack_client() const;
 
 private:
     struct Impl;

@@ -32,6 +32,7 @@ import threading
 from typing import Callable, Dict, List, Optional
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
+from datatools.subscriber.ack_client import AckClient, make_ack_client
 from datatools.backend import frame_format as ff
 from datatools.platform_compat import describe_platform, require_platform
 
@@ -81,10 +82,18 @@ class EcalSubBackend(SubBackend):
         self._started = False
         self._running = False
         self._lock = threading.Lock()
+        # R5 背压消费端。eCAL 没有 QOS/history depth 旋钮（v6.1.1 binding 只有
+        # send/destroy），**背压完全靠这条外挂 ack 通道**，没有它就是在丢帧。
+        self._ack: Optional[AckClient] = None
 
     @property
     def name(self) -> str:
         return "ecal"
+
+    @property
+    def ack_client(self) -> Optional[AckClient]:
+        """R5 背压 ack 客户端（测试/监控用；未启用时为 None）。"""
+        return self._ack
 
     def start(self) -> None:
         if self._started:
@@ -108,6 +117,14 @@ class EcalSubBackend(SubBackend):
             ecal.mon_initialize()
         except Exception:
             pass
+        # R5：eCAL 链路的 ack 通道在数据通道（eCAL）之外，走独立 ZMQ DEALER。
+        # 发布端地址 = ecal_ack_bind_addr（默认 tcp://*:5556），见
+        # backend/backpressure.py::DEFAULT_ACK_ADDR 与 ecal_backend._start_backpressure。
+        # data_connect_addr 传空：eCAL 没有可推导的"数据端口 +1"。
+        self._ack = make_ack_client(self._config, data_connect_addr="", owner="ecal-sub")
+        if self._ack is not None:
+            self._ack.start()
+
         self._started = True
         self._running = True
         _logger.info(
@@ -118,6 +135,9 @@ class EcalSubBackend(SubBackend):
 
     def stop(self) -> None:
         self._running = False
+        if self._ack is not None:
+            self._ack.stop()
+            self._ack = None
         for sub in self._subs.values():
             try:
                 sub.destroy()
@@ -201,6 +221,9 @@ class EcalSubBackend(SubBackend):
                     cb(topic, payload)
             except Exception as e:
                 _logger.warning("[ecal-sub] Callback error on %s: %s", topic, e)
+        # R5：数据帧处理完后回 ack；EOF 控制帧不回（发布端 publish_eof 不 acquire）
+        if topic != ff.EOF_TOPIC and self._ack is not None:
+            self._ack.ack()
 
     def is_healthy(self) -> bool:
         return self._started and self._ecal is not None
