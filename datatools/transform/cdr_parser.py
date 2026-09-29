@@ -119,6 +119,109 @@ def parse_ros1_imu(data: bytes) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _ros1_header(data: bytes, off: int) -> tuple:
+    """ROS1 std_msgs/Header: uint32 seq + uint32 secs + uint32 nsecs + string frame_id。"""
+    _seq, secs, nsecs = struct.unpack_from("<III", data, off)
+    off += 12
+    flen = struct.unpack_from("<I", data, off)[0]
+    off += 4
+    if off + flen > len(data):
+        raise ValueError("frame_id 越界")
+    frame_id = data[off:off + flen].decode("utf-8", "replace")
+    off += flen
+    return secs * 1_000_000_000 + nsecs, frame_id, off
+
+
+def parse_ros1_laser_scan(data: bytes) -> Optional[Dict[str, Any]]:
+    """
+    解析 ROS1 sensor_msgs/LaserScan 的序列化字节（ros1msg，紧凑、无对齐）。
+
+    Layout:
+      Header
+      float32 angle_min, angle_max, angle_increment
+      float32 time_increment, scan_time, range_min, range_max
+      float32[] ranges
+      float32[] intensities
+    """
+    try:
+        timestamp_ns, frame_id, off = _ros1_header(data, 0)
+        (angle_min, angle_max, angle_increment, time_increment, scan_time,
+         range_min, range_max) = struct.unpack_from("<7f", data, off)
+        off += 28
+
+        nr = struct.unpack_from("<I", data, off)[0]
+        off += 4
+        ranges = list(struct.unpack_from(f"<{nr}f", data, off)) if nr else []
+        off += 4 * nr
+
+        ni = struct.unpack_from("<I", data, off)[0]
+        off += 4
+        intensities = list(struct.unpack_from(f"<{ni}f", data, off)) if ni else []
+
+        return {
+            "timestamp": timestamp_ns * 1e-9,
+            "timestamp_ns": timestamp_ns,
+            "frame_id": frame_id,
+            "angle_min": angle_min,
+            "angle_max": angle_max,
+            "angle_increment": angle_increment,
+            "time_increment": time_increment,
+            "scan_time": scan_time,
+            "range_min": range_min,
+            "range_max": range_max,
+            "ranges": ranges,
+            "intensities": intensities,
+        }
+    except Exception:
+        return None
+
+
+def parse_ros1_odometry(data: bytes) -> Optional[Dict[str, Any]]:
+    """
+    解析 ROS1 nav_msgs/Odometry 的序列化字节。
+
+    Layout:
+      Header
+      string child_frame_id
+      pose.pose: position(3 x f64) + orientation(4 x f64)
+      pose.covariance: 9 x f64
+      twist.twist: linear(3 x f64) + angular(3 x f64)
+      twist.covariance: 9 x f64
+    """
+    try:
+        timestamp_ns, frame_id, off = _ros1_header(data, 0)
+
+        clen = struct.unpack_from("<I", data, off)[0]
+        off += 4
+        if off + clen > len(data):
+            return None
+        child_frame_id = data[off:off + clen].decode("utf-8", "replace")
+        off += clen
+
+        px, py, pz = struct.unpack_from("<3d", data, off); off += 24
+        qx, qy, qz, qw = struct.unpack_from("<4d", data, off); off += 32
+        cov = list(struct.unpack_from("<9d", data, off)); off += 72
+
+        vx, vy, vz = struct.unpack_from("<3d", data, off); off += 24
+        wx, wy, wz = struct.unpack_from("<3d", data, off); off += 24
+        cov_t = list(struct.unpack_from("<9d", data, off))
+
+        return {
+            "timestamp": timestamp_ns * 1e-9,
+            "timestamp_ns": timestamp_ns,
+            "frame_id": frame_id,
+            "child_frame_id": child_frame_id,
+            "position": [px, py, pz],
+            "orientation": [qx, qy, qz, qw],
+            "pose_covariance": cov,
+            "linear_velocity": [vx, vy, vz],
+            "angular_velocity": [wx, wy, wz],
+            "twist_covariance": cov_t,
+        }
+    except Exception:
+        return None
+
+
 def parse_cdr_pointcloud2(data: bytes) -> Optional[Dict[str, Any]]:
     """
     解析 ROS2 sensor_msgs/PointCloud2 的 CDR 字节。
@@ -298,6 +401,7 @@ def parse_cdr_odometry(data: bytes) -> Optional[Dict[str, Any]]:
 
         return {
             "timestamp": timestamp,
+            "timestamp_ns": sec * 1_000_000_000 + nanosec,
             "child_frame_id": child_frame_id,
             "position": [px, py, pz],
             "orientation": [qx, qy, qz, qw],
@@ -356,32 +460,32 @@ def parse_cdr_laser_scan(data: bytes) -> Optional[Dict[str, Any]]:
     """
     解析 ROS2 sensor_msgs/LaserScan 的 CDR 字节。
 
-    Layout:
-      stamp: int64 (ROS2 uses int64 for ROS 2 builtin Time, but some use sec+ns)
+    Layout (全部标量都是 **float32**, 不是 float64 —— 之前按 float64 读且漏了
+    time_increment, 读到第 4 个字段就已经错位, ROS2 扫描的 ranges 整段是垃圾值):
+      stamp: int32 sec + uint32 nanosec
       frame_id: string
-      angle_min, angle_max, angle_increment: float64
-      scan_time: float64
-      range_min, range_max: float64
+      angle_min, angle_max, angle_increment: float32
+      time_increment, scan_time: float32
+      range_min, range_max: float32
       ranges: repeated float32
       intensities: repeated float32
     """
     try:
         r = CdrReader(data)
 
-        # stamp: could be sec+ns (ROS1 style) or int64
-        # Try int64 first (ROS2 builtin_interfaces/Time uses int32 sec + uint32 nanosec)
         sec = r.int32()
         nanosec = r.uint32()
         timestamp = sec + nanosec * 1e-9
 
         frame_id = r.string()
 
-        angle_min = r.float64()
-        angle_max = r.float64()
-        angle_increment = r.float64()
-        scan_time = r.float64()
-        range_min = r.float64()
-        range_max = r.float64()
+        angle_min = r.float32()
+        angle_max = r.float32()
+        angle_increment = r.float32()
+        time_increment = r.float32()
+        scan_time = r.float32()
+        range_min = r.float32()
+        range_max = r.float32()
 
         num_ranges = r.uint32()
         ranges = []
@@ -395,10 +499,12 @@ def parse_cdr_laser_scan(data: bytes) -> Optional[Dict[str, Any]]:
 
         return {
             "timestamp": timestamp,
+            "timestamp_ns": sec * 1_000_000_000 + nanosec,
             "frame_id": frame_id,
             "angle_min": angle_min,
             "angle_max": angle_max,
             "angle_increment": angle_increment,
+            "time_increment": time_increment,
             "scan_time": scan_time,
             "range_min": range_min,
             "range_max": range_max,

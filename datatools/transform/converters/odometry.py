@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Optional
 
 from datatools.transform.base import ConvertedMessage, TopicConverter
-from datatools.transform.cdr_parser import parse_cdr_odometry
+from datatools.transform.cdr_parser import parse_cdr_odometry, parse_ros1_odometry
 
 try:
     import datatools.proto  # 触发 sys.path 注入
@@ -34,13 +34,22 @@ class OdometryConverter(TopicConverter):
         if not _PROTO_AVAILABLE:
             return None
 
-        parsed = parse_cdr_odometry(data)
+        # ROS1 bag 的载荷是 ros1msg，按 CDR 解会读出垃圾 —— 之前无条件走 CDR，
+        # ROS1 .bag 的 /odom 全部 convert 失败。
+        if message_encoding == "ros1":
+            parsed = parse_ros1_odometry(data)
+        else:
+            parsed = parse_cdr_odometry(data)
         if parsed is None:
             return None
 
+        # 优先用消息内的 header.stamp（传感器时钟），与 ImuConverter 一致：
+        # 记录时间含驱动/录制侧延迟，ChouYeiChing 这类 bag 两者相差 15 天。
+        stamp_ns = parsed.get("timestamp_ns") or timestamp_ns
+
         msg = Odometry_pb2.Odometry()
-        msg.header.stamp.sec     = timestamp_ns // 1_000_000_000
-        msg.header.stamp.nanosec = timestamp_ns % 1_000_000_000
+        msg.header.stamp.sec     = int(stamp_ns) // 1_000_000_000
+        msg.header.stamp.nanosec = int(stamp_ns) % 1_000_000_000
         msg.child_frame_id = parsed.get("child_frame_id", "")
 
         pos = parsed["position"]

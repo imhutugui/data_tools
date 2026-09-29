@@ -79,10 +79,14 @@ option("tests",    {default = true, showmenu = true,
 -- proto 单一事实来源在本仓库 proto/ros2_std/（R1 迁移：原先借用
 -- ../standalone_odometry/proto_gen/cpp/ros2_std，该目录是测试脚手架、已计划删除）。
 -- 可用 --proto_src_dir=... 覆盖。
--- 注意: 这里用 os.projectdir()（配置期求值），不能用 $(projectdir)（构建期变量）。
+-- 注意: 用 os.scriptdir() 而不是 os.projectdir()（均配置期求值，不能用
+-- $(projectdir) 构建期变量）。本文件会被 slam_common 批次 C3 用 includes()
+-- 拉进它的构建图（DATATOOLS_INTEGRATION_DESIGN.md §4.1 模式 A），那时
+-- projectdir 是对方的仓库根，按它推本仓路径会全部指错地方；scriptdir 恒为
+-- 本文件所在目录，独立构建时两者相同，行为不变。
 local _proto_opt = get_config("proto_src_dir")
 local PROTO_SRC_DIR = (_proto_opt and _proto_opt ~= "") and _proto_opt
-    or path.join(os.projectdir(), "../proto/ros2_std")
+    or path.join(os.scriptdir(), "../proto/ros2_std")
 
 -- 仓库自带的预生成代码（历史路径: <proto_root>/gen）
 local _prebuilt_opt = get_config("proto_prebuilt_dir")
@@ -100,8 +104,9 @@ local PROTO_ROOT_FOR_RULE = PROTO_SRC_REL:gsub("%.%.", "__")
 
 -- 统一日志 lpp (Log++, ETHZ ASL, BSD-3, header-only) 位于仓库根 thirdparty/lpp，
 -- 与 standalone_odometry / tf2_zmq 共用同一份副本（单一事实来源）。
--- 同样用 os.projectdir() 配置期求值，理由同上。
-local LPP_DIR = path.join(os.projectdir(), "../thirdparty/lpp")
+-- 同样用 os.scriptdir()（理由见上方 PROTO_SRC_DIR 注释）：被 slam_common
+-- includes() 拉进对方构建图时，要拿到的仍是**本仓**那份 lpp，而不是对方的。
+local LPP_DIR = path.join(os.scriptdir(), "../thirdparty/lpp")
 
 -- ============================================================================
 -- 依赖
@@ -442,7 +447,8 @@ target("datatools_cpp")
         -- 根不同，不能共用 PROTO_SRC_REL；include 路径 = slam_common 生成根，
         -- 代码里 #include "slam_common/slam/v0/Xxx.pb.h"。
         add_files("src/service_server.cpp", "src/service_client.cpp")
-        local SLAM_PROTO_DIR = path.join(os.projectdir(), "../proto")
+        -- os.scriptdir(): 被 slam_common includes() 拉进对方构建图时仍指本仓 (见顶部路径注释)
+        local SLAM_PROTO_DIR = path.join(os.scriptdir(), "../proto")
         local SLAM_PROTO_REL = path.relative(SLAM_PROTO_DIR, os.projectdir())
         add_files(path.join(SLAM_PROTO_DIR, "slam_common/**/*.proto"), {
             proto_rootdir = SLAM_PROTO_REL:gsub("%.%.", "__"),
@@ -632,7 +638,8 @@ task("e2e")
         description = "Run all integration test suites (Python-driven; suites with missing deps self-SKIP, see tests/run_tests.py)"
     }
     on_run(function ()
-        local argv = {path.join(os.projectdir(), "tests", "run_tests.py")}
+        -- os.scriptdir(): 同上, 本文件可能被 slam_common includes(), 此时 projectdir 是对方仓库根
+        local argv = {path.join(os.scriptdir(), "tests", "run_tests.py")}
         -- 套件输出含 ↔ 等字符，管道下 Python 默认 GBK 编码会崩；
         -- run_tests.py 自己也 reconfigure 了，这里再兜底子进程（service_e2e 等）。
         os.setenv("PYTHONIOENCODING", "utf-8")

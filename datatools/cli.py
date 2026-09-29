@@ -180,6 +180,12 @@ def main() -> None:
         help="Max frames to publish (-1 = all)",
     )
     p_serve.add_argument(
+        "--warmup", type=float, default=0.0,
+        help="绑定后先睡这么久再开始发布（秒）。ZMQ PUB 对当时还没连上的订阅者"
+             "直接丢消息，消费端比 serve 晚起或还在重连窗口里时会丢掉开头几帧"
+             "—— 对「同一条流跑两遍要逐点对齐」的验收是致命的。",
+    )
+    p_serve.add_argument(
         "--monitor", action="store_true",
         help="Print throughput stats every second",
     )
@@ -590,6 +596,12 @@ def _cmd_serve(args) -> None:
 
     try:
         ctx.start()
+        if args.warmup > 0:
+            # 必须在 bind 之后、发布循环之前睡 —— 让消费端的 SUB 完成
+            # ZMTP 握手 + SUBSCRIBE 递送。晚一秒都行，晚一毫秒都不行
+            # （实测 ZF0701: 不加这个，第一帧 10Hz 有一半概率发不到）。
+            print(f"  Warmup     : {args.warmup}s（等消费端连上再发）", flush=True)
+            time.sleep(args.warmup)
         stats = ctx.run()
         print(f"\n  Done: {stats.summary()}")
     except KeyboardInterrupt:
