@@ -667,6 +667,9 @@ if has_config("examples") then
     if has_config("zmq") then
         datatools_add_target("datatools_consumer_example", "binary", "examples/consumer_example.cpp")
         datatools_add_target("datatools_producer_example", "binary", "examples/producer_example.cpp")
+        -- play 主循环（对齐 Python context.py run）: mcap/db3 → registry.convert
+        -- → pack_proto → ZMQ。按名查任意 proto，必须 whole_archive 全量 gencode。
+        datatools_add_target("datatools_cpp_play", "binary", "examples/play.cpp", nil, true)
     end
     if has_config("ecal") then
         datatools_add_target("datatools_ecal_producer_example", "binary", "examples/ecal_producer_example.cpp")
