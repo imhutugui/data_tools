@@ -344,10 +344,22 @@ xmake 内置 `protobuf.cpp` rule 生成 gencode 时**保持相对子目录层级
 | 2 | RosMsg 解析器移植（§3.1，含两陷阱 + Time/Duration 兜底） | 1 | ✅ 2026-10-01 完成（本机编译运行验证） |
 | 3 | CDR reader（§3.2，含 ROS1 通用化；补 ROS2 CDR 解码能力） | 2 | ✅ 2026-10-01 完成（本机编译运行验证） |
 | 4 | Reflection fill + Registry（§3.3 / §3.4） | 2,3 | 🟡 2026-10-01 Reflection fill 核心完成并验证；Registry 接消费端 + §9 入口待做 |
-| 5 | 二进制一致性测试（§6） | 1–4 | 待做（需先扩到 196 proto） |
+| 5 | 二进制一致性测试（§6） | 1–4 | ✅ 2026-10-01 完成：`test_crosscheck`（196 proto + whole_archive），ZF0701_0.db3 的 Imu/PointCloud2 各 15 条与 Python `SerializeToString()` **逐字节一致**（30/30 PASS） |
 
 **第 3 步优先于第 4 步的可演示性**：即便通用 Reflection fill 没写完，先把 ROS2 CDR 解码补上，
 就能让现有 16 个手写/通用类型吃到 ROS2 数据——这是独立价值。
+
+### Step 5 交叉比对暴露并修复的两个真 bug（均已回归覆盖）
+
+1. **CDR string 长度含结尾 `\0`**（OMG CDR 标准，mcap `CdrReader.string()` 读 `len-1` 再跳 1）。
+   旧实现把 `\0` 读进内容（proto string 恒多 1 字节）且多跳 1 字节——多跳被后续 4/8 对齐
+   **碰巧吸收**，数值字段全对、只有 string +1，只有逐字节比对能暴露。
+2. **`uint8[]`/`byte[]`/`char[]`（定长与变长）整体读成一个 bytes 值**（rosidl 有损映射成
+   singular `bytes`，Python `_assign` 直接 `setattr(bytes)`）。逐元素 number 回填不了 bytes 字段。
+
+交叉比对链路：`datatools/tests/gen_crosscheck_data.py`（db3 → Python GenericRosConverter →
+TSV：`schema \t cdr_hex \t expected_hex`）→ `datatools_cpp/tests/test_crosscheck.cpp` 重放比对。
+TSV 数据现场生成不入库（已 gitignore）。
 
 ---
 

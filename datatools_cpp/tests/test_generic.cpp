@@ -180,7 +180,7 @@ static int run_cdr_tests() {
     const std::vector<uint8_t> cdr = {
         0x00, 0x01, 0x00, 0x00,   // CDR1 封装头（解码器跳过）
         0x07, 0x00, 0x00, 0x00,   // seq = 7
-        0x02, 0x00, 0x00, 0x00,   // name 长度 = 2
+        0x03, 0x00, 0x00, 0x00,   // name 长度 = 3（CDR 含结尾 \0）
         'h',  'i',  0x00,         // "hi" + \0
         0x01, 0x02, 0x03, 0x04,   // data[4] = [1,2,3,4]
         0x00,                     // 对齐 stamp（align 4）的 padding
@@ -197,8 +197,11 @@ static int run_cdr_tests() {
         const FieldValue* name = find_field(fv, "name");
         check(name != nullptr && name->is_string && name->str == "hi",
               "CDR name==\"hi\"（字符串，含结尾 \\0 已剥离）");
-        check_num(find_field(fv, "data[0]")->number, 1.0, "CDR data[0]==1");
-        check_num(find_field(fv, "data[3]")->number, 4.0, "CDR data[3]==4");
+        // uint8[N] 整体读成 bytes（对齐 Python: rosidl uint8[]→proto bytes）
+        const FieldValue* blob = find_field(fv, "data");
+        check(blob != nullptr && blob->is_string &&
+                  blob->str == std::string("\x01\x02\x03\x04", 4),
+              "CDR data==bytes{01 02 03 04}（uint8[N] 整体成 bytes）");
         check_num(find_field(fv, "stamp.sec")->number, 100.0, "CDR stamp.sec==100");
         check_num(find_field(fv, "stamp.nanosec")->number, 200.0, "CDR stamp.nanosec==200");
     }
@@ -219,7 +222,10 @@ static int run_cdr_tests() {
         check_num(find_field(fv1, "seq")->number, 7.0, "ROS1 seq==7");
         const FieldValue* name1 = find_field(fv1, "name");
         check(name1 != nullptr && name1->str == "hi", "ROS1 name==\"hi\"");
-        check_num(find_field(fv1, "data[2]")->number, 3.0, "ROS1 data[2]==3");
+        const FieldValue* blob1 = find_field(fv1, "data");
+        check(blob1 != nullptr && blob1->is_string &&
+                  blob1->str == std::string("\x01\x02\x03\x04", 4),
+              "ROS1 data==bytes{01 02 03 04}（uint8[N] 整体成 bytes）");
         check_num(find_field(fv1, "stamp.sec")->number, 100.0, "ROS1 stamp.sec==100");
     }
 
@@ -228,9 +234,8 @@ static int run_cdr_tests() {
         0x00, 0x01, 0x00, 0x00,   // 封装头
         0x01, 0x00, 0x00, 0x00,   // stamp.sec = 1
         0x02, 0x00, 0x00, 0x00,   // stamp.nanosec = 2
-        0x03, 0x00, 0x00, 0x00,   // frame_id 长度 = 3
-        'a',  'b',  'c',           // "abc"
-        0x00};                    // \0
+        0x04, 0x00, 0x00, 0x00,   // frame_id 长度 = 4（CDR 含结尾 \0）
+        'a',  'b',  'c',  0x00};  // "abc\0"
 
     TypeTree htree;
     check(resolve_type("std_msgs/msg/Header", "", htree), "Header: resolve");
@@ -309,9 +314,8 @@ static int run_fill_tests() {
         0x00, 0x01, 0x00, 0x00,   // 封装头
         0x01, 0x00, 0x00, 0x00,   // stamp.sec = 1
         0x02, 0x00, 0x00, 0x00,   // stamp.nanosec = 2
-        0x03, 0x00, 0x00, 0x00,   // frame_id 长度 = 3
-        'a',  'b',  'c',           // "abc"
-        0x00};                    // \0
+        0x04, 0x00, 0x00, 0x00,   // frame_id 长度 = 4（CDR 含结尾 \0）
+        'a',  'b',  'c',  0x00};  // "abc\0"
 
     rosmsg::TypeTree htree;
     check(rosmsg::resolve_type("std_msgs/msg/Header", "", htree), "fill: Header resolve");

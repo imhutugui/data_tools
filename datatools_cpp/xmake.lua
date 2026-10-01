@@ -647,6 +647,11 @@ if has_config("tests") and has_config("source") then
     datatools_add_target("datatools_cpp_generic_test", "binary", "tests/test_generic.cpp", nil, true)
 end
 
+-- Step 5 验收红线: 与 Python SerializeToString() 逐字节交叉比对（crosscheck_data.tsv）。
+if has_config("tests") and has_config("source") then
+    datatools_add_target("datatools_cpp_crosscheck_test", "binary", "tests/test_crosscheck.cpp", nil, true)
+end
+
 -- R7 期 2: slam service 单测（同进程 server+client roundtrip，eCAL 专用）。
 -- 场景对齐 tools/_r7_verify.py（期 1 Python 验收）。
 if has_config("tests") and has_config("ecal") then

@@ -140,11 +140,28 @@ private:
             align_to(4);
             if (!need(4)) return;
             uint32_t len = rd_u32();
+            if (cdr_) {
+                // CDR：len **含**结尾 \0（对齐 mcap CdrReader.string：内容读 len-1，
+                // 再跳 1 字节 \0；len<=1 一律空串——不同序列化器对空串给 0 或 1 都合法）。
+                // ⚠️ 之前把 \0 读进内容还多跳 1 字节：proto string 恒多 1 字节（逐字节
+                // 比对暴露），多跳的字节被后续 4/8 对齐碰巧吸收，数值字段看着全对。
+                if (len <= 1) {
+                    if (!need(len)) return;
+                    off_ += len;
+                    push_str(path, "");
+                    return;
+                }
+                if (!need(len)) return;
+                push_str(path, std::string(
+                                   reinterpret_cast<const char*>(data_ + off_), len - 1));
+                off_ += len;
+                return;
+            }
+            // ROS1：len 即内容字节数，无结尾 \0
             if (!need(len)) return;
-            std::string s(reinterpret_cast<const char*>(data_ + off_), len);
+            push_str(path, std::string(
+                               reinterpret_cast<const char*>(data_ + off_), len));
             off_ += len;
-            if (cdr_) off_ += 1;  // CDR: 末尾 \0 占位；ROS1 无
-            push_str(path, s);
             return;
         }
         if (rosmsg::is_scalar_type(f.base)) {
@@ -169,6 +186,30 @@ private:
             const std::string path =
                 prefix.empty() ? f.name : (prefix + "." + f.name);
             if (f.is_array) {
+                // uint8 族数组（uint8[]/byte[]/char[]）→ 整体读成一个 bytes 值。
+                // 对齐 Python：rosidl 把 uint8[] 有损映射成 proto `bytes`（singular），
+                // Python _assign 直接 setattr(bytes(value))——逐元素 number 回填不了
+                // bytes 字段。定长读 array_len 字节；变长/有界变长读 u32 count + count
+                // 字节（octet 对齐 1，无逐元素对齐）。⚠️ int8[] 不在此列（rosidl 映射
+                // 成 repeated 而非 bytes）。
+                if (f.base == "uint8" || f.base == "byte" || f.base == "char") {
+                    if (f.array_len >= 0) {  // 定长：无前缀
+                        size_t n = static_cast<size_t>(f.array_len);
+                        if (!need(n)) return;
+                        push_str(path, std::string(
+                                           reinterpret_cast<const char*>(data_ + off_), n));
+                        off_ += n;
+                    } else {  // 变长 / 有界变长：u32 count + 字节
+                        align_to(4);
+                        if (!need(4)) return;
+                        uint32_t count = rd_u32();
+                        if (!need(count)) return;
+                        push_str(path, std::string(
+                                           reinterpret_cast<const char*>(data_ + off_), count));
+                        off_ += count;
+                    }
+                    continue;
+                }
                 if (f.array_len >= 0) {  // 定长 / 有界定长数组（有界按变长读法处理，见下）
                     for (int i = 0; i < f.array_len; ++i) {
                         decode_element(f, path + "[" + std::to_string(i) + "]", pkg);
