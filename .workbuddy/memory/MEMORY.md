@@ -63,10 +63,26 @@ gencode 静态初始化自动注册进全局表，零新依赖，自动规避 Dy
 - `file->name()`/`full_name()`：protobuf ≥5.x 返回 `absl::string_view`（≤4.x 是 `const std::string&`），传给 `std::set<std::string>` 或 return 给 `std::string` 前必须 `std::string(...)` 包一层（MSVC 报错）。`proto_schema.hpp:94-99` 有实例。
 - **eCAL 3.11.4 不含 `google/protobuf/runtime_version.h`**（3.12+ 才有）。现有 `proto/cpp_ros2/`（198 gencode，3.12+ protoc 生成）在 eCAL 下编译不过 → **必须用 eCAL 自带 protoc 3.11.4 重新生成**，不要复用 cpp_ros2。
 
-### PointCloud2 解析是性能瓶颈（135x 低垂果实，未落地）
-`cdr_parser.py:175` `_read_value` 逐点 Python 循环（40条×19200点×6字段=460万次 `struct.unpack_from`，占82%）。
-向量化 `np.frombuffer`+结构化 dtype 实测 0.761s→0.006s，135x，偏差0。
-落前保住 R6.2 三语义：has_time_field 判定 / keep_mask 裁剪 / time_mode=hw 抛错。回归覆盖 `test_time_extrap.py`。
+### PointCloud2 解析向量化 ✅ 已落地（a08a80e，2026-10-01）
+`cdr_parser.parse_cdr_pointcloud2` 加 numpy 结构化 dtype 快路径（按 PointField 的
+offset/datatype 建 dtype + `np.frombuffer`），异常/无 numpy 时回退原逐点循环；
+`converters/pointcloud2.py::_pack_point_blob` 也从逐点 `struct.pack_into` 改为
+整列转 `<f4` + `tobytes()`。numpy 是**可选**依赖。
+
+实测（ZF0701_0.db3 `/vanjee_points722f`，8 帧 153600 点 @19200 点/帧）：
+parse 0.1587→0.0106s（15x）、pack 0.0208→0.0106s（2x）、合计 0.1777→0.0212s（**8.4x**）。
+blob 与旧实现**逐字节一致**（`datatools/tests/bench_pcl_snapshot.py`：
+`save` 存基准 / `cmp` 逐值+逐字节对拍 / `bench` 计时）。
+
+⚠️ **旧记录里"135x"是错的量级**：那只测了 `frombuffer`（0.0005s/8帧），没算
+`tolist()`。保留 list 契约就必须造 153600×6 个 Python float，**实测上限就是 15x（解析）
+/ 8.4x（端到端）**。想再快只能让 parse 返回 ndarray（破坏性契约变更，未做）。
+
+### ⚠️ 快路径曾静默失效整整一轮（改同类代码务必先看）
+初版把快路径代码插在 `has_time`/`time_key`/`has_line`/`line_key` **定义之前**，
+触发 `NameError` 被 `except Exception` 吞掉 → 静默回退慢路径，计时纹丝不动、
+对拍却仍 PASS（因为结果本就一致）。**快/慢路径结果一致时，`cmp` 查不出回退，
+只有计时能暴露。** 改完必须同时看 `cmp` 和 `bench`。
 
 ### gencode 生成器（Python 侧，对 slam_common 零影响）
 锁 `grpcio-tools==1.68.1`（protoc 28.1→gencode 5.28.1）。生成器≤运行时，别用最新 protoc。
