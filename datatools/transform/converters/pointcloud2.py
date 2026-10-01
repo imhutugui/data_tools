@@ -8,7 +8,6 @@ sensor_msgs.msg.pb.PointCloud2 protobuf（标准 ROS2 定义）。
 
 from __future__ import annotations
 
-import struct
 from typing import Optional
 
 import numpy as np
@@ -48,14 +47,29 @@ def _pack_point_blob(
       time_offset: float32 @ 16
     """
     n = len(x)
-    blob = bytearray(n * 20)
-    for i in range(n):
-        struct.pack_into("<fffff",
-                         blob, i * 20,
-                         x[i], y[i], z[i],
-                         intensity[i] if i < len(intensity) else 0.0,
-                         time_offset[i] if i < len(time_offset) else 0.0)
-    return bytes(blob)
+    if n == 0:
+        return b""
+
+    # 逐点 struct.pack_into 是第二个瓶颈（解析向量化后它反而成了大头）。
+    # 整列一次性转 float32 后 tobytes() 即可，字节序/精度与原实现一致
+    # （<f4 小端，round-to-nearest），bench_pcl_snapshot.py 逐字节对拍验证。
+    def _col(vals) -> np.ndarray:
+        # 原语义：vals 比 x 短时，尾部补 0.0（前 len(vals) 个照用）
+        if len(vals) == n:
+            return np.asarray(vals, dtype="<f4")
+        a = np.zeros(n, dtype="<f4")
+        m = min(len(vals), n)
+        if m:
+            a[:m] = np.asarray(vals[:m], dtype="<f4")
+        return a
+
+    out = np.empty((n, 5), dtype="<f4")
+    out[:, 0] = _col(x)
+    out[:, 1] = _col(y)
+    out[:, 2] = _col(z)
+    out[:, 3] = _col(intensity)
+    out[:, 4] = _col(time_offset)
+    return out.tobytes()
 
 
 class PointCloud2Converter(TopicConverter):

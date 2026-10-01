@@ -12,6 +12,28 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from mcap_ros2._cdr import CdrReader
 
+# numpy 只用于 PointCloud2 逐点解析的向量化快路径；缺失时自动回退到纯 Python
+# 循环（行为完全一致，只是慢）。不作为硬性依赖。
+try:
+    import numpy as _np
+
+    _HAS_NUMPY = True
+except ImportError:  # pragma: no cover - 环境无 numpy
+    _np = None
+    _HAS_NUMPY = False
+
+# sensor_msgs/PointField.datatype → numpy dtype 字符串（小端，与 struct "<" 对应）
+_PF_NP_TYPE = {
+    1: "i1",   # INT8
+    2: "u1",   # UINT8
+    3: "i2",   # INT16
+    4: "u2",   # UINT16
+    5: "i4",   # INT32
+    6: "u4",   # UINT32
+    7: "f4",   # FLOAT32
+    8: "f8",   # FLOAT64
+}
+
 
 def parse_cdr_imu(data: bytes) -> Optional[Dict[str, Any]]:
     """
@@ -294,13 +316,6 @@ def parse_cdr_pointcloud2(data: bytes) -> Optional[Dict[str, Any]]:
                 return struct.unpack_from("<d", raw, byte_off)[0]
             return 0.0
 
-        x_vals: List[float] = [0.0] * num_points
-        y_vals: List[float] = [0.0] * num_points
-        z_vals: List[float] = [0.0] * num_points
-        intensity_vals: List[float] = [0.0] * num_points
-        time_vals: List[float] = [0.0] * num_points
-        line_vals: List[int] = [0] * num_points
-
         has_x = "x" in field_map
         has_y = "y" in field_map
         has_z = "z" in field_map
@@ -324,6 +339,91 @@ def parse_cdr_pointcloud2(data: bytes) -> Optional[Dict[str, Any]]:
                 if k in field_map:
                     line_key = k
                     break
+
+        x_vals: List[float] = [0.0] * num_points
+        y_vals: List[float] = [0.0] * num_points
+        z_vals: List[float] = [0.0] * num_points
+        intensity_vals: List[float] = [0.0] * num_points
+        time_vals: List[float] = [0.0] * num_points
+        line_vals: List[int] = [0] * num_points
+
+        # ── 快路径：numpy 结构化 dtype 一次性解出全部点 ──
+        # 逐点 Python 循环是解析瓶颈：40 帧 × 19200 点 × 6 字段 ≈ 460 万次
+        # struct.unpack_from。向量化后逐值偏差 0（见 bench_pcl_snapshot.py）。
+        # 任何异常（dtype 不规整 / 字段越界 / 未知 datatype）都回退慢路径，
+        # 保证与旧行为逐值一致。
+        done = False
+        if _HAS_NUMPY:
+            try:
+                names: List[str] = []
+                formats: List[str] = []
+                offsets: List[int] = []
+                for _key in ("x", "y", "z", "intensity"):
+                    if _key in field_map:
+                        _t = _PF_NP_TYPE.get(field_map[_key]["datatype"])
+                        if _t is None:
+                            raise ValueError(f"未知 datatype: {_key}")
+                        names.append(_key)
+                        formats.append(_t)
+                        offsets.append(field_map[_key]["offset"])
+                if has_time and time_key is not None:
+                    _t = _PF_NP_TYPE.get(field_map[time_key]["datatype"])
+                    if _t is None:
+                        raise ValueError("未知 datatype: time")
+                    names.append(time_key)
+                    formats.append(_t)
+                    offsets.append(field_map[time_key]["offset"])
+                if has_line and line_key is not None:
+                    _t = _PF_NP_TYPE.get(field_map[line_key]["datatype"])
+                    if _t is None:
+                        raise ValueError("未知 datatype: line")
+                    names.append(line_key)
+                    formats.append(_t)
+                    offsets.append(field_map[line_key]["offset"])
+
+                if names:
+                    _dt = _np.dtype({
+                        "names": names,
+                        "formats": formats,
+                        "offsets": offsets,
+                        "itemsize": point_step,
+                    })
+                    arr = _np.frombuffer(
+                        point_data, dtype=_dt, count=num_points)
+                    if "x" in names:
+                        x_vals = arr["x"].astype(_np.float64).tolist()
+                    if "y" in names:
+                        y_vals = arr["y"].astype(_np.float64).tolist()
+                    if "z" in names:
+                        z_vals = arr["z"].astype(_np.float64).tolist()
+                    if "intensity" in names:
+                        intensity_vals = (
+                            arr["intensity"].astype(_np.float64).tolist())
+                    if has_time and time_key is not None:
+                        time_vals = (
+                            arr[time_key].astype(_np.float64).tolist())
+                    if has_line and line_key is not None:
+                        line_vals = arr[line_key].astype(_np.int64).tolist()
+                    done = True
+            except Exception:
+                done = False  # 回退慢路径，保持旧行为
+
+        if done:
+            return {
+                "timestamp": timestamp,
+                "num_points": num_points,
+                "is_dense": _dense,   # R6: 透传源头的 is_dense（NaN 保留语义）
+                "x": x_vals,
+                "y": y_vals,
+                "z": z_vals,
+                "intensity": intensity_vals,
+                "time_offset": time_vals,
+                # R6.2：必须能区分"有 time 字段"和"没 time 字段"。
+                # 见慢路径同名注释 —— 光看 len() 永远为真。
+                "has_time_field": has_time,
+                # R6.2：无 time field 时靠 layer 号做 yaw 外推；无该字段时为 None
+                "line": line_vals if has_line else None,
+            }
 
         for i in range(num_points):
             po = i * point_step
