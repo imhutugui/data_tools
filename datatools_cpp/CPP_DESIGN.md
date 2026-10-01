@@ -424,6 +424,63 @@ CDR 载荷内:  header.stamp             ← 传感器产生数据的时间（�
 **异常断开**（读错误/超时）= 故障，按 `max_retries` 指数退避重连，重连成功后计数归零
 （修复点：原实现计数从不重置，一次断线烧光全部重试预算）。
 
+> 另见 §3.6 的 C++ 自包含播放器 `datatools_cpp_play`——不依赖 Python、零手写类型代码，
+> 直接把 MCAP / rosbag2 转标准 ROS2 proto 并实时回放，等价于本节的 Python 驱动链路。
+
+---
+
+### 3.6 C++ 播放器 `datatools_cpp_play`（实时回放主循环）
+
+源码 `examples/play.cpp`，是 Python `context.run()` 的 C++ 等价物：读 MCAP / rosbag2
+→ `ConverterRegistry::convert`（fast path 优先 + 通用兜底，§3.4）→ 纯 proto bytes + ts →
+`MessagePublisher` / `EcalPublisher`（内部各加 R3 帧头 `[8B BE ts][1B ver][payload]`）。
+**整条链路零手写类型代码**——任何有 gencode + `.msg` 定义的数据类型都能自动转换发布。
+
+#### 命令行参数
+
+```
+datatools_cpp_play <file.mcap | file.db3> [options]
+  --backend <b>      zmq / ecal / auto（默认 auto：构建期有 ZMQ 则优先 zmq）
+  --endpoint <addr>  ZMQ PUB 绑定地址（默认 tcp://*:5556；仅 zmq 后端）
+  --topic <name>    只回放指定 topic（可重复）
+  --limit N          最多发布 N 条后退出（0 = 不限）
+  --speed X          回放倍速：默认 1.0（按录制频率实时）；
+                     0 = 全速不 sleep；>1 快进；<1 慢放
+  --hwm N            ZMQ high-water mark（默认 10000）
+```
+
+#### 实时回放算法（speed=1.0）
+
+所有 topic **共享同一条录制时间轴**：以首条消息 `log_time` 为基准 `base`，逐条计算
+`target_wall = t0 + (raw.log_time_ns − base)/1e9/speed`，`sleep_until(target_wall)`。
+**绝对时间对齐，单条误差不累计**——录制时 5ms 一条的 IMU 回放就是 5ms 一条、100ms
+一帧的雷达就是 100ms 一帧。录制值 10Hz 雷达 + 200Hz IMU 的 ZF0701 数据，回放时
+1 秒内均匀发出 10 帧雷达 + 200 条 IMU，各 topic 频率与录制频率一致。
+
+前提：消息流按 `log_time` 全局有序（MCAP 录制器写入即有序；rosbag2 `ORDER BY timestamp,id`）。
+`log_time` 早于 `base` 的乱序脏数据**立即补发**并计数告警（这些条目不保证窗口内均匀）。
+`speed=0` 跳过所有 sleep 全速发完；`speed>1` 压缩间隔（快进），`speed<1` 拉长间隔（慢放）。
+
+#### 平台 / 后端细节
+
+- **Windows 定时器精度**：默认 sleep 粒度 ~15.6ms 扛不住 200Hz（5ms 间隔），播放器
+  动态 `LoadLibraryA("winmm.dll")` 调 `timeBeginPeriod(1)` 提到 ~1–2ms（RAII，进程退出前保持）。
+- **eCAL 后端**：本地发现走 UDP 多播且无确认，必须提前 `advertise` 全部待发 topic 并
+  轮询 `subscriber_count(t)>0`（10s 超时）再发，否则注册前的帧静默丢失
+  （eCAL 本地发现无确认的既有约束，producer_example 已验证）。
+- **链接契约**：binary 按字符串名查任意 proto 类型，xmake 必须走
+  `datatools_add_target(..., whole_archive_protos=true)`（见 §5）。
+
+#### 实测验证（ZF0701_0.db3，ZMQ，15s 窗口，`tests/verify_replay_rate.py`）
+
+| 模式 | IMU | 雷达 | 帧间隔 p50 |
+|---|---|---|---|
+| 默认 `speed=1.0` | **200.05 Hz**（录制 200.04） | **10.00 Hz**（录制 10.01） | 5.0ms / 100.0ms |
+| `--speed 2.0` | 400.06 Hz | 20.00 Hz | 2.4ms / 49.9ms |
+| `--speed 0` | ~3789 msg/s 全速 | — | 0.2ms |
+
+录制频率与回放频率误差 < 0.1%；`--speed 0` 全量 42067 条零跳过，~12.2s 跑完。
+
 ---
 
 ## 4. C++ 模块设计
@@ -465,6 +522,7 @@ datatools_cpp/
 ├── examples/
 │   ├── consumer_example.cpp
 │   ├── producer_example.cpp
+│   ├── play.cpp                         # C++ 播放器：MCAP / rosbag2 → 通用转换 → ZMQ/eCAL 实时回放（§3.6）
 │   ├── ecal_producer_example.cpp       # 发布 N 帧/topic；topics 逗号分隔，可 pad 构造大载荷
 │   ├── ecal_consumer_example.cpp       # 多 topic 订阅 + 按 topic 校验 + 退出码（--exit-after）
 │   ├── ws_publisher_example.cpp        # WS 发布端（foxglove / raw）
@@ -1162,6 +1220,7 @@ rule 直接调本机 protoc 生成，gencode 与 runtime 天然同版本，该�
 | **P0** | `message_publisher.hpp` | ZMQ PUB 端 + `publish_proto` | ✅ 完成 |
 | **P1** | `ecal_consumer.hpp` | eCAL 消费端（独立类，对齐 Python EcalSubBackend） | ✅ 完成（v0.2） |
 | **P1** | `examples/producer_example.cpp` | 发布 100 帧 IMU（ZMQ） | ✅ 完成 |
+| **P1** | `examples/play.cpp` | C++ 播放器：MCAP/rosbag2 → 通用转换 → ZMQ/eCAL 实时回放（§3.6） | ✅ 完成 |
 | **P2** | `ecal_publisher.hpp` | eCAL 发布端（对齐 Python EcalBackend） | ✅ 完成（v0.2） |
 | **P2** | `tests/test_ecal_roundtrip.sh` | eCAL 跨进程往返测试（小/大载荷 + 多 topic + 订阅端离线） | ✅ 完成（v0.4） |
 | **P2** | WS 发布端 | Boost.Beast 服务器实现 Foxglove v1（+ Python raw 兼容） | ✅ 完成（v0.5） |

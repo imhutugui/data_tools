@@ -502,6 +502,9 @@ ctx.resume()          # 恢复
 ctx.seek(target_ns)   # seek 到指定时间戳
 ```
 
+> C++ 端的等价播放器 `datatools_cpp_play`（命令行、默认实时回放、不支持运行期
+> 暂停/seek）见 §6.5。
+
 ### 6.3 多后端同时发布
 
 ```python
@@ -535,6 +538,53 @@ playback:
 ```bash
 python -m datatools serve --config config.yaml
 ```
+
+### 6.5 C++ 播放器 `datatools_cpp_play`（实时回放）
+
+C++ 端提供的独立二进制（源码 `datatools_cpp/examples/play.cpp`），等价于 Python
+`serve` 的"读取 → 通用转换 → 发布"主循环，但**不依赖 Python、零手写类型代码**。
+整条链路：`数据源 → RawMessage → ConverterRegistry::convert（fast path + 通用兜底）
+→ 标准 ROS2 proto → MessagePublisher / EcalPublisher（内部加 R3 帧头）`。
+
+#### 命令行参数
+
+```bash
+datatools_cpp_play <file.mcap | file.db3> [options]
+  --backend <b>      zmq / ecal / auto（默认 auto：构建期有 ZMQ 则优先 zmq）
+  --endpoint <addr>  ZMQ PUB 绑定地址（默认 tcp://*:5556；仅 zmq 后端）
+  --topic <name>    只回放指定 topic（可重复）
+  --limit N          最多发布 N 条后退出（0 = 不限）
+  --speed X          回放倍速：默认 1.0（按录制频率实时）；
+                     0 = 全速不 sleep；>1 快进；<1 慢放
+  --hwm N            ZMQ high-water mark（默认 10000）
+```
+
+#### 实时回放算法（speed=1.0 的语义）
+
+所有 topic **共享同一条录制时间轴**：以首条消息的 `log_time` 为基准 `base`，
+每条消息目标墙钟 `target = t0 + (log_time − base)/1e9/speed`，`sleep_until(target)`。
+绝对时间对齐，**单条误差不累计**——录制时 5ms 一条的 IMU 回放就是 5ms 一条、
+100ms 一帧的雷达就是 100ms 一帧，1 秒窗口内均匀铺满。
+
+前提：消息流按 `log_time` 全局有序（MCAP 录制器写入即有序；rosbag2 `ORDER BY timestamp`）。
+`log_time` 早于 `base` 的乱序脏数据会被**立即补发**并计数告警（这些条目不保证窗口内均匀）。
+
+#### 平台细节
+
+- **Windows 定时器精度**：默认 sleep 粒度 ~15.6ms 扛不住 200Hz（5ms 间隔），
+  播放器动态加载 `winmm.dll` 调 `timeBeginPeriod(1)` 提到 ~1–2ms，进程退出前保持。
+- **eCAL 后端**：本地发现走 UDP 多播且无确认，必须先 `advertise` 全部待发 topic 并
+  轮询 `subscriber_count>0`（10s 超时）再发，否则注册前的帧静默丢失。
+
+#### 实测验证（ZF0701_0.db3，ZMQ，15s 窗口）
+
+| 模式 | IMU | 雷达 | 帧间隔 p50 |
+|---|---|---|---|
+| 默认 `speed=1.0` | **200.05 Hz**（录制 200.04） | **10.00 Hz**（录制 10.01） | 5.0ms / 100.0ms |
+| `--speed 2.0` | 400.06 Hz | 20.00 Hz | 2.4ms / 49.9ms |
+| `--speed 0` | ~3789 msg/s 全速 | — | 0.2ms |
+
+验证脚本：`datatools/tests/verify_replay_rate.py`（可复跑，启动播放器 + ZMQ 订阅统计频率）。
 
 ---
 
@@ -874,6 +924,24 @@ python -m datatools serve --config config.yaml
 # IPC 模式（Linux 共享内存，性能更高）
 python -m datatools serve /path/to/data.mcap --ipc
 ```
+
+#### 9.2.1 C++ 播放器（`datatools_cpp_play`）等价命令
+
+不依赖 Python，直接把 MCAP / rosbag2 转标准 ROS2 proto 并经 ZMQ / eCAL 实时回放
+（完整设计见 §6.5 / CPP_DESIGN.md §3.6）：
+
+```bash
+# 默认实时回放（--speed 1.0），ZMQ 默认绑定 tcp://*:5556
+./datatools_cpp_play /path/to/data.db3
+
+# 后端 / 倍速 / topic 过滤 / 条数上限（可重复 --topic）
+./datatools_cpp_play /path/to/data.mcap --backend zmq --speed 2.0 \
+    --topic /imu --topic /lidar --limit 1000
+./datatools_cpp_play /path/to/data.db3 --backend ecal   # eCAL 后端（先等订阅端）
+```
+
+> 与 `serve` 的差异：C++ 播放器是"启动即跑到底"的命令行工具，**不支持运行期
+> 暂停/seek**；`serve` 的 `Context` 支持 `pause/resume/seek`。两者默认都按录制频率实时回放。
 
 ### 9.3 退出码与信号
 

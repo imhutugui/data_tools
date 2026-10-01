@@ -54,25 +54,59 @@ python -m datatools serve /path/to/data.mcap --backend zmq,ws --speed 2.0
 python -m datatools serve --config example.yaml
 ```
 
-## C++ 消费端
+> 也可以不依赖 Python，直接用 C++ 播放器 `datatools_cpp_play` 做实时回放，
+> 见下方「C++ 端：发布与消费」。
+
+## C++ 端：发布与消费
+
+### 编译（xmake）
 
 ```bash
-# 编译 C++ 库
 cd datatools_cpp
-cmake -B build -DCMAKE_PREFIX_PATH=$(brew --prefix zeromq)
-cmake --build build
+# 配置：开 ZMQ + eCAL 后端，并指向 196 个标准 ROS2 proto 源
+xmake f -m release --zmq=y --ecal=y \
+    --proto_src_dir=../proto/interfaces/proto_from_ros2
+xmake build datatools_cpp_play            # 播放器（实时回放 MCAP / rosbag2）
+xmake build datatools_consumer_example    # 消费端示例
+```
 
-# 运行示例（需先启动 Python 端）
-./build/examples/daatools_consumer_example tcp://localhost:5555
+> 产物路径：`build/<plat>/<arch>/<mode>/datatools_cpp_play[.exe]`。
+> 只编译库与单测用 `xmake`；`xmake build <target>` 编指定 target。
+
+### 播放数据（`datatools_cpp_play`）
+
+零 Python 依赖、零手写类型代码：读 MCAP / rosbag2 → 通用转换（fast path + 兜底）→
+标准 ROS2 proto → 经 ZMQ / eCAL 回放。默认**按录制频率实时回放**：
+
+```bash
+# 默认实时回放（speed=1.0），ZMQ 默认绑定 tcp://*:5556
+./datatools_cpp_play data.db3
+
+# 指定后端 / 倍速 / 过滤 topic
+./datatools_cpp_play data.mcap --backend zmq --speed 2.0 --topic /imu --topic /lidar
+./datatools_cpp_play data.db3  --backend ecal          # eCAL 后端（先等订阅端连上再发）
+./datatools_cpp_play data.mcap --speed 0 --limit 1000  # 全速只发 1000 条
+```
+
+完整参数与实时回放算法见 ARCHITECTURE.md §6.5 / CPP_DESIGN.md §3.6。
+
+### 消费端示例
+
+```bash
+# 需先启动上面的播放器（或 Python serve）
+./datatools_cpp_consumer_example tcp://localhost:5556
 ```
 
 ```cpp
 #include <datatools_cpp.hpp>
 
-datatools::MessageConsumer consumer("tcp://localhost:5555");
+datatools::MessageConsumer consumer("tcp://localhost:5556");
 consumer.subscribe({"/imu", "/odometry"});
 consumer.on_message([](const datatools::TopicMessage& msg) {
-    // msg.topic, msg.payload (标准 ROS2 protobuf), msg.timestamp_ns (当前为 0，需从 proto header.stamp 读取)
+    // msg.topic           topic 名称
+    // msg.payload         标准 ROS2 protobuf 二进制（已去掉后端私有前缀）
+    // msg.timestamp_ns    消息时间戳（ns）；C++ 发布端 / datatools_cpp_play 会写入，
+    //                     Python 后端发布时则为 0，需从 proto header.stamp 读取
     // 反序列化示例：
     // sensor_msgs::msg::Imu imu;
     // imu.ParseFromString(std::string(msg.payload.begin(), msg.payload.end()));
@@ -109,14 +143,50 @@ Binary frame：`[8B 大端时间戳 (ns)] + [protobuf payload]`
 | `nav_msgs/msg/Path` | `nav_msgs.msg.pb.Path` | 路径点序列 |
 | `sensor_msgs/msg/LaserScan` | `sensor_msgs.msg.pb.LaserScan` | 2D 激光扫描 |
 
-## 回放控制
+## 回放控制（实时回放）
+
+两个播放器都**默认按录制频率实时回放**（`serve` 默认 `speed=1.0`、`datatools_cpp_play` 默认 `--speed 1.0`）：
+所有 topic 共享同一条录制时间轴，录制时 10Hz 雷达 + 200Hz IMU 交替写入，
+回放时 1 秒内就均匀发出 10 帧雷达 + 200 条 IMU，各 topic 频率与录制频率一致。
+
+| speed | 行为 | 典型用途 |
+|---|---|---|
+| `1.0`（默认） | 按录制频率实时回放 | 接 SLAM / 在线算法，需真实时序 |
+| `0` / `0.0` | 全速、不 sleep，尽快发完 | 快速校验 / 离线导出 |
+| `>1`（如 `2.0`） | 快进，按比例加速 | 长数据快速过 |
+| `<1`（如 `0.5`） | 慢放，按比例减速 | 慢速观察 |
+
+实现要点：每条消息 `sleep_until(t0 + (log_time − base)/speed)`，**绝对时间对齐，单条误差不累计**；
+前提消息流按 `log_time` 全局有序（MCAP 录制器保证；rosbag2 有 `ORDER BY timestamp`）。
+`log_time` 早于基准的乱序脏数据会被立即补发并计数告警（1 秒窗口内的均匀性对这些条目不保证）。
+
+### Python（`python -m datatools serve`）
+
+```bash
+python -m datatools serve data.mcap --backend zmq            # 默认实时
+python -m datatools serve data.mcap --speed 2.0              # 2x 快进
+python -m datatools serve data.mcap --speed 0                # 全速
+```
+
+运行期还可通过 `Context` 控制：
 
 | 操作 | API | 说明 |
 |---|---|---|
-| 倍速 | `ctx.set_speed(2.0)` | 0.1x ~ 100x |
+| 倍速 | `ctx.set_speed(2.0)` | 0 = 全速；0.1x ~ 100x |
 | 暂停 | `ctx.pause()` | 阻塞直到 resume |
 | 恢复 | `ctx.resume()` | 继续播放 |
 | seek | `ctx.seek(target_ns)` | 跳转到目标时间戳 |
+
+### C++（`datatools_cpp_play`）
+
+```bash
+./datatools_cpp_play data.db3 --backend zmq --speed 1.0      # 默认实时
+./datatools_cpp_play data.mcap --backend zmq --speed 0       # 全速
+./datatools_cpp_play data.mcap --backend ecal               # eCAL 后端
+```
+
+> C++ 播放器目前是"启动即跑到底"的命令行工具，不支持运行期暂停/seek（Python `serve` 支持）。
+> 详见 ARCHITECTURE.md §6.5。
 
 ## 目录结构
 
