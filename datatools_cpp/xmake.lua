@@ -227,6 +227,111 @@ if has_config("ws") then
 end
 
 -- ============================================================================
+-- protoc 解析（内置 protobuf.cpp rule 优先读 target:data("protobuf.protoc")，
+-- 读不到才 find_tool —— rules/protobuf/proto.lua:34）。抽成 helper 供多个 target 复用。
+-- ----------------------------------------------------------------------------
+-- ⚠️ 关键约束: protoc 版本必须与链接的 protobuf 运行时**头文件**一致，
+-- 否则生成的 gencode 与运行时头不匹配 → 编译失败。最典型的坑：protobuf
+-- ≥3.12 的 protoc 生成的 .pb.h 会 `#include "google/protobuf/runtime_version.h"`，
+-- 而 eCAL 自带的 3.11.4 头里**没有**该文件 → C1083。
+--   eCAL 模式  → eCAL 自带 protoc（3.11.4，与 eCAL 的 protobuf 头/lib 同源）
+--   Linux      → 系统 /usr/bin/protoc
+--   非 eCAL WM → xrepo protobuf-cpp 的 protoc
+local function setup_protoc(target)
+    if is_plat("linux") then
+        if not os.isfile("/usr/include/google/protobuf/message.h") then
+            raise("system protobuf not found: sudo apt install libprotobuf-dev protobuf-compiler")
+        end
+        if os.isfile("/usr/bin/protoc") then
+            target:data_set("protobuf.protoc", "/usr/bin/protoc")
+        end
+    elseif has_config("ecal") then
+        -- eCAL 自带 protoc（与 eCAL 的 protobuf 头/lib 同为 3.11.4）。
+        -- 必须用它生成 gencode（见上方版本匹配约束）。
+        -- ⚠️ protoc 是构建期**host** 工具，按 host 系统选后缀；on_load 阶段
+        -- is_plat 尚未就绪，is_host 才是可靠的（本机 host=windows）。
+        -- 逐个尝试 .exe / 无后缀，避免 is_* 判错导致漏配。
+        local pkg = target:pkg("ecal")
+        local ecal_dir = os.getenv("ECAL_DIR")
+        local root = (ecal_dir and ecal_dir ~= "") and ecal_dir
+            or (pkg and pkg:installdir()) or nil
+        if root then
+            local names = is_host("windows") and {"protoc.exe", "protoc"}
+                                         or {"protoc", "protoc.exe"}
+            local found
+            for _, nm in ipairs(names) do
+                local p = path.join(root, "bin", nm)
+                if os.isfile(p) then found = p; break end
+            end
+            if found then
+                target:data_set("protobuf.protoc", found)
+            else
+                print("eCAL protoc 未找到（%s/bin/protoc*），将回退到 PATH 查找", root)
+            end
+        else
+            print("无法定位 eCAL 安装根（ECAL_DIR 未设置且 ecal 包未提供 installdir），protoc 将回退 PATH")
+        end
+    else
+        -- 非 eCAL Windows/macOS: protoc 直接取自已装好的 protobuf-cpp installdir，
+        -- 不引入 protoc 空壳包（背景见顶部依赖注释）。
+        local pkg = target:pkg("protobuf-cpp")
+        if pkg then
+            local protoc = path.join(pkg:installdir(), "bin",
+                                     is_plat("windows") and "protoc.exe" or "protoc")
+            if os.isfile(protoc) then
+                target:data_set("protobuf.protoc", protoc)
+            else
+                print("protobuf-cpp 未提供 protoc（%s），将回退到 PATH 查找", protoc)
+            end
+        end
+    end
+end
+
+-- ============================================================================
+-- protobuf 生成代码（独立静态库）
+-- ----------------------------------------------------------------------------
+-- 为什么独立成库 + 下游 whole_archive：通用转换器（proto_fill.cpp 的
+-- convert_generic）通过 DescriptorPool::generated_pool()->FindMessageTypeByName()
+-- 在运行时按字符串名查找任意类型，不做任何链接期符号引用。若 gencode 与后端/数据源
+-- 混在同一个静态库里，MSVC/GNU ld 会按"未引用即丢弃"把没被符号引用的 .pb.obj 踢出
+-- 最终镜像，其静态描述符注册不执行，FindMessageTypeByName 返回 null。
+-- 把 gencode 单独成库、下游用 whole_archive 强制全量链入，所有描述符才都可用
+-- （否则只有被手写转换器显式 #include 并引用符号的类型才会被链入）。
+-- 注意：任何消费通用转换器的二进制都必须 whole_archive 本库——见 proto_fill.hpp。
+target("datatools_protos")
+    set_kind("static")
+
+    on_load(function (target)
+        setup_protoc(target)
+    end)
+
+    add_rules("protobuf.cpp")
+    add_files(path.join(PROTO_SRC_DIR, "**.proto"), {
+        proto_rootdir = PROTO_ROOT_FOR_RULE,
+        proto_flags = {"-I" .. PROTO_SRC_REL},
+        -- public: 生成的 .pb.h 路径与 protobuf 运行时头都要传播给下游 target，
+        -- 否则 datatools_cpp 的手写转换器 / tests 里 #include "sensor_msgs/msg/Imu.pb.h"
+        -- 会 C1083。
+        proto_public = true
+    })
+
+    -- /bigobj: protobuf 生成代码的段数容易超默认上限（MSVC 报 C1128）。
+    if is_plat("windows") then
+        add_cxflags("/bigobj", {force = true})
+    end
+
+    -- protobuf 运行时：gencode 引用 protobuf 符号，public 让下游一并链接。
+    -- eCAL 开启时 protobuf 头/lib 由 eCAL 包提供（与 datatools_cpp 同源，避免混链）；
+    -- 非 eCAL 走 xrepo 的 protobuf-cpp，Linux 走系统库。
+    if has_config("ecal") then
+        add_packages("ecal", {public = true})
+    elseif is_plat("linux") then
+        add_syslinks("protobuf")
+    else
+        add_packages("protobuf-cpp", {public = true})
+    end
+
+-- ============================================================================
 -- 库 target
 -- ============================================================================
 
@@ -254,32 +359,9 @@ target("datatools_cpp")
             raise("eCAL has no official macOS build; disable it with --ecal=n")
         end
 
-        -- ----------------------------------------------------------------
-        -- protoc 解析（内置 protobuf.cpp rule 优先读 target:data("protobuf.protoc")，
-        -- 读不到才 find_tool —— rules/protobuf/proto.lua:34）。
-        -- ----------------------------------------------------------------
-        -- Linux: /usr/bin/protoc（protobuf-compiler deb，与系统 libprotobuf 同版本）。
-        if is_plat("linux") then
-            if not os.isfile("/usr/include/google/protobuf/message.h") then
-                raise("system protobuf not found: sudo apt install libprotobuf-dev protobuf-compiler")
-            end
-            if os.isfile("/usr/bin/protoc") then
-                target:data_set("protobuf.protoc", "/usr/bin/protoc")
-            end
-        elseif not has_config("ecal") then
-            -- Windows/macOS: protoc 直接取自已装好的 protobuf-cpp installdir，
-            -- 不引入 protoc 空壳包（背景见顶部依赖注释）。
-            local pkg = target:pkg("protobuf-cpp")
-            if pkg then
-                local protoc = path.join(pkg:installdir(), "bin",
-                                         is_plat("windows") and "protoc.exe" or "protoc")
-                if os.isfile(protoc) then
-                    target:data_set("protobuf.protoc", protoc)
-                else
-                    wprint("protobuf-cpp 未提供 protoc（%s），将回退到 PATH 查找", protoc)
-                end
-            end
-        end
+        -- protoc 解析（抽到 setup_protoc helper，供 datatools_protos / 本 target 复用）。
+        -- datatools_cpp 仍自带 slam_common 的 proto（见下方 eCAL 块），所以这里必须设好。
+        setup_protoc(target)
     end)
 
     -- ----------------------------------------------------------------
@@ -354,37 +436,10 @@ target("datatools_cpp")
         end
     end
 
-    if has_config("proto_autogen") then
-        -- 内置 rule: 对每个 .proto 调 protoc 生成 .pb.cc/.pb.h 并自动加入编译，
-        -- 生成在 build 目录下（保持相对目录层级），include 路径自动公开给下游 target。
-        -- 这样彻底消除「仓库预生成代码的 gencode 版本与本机 protobuf runtime 不匹配」
-        -- 这一类问题（CMake 版靠一次 try_compile 探测来兜底，属于绕路）。
-        add_rules("protobuf.cpp")
--- 本项目 .proto 根在仓库内 proto/ros2_std/（单一事实来源）。
--- 内置 rule 的两处路径约定必须同时满足：
-        --   1) proto_rootdir 会被拼成 --cpp_out（proto.lua:115）
-        --      → 必须是「源文件目录」经 ..→__ 消毒后的形式（target.lua:1684），
-        --        否则 xmake 期望的 .pb.cc 路径与 protoc 实际写出的路径不一致，
-        --        编译时报 C1083 找不到 .pb.cc
-        --   2) -I 默认取「.proto 文件自己的目录」（proto.lua:139）
-        --      → 包路径式 import（import "std_msgs/msg/Header.proto"）必然解析失败，
-        --        必须用 proto_flags 追加真正的包根。
-        -- protoc 还要求 -I 是输入路径的精确字符串前缀，且不做绝对/相对等价判断
-        -- （原文: proto_path must be an exact prefix of the .proto file names），
-        -- 而 xmake 渲染的输入路径是相对项目目录的形式，所以 -I 用同形式的相对路径。
-        add_files(path.join(PROTO_SRC_DIR, "**.proto"), {
-            proto_rootdir = PROTO_ROOT_FOR_RULE,
-            proto_flags = {"-I" .. PROTO_SRC_REL},
-            -- public: 生成目录要作为 include 路径传播给下游 target，
-            -- 否则 examples/tests 里 #include "sensor_msgs/msg/Imu.pb.h" 会 C1083。
-            -- rule 里 includedirs 的 public 标志取自 fileconfig.proto_public
-            -- （rules/protobuf/proto.lua:79 与 :92）。
-            proto_public = true
-        })
-    else
-        add_files(path.join(PROTO_PREBUILT_DIR, "**.pb.cc"))
-        add_includedirs(PROTO_PREBUILT_DIR, {public = true})
-    end
+    -- gencode 已拆到独立的 datatools_protos 静态库（见上方该 target 注释）。
+    -- 本库通过 add_deps 拿到生成的 .pb.h 头（public 传播），链接时只按引用拉取
+    -- 被显式 #include 的类型；全量链入由消费通用转换器的 target 用 whole_archive 负责。
+    add_deps("datatools_protos")
 
     -- ----------------------------------------------------------------
     -- 平台宏
@@ -407,7 +462,7 @@ target("datatools_cpp")
     -- 依赖 lz4：两种容器的 chunk 压缩 "lz4" 都是 LZ4 Frame 格式。
     -- lz4 只在 .cpp 里使用（头文件不 include lz4frame.h），因此按 private 引入。
     if has_config("source") then
-        add_files("src/source/*.cpp", "src/transform/*.cpp")
+        add_files("src/source/*.cpp", "src/transform/*.cpp", "src/transform/generic/*.cpp")
         add_packages("lz4", "sqlite3")
         add_defines("DATATOOLS_CPP_HAS_SOURCE=1", {public = true})
         -- zstd 同样是 private（只在 mcap_reader.cpp 里解压），且可选编译。
@@ -521,7 +576,14 @@ target("datatools_cpp")
 -- ============================================================================
 
 -- 示例/测试统一链接库 + 公共运行时依赖。
-local function datatools_add_target(name, kind, files, extra_packages)
+-- whole_archive_protos: 消费通用转换器（按字符串名查任意 proto）的 target 必须
+-- 全量链入 datatools_protos，否则未被符号引用的 gencode 被链接器丢弃。
+-- 注意：不能用 add_deps(..., {whole_archive=true}) —— datatools_cpp 也依赖
+-- datatools_protos（仅取 .pb.h 头），形成菱形依赖时 xmake 会把该边合并成
+-- 普通的、丢弃 whole_archive 标志。这里改为直接给链接器加 /WHOLEARCHIVE
+-- （MSVC）/ --whole-archive（GCC/Clang），datatools_protos.lib 已在链接行上
+-- （经 datatools_cpp 的普通依赖带入，/LIBPATH 也含其目录）。
+local function datatools_add_target(name, kind, files, extra_packages, whole_archive_protos)
     target(name)
         set_kind(kind)
         add_files(files)
@@ -529,6 +591,15 @@ local function datatools_add_target(name, kind, files, extra_packages)
         -- 额外依赖（如 source 测试自己需要压一个 lz4 chunk）
         if extra_packages then
             add_packages(extra_packages)
+        end
+        -- 通用转换器需要全量 gencode（见 datatools_protos target 注释）。
+        if whole_archive_protos then
+            if is_plat("windows") then
+                add_ldflags("/WHOLEARCHIVE:datatools_protos.lib", {force = true})
+            else
+                add_ldflags("-Wl,--whole-archive -ldatatools_protos -Wl,--no-whole-archive",
+                           {force = true})
+            end
         end
         -- 只声明运行时；protoc 由库 target 通过 data 传给内置 rule，这里不需要。
         -- Linux: protobuf 走系统库，链接从 datatools_cpp 的 syslinks 传播，无需包。
@@ -568,6 +639,12 @@ end
 -- 数据源层自检: datatools_cpp_source_test [builtin | bag <f> | mcap <f>]
 if has_config("tests") and has_config("source") then
     datatools_add_target("datatools_cpp_source_test", "binary", "tests/test_source.cpp", "lz4")
+end
+
+-- 通用转换器自检: rosmsg 类型解析 + 通用 CDR/ROS1 解码（Step 2/3）。
+if has_config("tests") and has_config("source") then
+    -- whole_archive_protos: 通用转换器按字符串名查任意 proto 类型，必须全量链入 gencode。
+    datatools_add_target("datatools_cpp_generic_test", "binary", "tests/test_generic.cpp", nil, true)
 end
 
 -- R7 期 2: slam service 单测（同进程 server+client roundtrip，eCAL 专用）。
