@@ -1,13 +1,14 @@
 // datatools_cpp — 通用转换 play 主循环（对齐 Python datatools/context.py 的 run()）。
 //
 // 数据源 → RawMessage → ConverterRegistry::convert（fast path 优先 + 通用兜底）
-// → pack_proto([8B BE ts][1B ver][payload]) → ZMQ MessagePublisher。
+// → 纯 proto bytes + ts → MessagePublisher / EcalPublisher（内部加 R3 帧头）。
 // 整条链路零手写类型代码：任何有 gencode + .msg 定义的数据类型都能自动转换发布。
 //
 // 用法:
 //   datatools_cpp_play <file.mcap | file.db3> [options]
 // 选项:
-//   --endpoint <addr>  ZMQ PUB 绑定地址（默认 tcp://*:5556）
+//   --backend <b>      发布后端 zmq / ecal / auto（默认 auto：ZMQ 优先）
+//   --endpoint <addr>  ZMQ PUB 绑定地址（默认 tcp://*:5556；仅 zmq 后端）
 //   --topic <name>     只回放指定 topic（可重复）
 //   --limit N          最多发布 N 条后退出（0 = 不限）
 //   --speed X          回放倍速（0 = 尽快跑，默认 0；>0 按数据 log_time 时间轴）
@@ -16,7 +17,12 @@
 // ⚠️ 链接契约：本 binary 按字符串名查任意 proto 类型，
 //    xmake 里必须走 datatools_add_target(..., whole_archive_protos=true)。
 
+#ifdef DATATOOLS_CPP_HAS_ZMQ
 #include <datatools_cpp/message_publisher.hpp>
+#endif
+#ifdef DATATOOLS_CPP_HAS_ECAL
+#include <datatools_cpp/ecal_publisher.hpp>
+#endif
 #include <datatools_cpp/source/mcap_reader.hpp>
 #include <datatools_cpp/source/rosbag2_reader.hpp>
 #include <datatools_cpp/transform/generic.hpp>
@@ -24,6 +30,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -35,6 +42,7 @@ namespace {
 
 struct Options {
     std::string file;
+    std::string backend = "auto";  // zmq / ecal / auto
     std::string endpoint = "tcp://*:5556";
     std::vector<std::string> topics;
     long long limit = 0;   // 0 = 不限
@@ -71,8 +79,9 @@ struct RunStats {
 
 void usage(const char* argv0) {
     std::fprintf(stderr,
-                 "用法: %s <file.mcap | file.db3> [--endpoint tcp://*:5556] "
-                 "[--topic T]... [--limit N] [--speed X] [--hwm N]\n",
+                 "用法: %s <file.mcap | file.db3> [--backend zmq|ecal|auto] "
+                 "[--endpoint tcp://*:5556] [--topic T]... [--limit N] "
+                 "[--speed X] [--hwm N]\n",
                  argv0);
 }
 
@@ -92,7 +101,8 @@ Options parse_args(int argc, char* argv[]) {
             }
             return argv[++i];
         };
-        if (a == "--endpoint") o.endpoint = need("--endpoint");
+        if (a == "--backend") o.backend = need("--backend");
+        else if (a == "--endpoint") o.endpoint = need("--endpoint");
         else if (a == "--topic") o.topics.push_back(need("--topic"));
         else if (a == "--limit") o.limit = std::atoll(need("--limit").c_str());
         else if (a == "--speed") o.speed = std::atof(need("--speed").c_str());
@@ -131,10 +141,12 @@ int main(int argc, char* argv[]) {
     std::printf("=== 数据源: %s (%s)\n", opt.file.c_str(),
                 use_mcap ? "mcap" : "rosbag2 db3");
     long long total_est = 0;
+    std::vector<std::string> all_topics;  // eCAL advertise 用
     for (const auto& t : (use_mcap ? mcap.discover() : db3.discover())) {
         std::printf("  topic %-40s [%s] x%lld\n", t.name.c_str(),
                     t.schema_name.c_str(), t.message_count);
         total_est += t.message_count > 0 ? t.message_count : 0;
+        all_topics.push_back(t.name);
     }
     if (!opt.topics.empty()) {
         std::printf("  过滤: %zu 个 topic\n", opt.topics.size());
@@ -145,9 +157,79 @@ int main(int argc, char* argv[]) {
     transform::ConverterRegistry registry;
     registry.register_builtin_fast_paths();
 
-    // ── 3. 发布端 ──
-    MessagePublisher pub(opt.endpoint, opt.hwm);
-    std::printf("=== 发布端: %s (hwm=%d)\n", opt.endpoint.c_str(), opt.hwm);
+    // ── 3. 发布端：zmq / ecal 双后端（按构建期宏可用性裁剪），统一签名
+    //    (topic, 纯_proto_bytes, size, ts) —— 两个 publisher 内部都各自加 R3 帧头 ──
+    using SendFn = std::function<void(const std::string&, const uint8_t*,
+                                      size_t, int64_t)>;
+    SendFn send;
+    std::string backend = opt.backend;
+#if !defined(DATATOOLS_CPP_HAS_ZMQ) && !defined(DATATOOLS_CPP_HAS_ECAL)
+#error "play 需要至少一个发布后端（--zmq=y 或 --ecal=y）"
+#endif
+#if defined(DATATOOLS_CPP_HAS_ZMQ) && defined(DATATOOLS_CPP_HAS_ECAL)
+    if (backend == "auto") backend = "zmq";
+#endif
+#if !defined(DATATOOLS_CPP_HAS_ZMQ)
+    if (backend == "auto" || backend == "zmq") backend = "ecal";
+#endif
+#if !defined(DATATOOLS_CPP_HAS_ECAL)
+    if (backend == "auto" || backend == "ecal") backend = "zmq";
+#endif
+
+#ifdef DATATOOLS_CPP_HAS_ZMQ
+    std::unique_ptr<MessagePublisher> zmq_pub;
+    if (backend == "zmq") {
+        zmq_pub = std::make_unique<MessagePublisher>(opt.endpoint, opt.hwm);
+        send = [&zmq_pub](const std::string& t, const uint8_t* d, size_t n,
+                          int64_t ts) {
+            zmq_pub->publish(t, d, n, ts);
+        };
+    }
+#endif
+#ifdef DATATOOLS_CPP_HAS_ECAL
+    std::unique_ptr<EcalPublisher> ecal_pub;
+    if (backend == "ecal") {
+        ecal_pub = std::make_unique<EcalPublisher>("datatools_cpp_play");
+        send = [&ecal_pub](const std::string& t, const uint8_t* d, size_t n,
+                           int64_t ts) {
+            ecal_pub->publish(t, d, n, ts);
+        };
+        // eCAL 本地发现走 UDP 多播且无重试确认：发布端必须等订阅端注册完成，
+        // 否则注册前发出的帧全部静默丢失（producer_example 的既有结论）。
+        // 这里提前 advertise 全部待发 topic，并轮询等待至少一个订阅端连上。
+        const std::vector<std::string>& to_advertise =
+            opt.topics.empty() ? all_topics : opt.topics;
+        std::printf("=== eCAL advertise %zu topic(s)\n", to_advertise.size());
+        std::fflush(stdout);
+        for (const auto& t : to_advertise) {
+            ecal_pub->advertise(t);
+        }
+        const auto connect_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        bool any_connected = false;
+        while (std::chrono::steady_clock::now() < connect_deadline) {
+            bool connected = false;
+            for (const auto& t : to_advertise) {
+                if (ecal_pub->subscriber_count(t) > 0) { connected = true; break; }
+            }
+            if (connected) { any_connected = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        if (any_connected) {
+            std::printf("=== eCAL 订阅端已连接\n");
+        } else {
+            LOGF(W, "10s 内未见订阅端连接，按原样继续发送（帧可能丢失）");
+        }
+        std::fflush(stdout);
+    }
+#endif
+    if (!send) {
+        LOGF(E, "未知后端: %s（可选 zmq / ecal）", opt.backend.c_str());
+        return 1;
+    }
+    std::printf("=== 发布端: %s%s%s\n", backend.c_str(),
+                backend == "zmq" ? " " : "",
+                backend == "zmq" ? opt.endpoint.c_str() : "");
     std::fflush(stdout);
 
     source::MessageFilter filter;
@@ -188,9 +270,9 @@ int main(int argc, char* argv[]) {
         // ── 发布：publish() 内部负责 R3 帧头 [8B BE ts][1B ver][payload]，
         //    这里只给纯 proto bytes + 时间戳（勿传 pack_proto 产物 → 双层头）──
         std::string serialized = msg->SerializeAsString();
-        pub.publish(std::string(raw.topic),
-                    reinterpret_cast<const uint8_t*>(serialized.data()),
-                    serialized.size(), raw.timestamp_ns);
+        send(std::string(raw.topic),
+             reinterpret_cast<const uint8_t*>(serialized.data()),
+             serialized.size(), raw.timestamp_ns);
         ++stats.published;
         ++published_this_run;
 
