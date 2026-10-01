@@ -85,8 +85,12 @@ option("tests",    {default = true, showmenu = true,
 -- projectdir 是对方的仓库根，按它推本仓路径会全部指错地方；scriptdir 恒为
 -- 本文件所在目录，独立构建时两者相同，行为不变。
 local _proto_opt = get_config("proto_src_dir")
-local PROTO_SRC_DIR = (_proto_opt and _proto_opt ~= "") and _proto_opt
-    or path.join(os.scriptdir(), "../proto/ros2_std")
+-- path.normalize 消除中间 ..（scriptdir/../proto → 干净绝对路径）。
+-- ⚠️ 独立构建时 proto 目录在 projectdir（本仓 datatools_cpp/）之外，若路径
+-- 含未归一化的 ..，xmake 会报 unknown source file: ..\proto\...（2026-10-01
+-- eCAL 独立构建实测）；干净绝对路径则无此问题（zmq + --proto_src_dir 已验证）。
+local PROTO_SRC_DIR = path.normalize(((_proto_opt and _proto_opt ~= "") and _proto_opt
+    or path.join(os.scriptdir(), "../proto/ros2_std")))
 
 -- 仓库自带的预生成代码（历史路径: <proto_root>/gen）
 local _prebuilt_opt = get_config("proto_prebuilt_dir")
@@ -315,6 +319,24 @@ target("datatools_protos")
         proto_public = true
     })
 
+    -- eCAL: slam_common 的 proto（slam 服务端/客户端用，R7）。
+    -- ⚠️ 必须放在本 target：protobuf.cpp rule 只在这里注册；放 datatools_cpp
+    -- 会因 .proto 无 filerule 报 "unknown source file"（2026-10-01 实测，
+    -- 错误文案极具误导性——它查的是 rule 映射，不是文件存在性/路径逃逸）。
+    -- import 根与 ros2_std 不同（"slam_common/..." vs "sensor_msgs/..."），
+    -- per-fileconfig 单独给 rootdir/flags（内置 rule 逐文件读 fileconfig）。
+    if has_config("ecal") then
+        -- path.normalize: 独立构建时 ../proto 在 projectdir 外，未归一化的 ..
+        -- 会让相对路径混乱（同 PROTO_SRC_DIR 处注释）。
+        local SLAM_PROTO_DIR = path.normalize(path.join(os.scriptdir(), "../proto"))
+        local SLAM_PROTO_REL = path.relative(SLAM_PROTO_DIR, os.projectdir())
+        add_files(path.join(SLAM_PROTO_DIR, "slam_common/**/*.proto"), {
+            proto_rootdir = SLAM_PROTO_REL:gsub("%.%.", "__"),
+            proto_flags = {"-I" .. SLAM_PROTO_REL},
+            proto_public = true
+        })
+    end
+
     -- /bigobj: protobuf 生成代码的段数容易超默认上限（MSVC 报 C1128）。
     if is_plat("windows") then
         add_cxflags("/bigobj", {force = true})
@@ -502,14 +524,8 @@ target("datatools_cpp")
         -- 根不同，不能共用 PROTO_SRC_REL；include 路径 = slam_common 生成根，
         -- 代码里 #include "slam_common/slam/v0/Xxx.pb.h"。
         add_files("src/service_server.cpp", "src/service_client.cpp")
-        -- os.scriptdir(): 被 slam_common includes() 拉进对方构建图时仍指本仓 (见顶部路径注释)
-        local SLAM_PROTO_DIR = path.join(os.scriptdir(), "../proto")
-        local SLAM_PROTO_REL = path.relative(SLAM_PROTO_DIR, os.projectdir())
-        add_files(path.join(SLAM_PROTO_DIR, "slam_common/**/*.proto"), {
-            proto_rootdir = SLAM_PROTO_REL:gsub("%.%.", "__"),
-            proto_flags = {"-I" .. SLAM_PROTO_REL},
-            proto_public = true
-        })
+        -- slam_common 的 proto 已搬进 datatools_protos（rule 只在那里注册）；
+        -- 生成根 include 由 datatools_protos 的 proto_public 经 add_deps 传播。
         if is_plat("linux") then
             -- Linux: eCAL 6.1.1 deb，头/库都在系统默认路径（/usr/include、
             -- /usr/lib/x86_64-linux-gnu），无需 linkdirs。库名 = Windows 安装树同名
