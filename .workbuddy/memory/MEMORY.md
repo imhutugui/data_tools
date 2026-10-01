@@ -15,6 +15,17 @@
 ### ⚠️ R5 背压测试 flaky（别当回归信号）
 `test_backpressure.py` 负载下随机失败且失败用例不固定。根因：慢消费端用例依赖真实墙钟，`ack_timeout` 被拖到降级。**判回归先 `--ignore=datatools/tests/test_backpressure.py`。**
 
+## R3 统一帧格式（硬性，文档曾写错）
+
+三个后端（ZMQ / eCAL / WS-raw）**统一** ，
+打包入口 （），
+与 C++ （8）对齐；C++  取这 8B 前缀。
+例外：Foxglove v1 协议走  原生字段，不是自定义前缀。
+
+⚠️ R3 之前 ZMQ 只有 1B 前缀、时间戳靠 proto ；README/ARCHITECTURE
+都还留着旧描述（"ZMQ 未附加时间戳前缀"），2026-10-01 已按代码改正。改线上格式时
+**两份文档都要同步**，别只改一处。
+
 ## 通用 ROS→Protobuf 转换（R8，硬性）
 
 详见 `docs/GENERIC_ROS_CONVERTER.md`。核心：
