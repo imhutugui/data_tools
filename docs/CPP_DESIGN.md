@@ -343,7 +343,7 @@ xmake 内置 `protobuf.cpp` rule 生成 gencode 时**保持相对子目录层级
 | **1** | **proto 覆盖到 196 + eCAL 工具链验证** | — | ✅ 2026-10-01 完成（本文 §4.5） |
 | 2 | RosMsg 解析器移植（§3.1，含两陷阱 + Time/Duration 兜底） | 1 | ✅ 2026-10-01 完成（本机编译运行验证） |
 | 3 | CDR reader（§3.2，含 ROS1 通用化；补 ROS2 CDR 解码能力） | 2 | ✅ 2026-10-01 完成（本机编译运行验证） |
-| 4 | Reflection fill + Registry（§3.3 / §3.4） | 2,3 | 🟡 2026-10-01 Reflection fill 核心完成并验证；Registry 接消费端 + §9 入口待做 |
+| 4 | Reflection fill + Registry（§3.3 / §3.4） | 2,3 | ✅ 2026-10-01 完成：Reflection fill（Step 5 验证）+ `transform/generic.hpp`（`convert_generic` RawMessage 一句话入口 + `ConverterRegistry` fast-path 路由/兜底/告警去重，内置 2 个手写转换器已降级为 ROS1 fast path） |
 | 5 | 二进制一致性测试（§6） | 1–4 | ✅ 2026-10-01 完成：`test_crosscheck`（196 proto + whole_archive），ZF0701_0.db3 的 Imu/PointCloud2 各 15 条与 Python `SerializeToString()` **逐字节一致**（30/30 PASS） |
 
 **第 3 步优先于第 4 步的可演示性**：即便通用 Reflection fill 没写完，先把 ROS2 CDR 解码补上，

@@ -652,6 +652,11 @@ if has_config("tests") and has_config("source") then
     datatools_add_target("datatools_cpp_crosscheck_test", "binary", "tests/test_crosscheck.cpp", nil, true)
 end
 
+-- 生产链路入口自检: ConverterRegistry 路由 + convert_generic 兜底（§3.4/§9）。
+if has_config("tests") and has_config("source") then
+    datatools_add_target("datatools_cpp_registry_test", "binary", "tests/test_registry.cpp", nil, true)
+end
+
 -- R7 期 2: slam service 单测（同进程 server+client roundtrip，eCAL 专用）。
 -- 场景对齐 tools/_r7_verify.py（期 1 Python 验收）。
 if has_config("tests") and has_config("ecal") then

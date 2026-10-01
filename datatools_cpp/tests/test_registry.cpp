@@ -1,0 +1,386 @@
+// datatools_cpp — ConverterRegistry / convert_generic 自检（生产链路入口）。
+//
+// 覆盖：
+//   * ros1 Livox CustomMsg → 内置 fast path → PointCloud2 proto
+//   * ros1 Imu             → 内置 fast path → Imu proto
+//   * cdr Header           → 无人认领 → 通用兜底 → Header proto
+//   * cdr Imu              → fast path 不认领（仅 ros1）→ 通用兜底（含 orientation）
+//   * "命中不等于成功"：假 fast path 认领后失败 → 继续走后续路径
+//   * 不支持的类型：convert 返回 false（两次），clear_warned 可调
+//
+// 退出码: 0 全部通过；1 有失败。
+
+#include <datatools_cpp/transform/generic.hpp>
+#include <datatools_cpp/transform/convert.hpp>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/message.h>
+
+#include <sensor_msgs/msg/Imu.pb.h>
+#include <sensor_msgs/msg/PointCloud2.pb.h>
+#include <std_msgs/msg/Header.pb.h>
+
+namespace {
+
+using namespace datatools;  // 使 source::RawMessage 可用（对齐真实调用方写法）
+
+int g_failed = 0;
+int g_total = 0;
+
+void check(bool ok, const std::string& what) {
+    ++g_total;
+    if (!ok) {
+        ++g_failed;
+        std::fprintf(stderr, "  FAIL: %s\n", what.c_str());
+    }
+}
+
+// ---- 定位 msg_from_ros2 目录并写入 DATATOOLS_MSG_ROOT（同 test_generic.cpp）----
+void setup_msg_root() {
+    std::filesystem::path cur = std::filesystem::current_path();
+    while (!cur.empty()) {
+        std::filesystem::path cand =
+            cur / "proto" / "interfaces" / "msg_from_ros2";
+        std::error_code ec;
+        if (std::filesystem::is_directory(cand, ec)) {
+#ifdef _WIN32
+            _putenv_s("DATATOOLS_MSG_ROOT", cand.string().c_str());
+#else
+            setenv("DATATOOLS_MSG_ROOT", cand.string().c_str(), 1);
+#endif
+            return;
+        }
+        std::filesystem::path parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    std::fprintf(stderr, "  WARN: msg_from_ros2 目录未找到，兜底解码可能失败\n");
+}
+
+// ---- little-endian 写入助手 ----
+using Bytes = std::vector<uint8_t>;
+void put_u32(Bytes& b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFF));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    b.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    b.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+}
+void put_u64(Bytes& b, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+void put_f64(Bytes& b, double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, 8);
+    put_u64(b, bits);
+}
+
+// ---- RawMessage 便捷构造 ----
+// RawMessage 里全是 string_view，指向的存储必须活得比 raw 久：
+// schema/encoding 是按值传参的临时 string，必须存到 thread_local 里。
+source::RawMessage make_raw(std::string schema, std::string encoding,
+                            const Bytes& payload) {
+    thread_local std::string schema_store, encoding_store;
+    schema_store = std::move(schema);
+    encoding_store = std::move(encoding);
+    source::RawMessage raw;
+    raw.topic = "/t";
+    raw.schema_name = schema_store;
+    raw.message_encoding = encoding_store;
+    raw.schema_definition = "";  // 走本地 .msg 索引
+    raw.timestamp_ns = 1700000000500000LL;
+    raw.data = payload.data();
+    raw.size = payload.size();
+    return raw;
+}
+
+// ---- 反射读 double（"orientation.x" / "linear_acceleration.z"）----
+const google::protobuf::FieldDescriptor* resolve_leaf(
+    const google::protobuf::Message* root, const std::string& path,
+    const google::protobuf::Message*& leaf_msg) {
+    leaf_msg = root;
+    std::vector<std::string> parts;
+    std::string cur;
+    for (char ch : path) {
+        if (ch == '.') {
+            if (!cur.empty()) { parts.push_back(cur); cur.clear(); }
+        } else {
+            cur += ch;
+        }
+    }
+    if (!cur.empty()) parts.push_back(cur);
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        const auto* fd =
+            leaf_msg->GetDescriptor()->FindFieldByName(parts[i]);
+        if (!fd || fd->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE)
+            return nullptr;
+        leaf_msg = &leaf_msg->GetReflection()->GetMessage(*leaf_msg, fd);
+    }
+    return leaf_msg->GetDescriptor()->FindFieldByName(parts.back());
+}
+
+bool get_double(const google::protobuf::Message* m, const std::string& path,
+                double* out) {
+    const google::protobuf::Message* lm = nullptr;
+    const auto* fd = resolve_leaf(m, path, lm);
+    if (!fd) return false;
+    *out = lm->GetReflection()->GetDouble(*lm, fd);
+    return true;
+}
+
+// ═══════════════════════════════════════════════════════════
+// 合成载荷
+// ═══════════════════════════════════════════════════════════
+
+/// ros1 livox_ros_driver2/CustomMsg：2 个有效点。
+Bytes make_ros1_custommsg() {
+    Bytes b;
+    put_u32(b, 1);              // seq
+    put_u32(b, 1700000000u);    // stamp.secs
+    put_u32(b, 500000u);        // stamp.nsecs
+    const std::string frame = "livox_frame";
+    put_u32(b, static_cast<uint32_t>(frame.size()));
+    b.insert(b.end(), frame.begin(), frame.end());
+    put_u64(b, 1700000000500000ULL);  // timebase
+    put_u32(b, 2);              // point_num
+    b.push_back(0);             // lidar_id
+    b.push_back(0); b.push_back(0); b.push_back(0);  // rsvd[3]
+    put_u32(b, 2);              // count（points 数组长度，decode 会读）
+    const double pts[2][3] = {{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}};
+    const uint32_t off[2] = {0, 100};
+    const uint8_t refl[2] = {10, 20};
+    for (int i = 0; i < 2; ++i) {
+        put_u32(b, off[i]);
+        float xyz[3] = {static_cast<float>(pts[i][0]),
+                        static_cast<float>(pts[i][1]),
+                        static_cast<float>(pts[i][2])};
+        uint32_t bits[3];
+        std::memcpy(bits, xyz, sizeof(bits));
+        for (int k = 0; k < 3; ++k) put_u32(b, bits[k]);
+        b.push_back(refl[i]);  // reflectivity
+        b.push_back(0);        // tag
+        b.push_back(static_cast<uint8_t>(i));  // line
+    }
+    return b;
+}
+
+/// ros1 sensor_msgs/Imu：|a| = 1 g，角速度 0.01/0.02/0.03。
+Bytes make_ros1_imu() {
+    Bytes b;
+    put_u32(b, 1);              // seq
+    put_u32(b, 1700000000u);
+    put_u32(b, 123456789u);
+    const std::string frame = "livox_frame";
+    put_u32(b, static_cast<uint32_t>(frame.size()));
+    b.insert(b.end(), frame.begin(), frame.end());
+    for (int i = 0; i < 4; ++i) put_u64(b, 0);   // orientation
+    for (int i = 0; i < 9; ++i) put_u64(b, 0);   // orientation_covariance
+    for (double v : {0.01, 0.02, 0.03}) put_f64(b, v);
+    for (int i = 0; i < 9; ++i) put_u64(b, 0);   // angular_velocity_covariance
+    for (double v : {0.0, 0.0, 1.0}) put_f64(b, v);
+    for (int i = 0; i < 9; ++i) put_u64(b, 0);   // linear_acceleration_covariance
+    return b;
+}
+
+/// cdr std_msgs/msg/Header：stamp.sec=1, nanosec=2, frame_id="abc"。
+Bytes make_cdr_header() {
+    return {0x00, 0x01, 0x00, 0x00,
+            0x01, 0x00, 0x00, 0x00,
+            0x02, 0x00, 0x00, 0x00,
+            0x04, 0x00, 0x00, 0x00,
+            'a',  'b',  'c',  0x00};
+}
+
+/// cdr sensor_msgs/Imu：header + orientation(4 double) + 9 + angular(3) + 9 +
+/// linear(3) + 9，全部按 8 字节对齐拼装。
+Bytes make_cdr_imu() {
+    Bytes b;
+    b.insert(b.end(), {0x00, 0x01, 0x00, 0x00});  // 封装头
+    put_u32(b, 1700000000u);                      // stamp.sec
+    put_u32(b, 500000u);                          // stamp.nanosec
+    const std::string frame = "abc";
+    put_u32(b, static_cast<uint32_t>(frame.size() + 1));  // CDR len 含 \0
+    b.insert(b.end(), frame.begin(), frame.end());
+    b.push_back(0);
+    // ⚠️ 对齐相对**payload 起点**（封装头之后），不相对绝对偏移！
+    // payload 16 已 8 对齐 → orientation 前不补 pad。
+    // （曾按绝对偏移 20 补了 4 字节 pad，解码端 payload 相对对齐不认，
+    //   orientation.x 读到 pad 的 0x00000000_99999999 → 垃圾值。）
+    for (double v : {0.1, 0.2, 0.3, 0.4}) put_f64(b, v);  // orientation
+    for (int i = 0; i < 9; ++i) put_f64(b, 0.0);
+    for (double v : {0.01, 0.02, 0.03}) put_f64(b, v);    // angular_velocity
+    for (int i = 0; i < 9; ++i) put_f64(b, 0.0);
+    for (double v : {0.0, 0.0, 1.0}) put_f64(b, v);       // linear_acceleration
+    for (int i = 0; i < 9; ++i) put_f64(b, 0.0);
+    return b;
+}
+
+// ═══════════════════════════════════════════════════════════
+// 用例
+// ═══════════════════════════════════════════════════════════
+
+/// 假 fast path：认领一切含 "Imu" 的类型但恒失败（验证"命中不等于成功"）。
+bool fake_can(std::string_view schema_name, std::string_view) {
+    return schema_name.find("Imu") != std::string_view::npos;
+}
+bool fake_fail(const source::RawMessage&, std::unique_ptr<google::protobuf::Message>&) {
+    return false;
+}
+
+int run_registry_tests() {
+    using namespace datatools::transform;
+    setup_msg_root();
+
+    // --- 1. ros1 Livox CustomMsg → 内置 fast path ---
+    {
+        ConverterRegistry registry;
+        registry.register_builtin_fast_paths();
+        Bytes payload = make_ros1_custommsg();
+        source::RawMessage raw =
+            make_raw("livox_ros_driver2/CustomMsg", "ros1", payload);
+        std::unique_ptr<google::protobuf::Message> out;
+        check(registry.convert(raw, out), "registry: ros1 CustomMsg 转换成功");
+        auto* pcl = dynamic_cast<sensor_msgs::msg::pb::PointCloud2*>(out.get());
+        check(pcl != nullptr, "registry: ros1 CustomMsg → PointCloud2");
+        if (pcl) {
+            check(pcl->width() == 2 && pcl->point_step() == 20 &&
+                      pcl->fields_size() == 5,
+                  "registry: PointCloud2 宽度/步长/fields");
+            check(pcl->header().stamp().sec() == 1700000000 &&
+                      pcl->header().stamp().nanosec() == 500000,
+                  "registry: PointCloud2 header.stamp");
+            const std::string& blob = pcl->data();
+            float vals[3] = {0, 0, 0};
+            std::memcpy(vals, blob.data(), sizeof(vals));
+            check(blob.size() == 40 && vals[0] == 1.0f && vals[1] == 2.0f &&
+                      vals[2] == 3.0f,
+                  "registry: PointCloud2 首点 xyz");
+        }
+    }
+
+    // --- 2. ros1 Imu → 内置 fast path ---
+    {
+        ConverterRegistry registry;
+        registry.register_builtin_fast_paths();
+        Bytes payload = make_ros1_imu();
+        source::RawMessage raw = make_raw("sensor_msgs/Imu", "ros1", payload);
+        std::unique_ptr<google::protobuf::Message> out;
+        check(registry.convert(raw, out), "registry: ros1 Imu 转换成功");
+        auto* imu = dynamic_cast<sensor_msgs::msg::pb::Imu*>(out.get());
+        check(imu != nullptr, "registry: ros1 Imu → Imu proto");
+        if (imu) {
+            check(imu->angular_velocity().x() == 0.01 &&
+                      imu->linear_acceleration().z() == 1.0,
+                  "registry: Imu fast path 数值");
+        }
+    }
+
+    // --- 3. cdr Header → 无人认领 → 通用兜底 ---
+    {
+        ConverterRegistry registry;
+        registry.register_builtin_fast_paths();
+        Bytes payload = make_cdr_header();
+        source::RawMessage raw = make_raw("std_msgs/msg/Header", "cdr", payload);
+        std::unique_ptr<google::protobuf::Message> out;
+        check(registry.convert(raw, out), "registry: cdr Header 走兜底成功");
+        auto* hdr = dynamic_cast<std_msgs::msg::pb::Header*>(out.get());
+        check(hdr != nullptr, "registry: cdr Header → Header proto");
+        if (hdr) {
+            check(hdr->stamp().sec() == 1 && hdr->frame_id() == "abc",
+                  "registry: Header 兜底字段值");
+        }
+    }
+
+    // --- 4. cdr Imu → fast path 不认领（仅 ros1）→ 通用兜底（含 orientation）---
+    {
+        ConverterRegistry registry;
+        registry.register_builtin_fast_paths();
+        Bytes payload = make_cdr_imu();
+        source::RawMessage raw = make_raw("sensor_msgs/msg/Imu", "cdr", payload);
+        std::unique_ptr<google::protobuf::Message> out;
+        check(registry.convert(raw, out), "registry: cdr Imu 走兜底成功");
+        auto* imu = dynamic_cast<sensor_msgs::msg::pb::Imu*>(out.get());
+        check(imu != nullptr, "registry: cdr Imu → Imu proto");
+        if (imu) {
+            double ox = 0, oz = 0;
+            check(get_double(imu, "orientation.x", &ox) && ox == 0.1,
+                  "registry: cdr Imu 兜底含 orientation.x==0.1（fast path 不填）");
+            check(get_double(imu, "linear_acceleration.z", &oz) && oz == 1.0,
+                  "registry: cdr Imu 兜底 linear_acceleration.z==1.0");
+        }
+    }
+
+    // --- 5. "命中不等于成功"：假 fast path 认领 Imu 但恒失败 ---
+    {
+        ConverterRegistry registry;
+        registry.register_fast_path(&fake_can, &fake_fail);  // 抢在 builtin 之前
+        registry.register_builtin_fast_paths();
+
+        source::RawMessage raw1 =
+            make_raw("sensor_msgs/Imu", "ros1", make_ros1_imu());
+        // ⚠️ make_raw 里的 data 指向 payload；临时 Bytes 出了完整表达式就析构。
+        // raw1/raw2 必须各自持有一份命名 payload，否则 data 悬空（曾踩：合成
+        // 数据碰巧还在堆上导致偶发通过/失败，必须命名持有）。
+        Bytes payload1 = make_ros1_imu();
+        raw1.data = payload1.data();
+        raw1.size = payload1.size();
+        std::unique_ptr<google::protobuf::Message> out1;
+        check(registry.convert(raw1, out1) &&
+                  dynamic_cast<sensor_msgs::msg::pb::Imu*>(out1.get()) != nullptr,
+              "registry: 假 fast path 失败后 builtin 接手（ros1 Imu）");
+
+        source::RawMessage raw2 =
+            make_raw("sensor_msgs/msg/Imu", "cdr", make_cdr_imu());
+        Bytes payload2 = make_cdr_imu();
+        raw2.data = payload2.data();
+        raw2.size = payload2.size();
+        std::unique_ptr<google::protobuf::Message> out2;
+        check(registry.convert(raw2, out2) &&
+                  dynamic_cast<sensor_msgs::msg::pb::Imu*>(out2.get()) != nullptr,
+              "registry: 假 fast path 失败后兜底接手（cdr Imu）");
+    }
+
+    // --- 6. 不支持的类型：false（两次）+ clear_warned ---
+    {
+        ConverterRegistry registry;
+        registry.register_builtin_fast_paths();
+        source::RawMessage raw =
+            make_raw("foo/bar/Baz", "cdr", make_cdr_header());
+        std::unique_ptr<google::protobuf::Message> out;
+        check(!registry.convert(raw, out), "registry: 不支持类型返回 false");
+        check(!registry.convert(raw, out), "registry: 不支持类型第二次仍 false");
+        check(out == nullptr, "registry: 失败时 out 保持空（不半填充）");
+        registry.clear_warned();
+    }
+
+    // --- 7. convert_generic 单独入口 ---
+    {
+        source::RawMessage raw =
+            make_raw("std_msgs/msg/Header", "cdr", make_cdr_header());
+        std::unique_ptr<google::protobuf::Message> out;
+        check(convert_generic(raw, out), "convert_generic: 一句话入口成功");
+        check(out != nullptr &&
+                  out->GetDescriptor()->full_name() == "std_msgs.msg.pb.Header",
+              "convert_generic: 类型 full name");
+    }
+
+    if (g_failed == 0) {
+        std::printf("[registry] PASS (%d checks)\n", g_total);
+        return 0;
+    }
+    std::fprintf(stderr, "[registry] FAIL (%d/%d)\n", g_failed, g_total);
+    return 1;
+}
+
+}  // namespace
+
+int main() {
+    return run_registry_tests();
+}
