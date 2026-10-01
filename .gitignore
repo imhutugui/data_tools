@@ -47,3 +47,6 @@ __pycache__/
 # ---- IDE ----
 .vscode/
 .idea/
+
+# ---- 交叉比对测试数据（由 datatools/tests/gen_crosscheck_data.py 现场生成）----
+datatools_cpp/tests/crosscheck_data.tsv
