@@ -455,12 +455,26 @@ def _swallow_future_exception(fut) -> None:
 
 
 def _extract_schema_name(schema_desc: str) -> str:
-    """从 base64 编码的 FileDescriptorSet 提取 schema 名称。"""
+    """
+    从 base64 编码的 FileDescriptorSet 里取出本体 message 全名。
+
+    以前这里写死 ``return ""``——那时传进来的压根不是 FDS（是 schema_name 字符串），
+    没法解。现在 advertise 传的是真 FDS（见 ``Context._schema_desc_for``），
+    可以拿出形如 ``sensor_msgs.msg.pb.Imu`` 的全名给纯 WS 模式用。
+    """
     if not schema_desc:
         return ""
     try:
-        b64 = base64.b64decode(schema_desc)
-        # 简化：直接返回空，实际应由 Foxglove 端解析
-        return ""
-    except Exception:
+        from google.protobuf import descriptor_pb2
+
+        fds = descriptor_pb2.FileDescriptorSet()
+        fds.ParseFromString(base64.b64decode(schema_desc))
+        if not fds.file:
+            return ""
+        # 拓扑序里本体排在最后
+        f = fds.file[-1]
+        if not f.message_type:
+            return ""
+        return f"{f.package}.{f.message_type[0].name}"
+    except Exception:                                # noqa: BLE001
         return ""

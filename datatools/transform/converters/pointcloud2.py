@@ -109,6 +109,8 @@ class PointCloud2Converter(TopicConverter):
         data: bytes,
         timestamp_ns: int,
         message_encoding: str = "cdr",
+        schema_definition: bytes = b"",
+        schema_name: str = "",
     ) -> Optional[ConvertedMessage]:
         if not _PROTO_AVAILABLE:
             return None

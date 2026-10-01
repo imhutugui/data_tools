@@ -370,10 +370,15 @@ def parse_cdr_odometry(data: bytes) -> Optional[Dict[str, Any]]:
       child_frame_id:  string
       pose.pose.position: 3 x float64
       pose.pose.orientation: 4 x float64
-      pose.covariance: 9 x float64
+      pose.covariance: 36 x float64   (6x6 矩阵，不是 9！)
       twist.twist.linear: 3 x float64
       twist.twist.angular: 3 x float64
-      twist.covariance: 9 x float64
+      twist.covariance: 36 x float64  (同上)
+
+    ⚠️ covariance 是 **float64[36]**（6x6 行主序），不是 9。历史上这里写成 9，
+    导致其后所有字段整体错位 27*8=216 字节，linear/angular 读到的是协方差里的
+    垃圾值且不报错——极难定位。这个值由 geometry_msgs/PoseWithCovariance.msg
+    决定，改这里前先去看 .msg 定义。
     """
     try:
         r = CdrReader(data)
@@ -389,15 +394,15 @@ def parse_cdr_odometry(data: bytes) -> Optional[Dict[str, Any]]:
         px, py, pz = r.float64(), r.float64(), r.float64()
         # pose.pose.orientation
         qx, qy, qz, qw = r.float64(), r.float64(), r.float64(), r.float64()
-        # pose.covariance (9)
-        cov = [r.float64() for _ in range(9)]
+        # pose.covariance (36)
+        cov = [r.float64() for _ in range(36)]
 
         # twist.twist.linear
         vx, vy, vz = r.float64(), r.float64(), r.float64()
         # twist.twist.angular
         wx, wy, wz = r.float64(), r.float64(), r.float64()
-        # twist.covariance (9)
-        cov_t = [r.float64() for _ in range(9)]
+        # twist.covariance (36)
+        cov_t = [r.float64() for _ in range(36)]
 
         return {
             "timestamp": timestamp,

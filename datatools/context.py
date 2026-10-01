@@ -29,6 +29,35 @@ from datatools.transform.registry import ConverterRegistry
 _logger = get_logger(__name__)
 
 
+def _schema_desc_for(schema_name: str) -> str:
+    """
+    把 ROS 类型名换成 advertise 要用的 schema：base64(FileDescriptorSet)。
+
+    ⚠️ 历史上这里直接把 **schema_name 当 schema_desc 传**（``"sensor_msgs/msg/Imu"``），
+    而 advertise 第二参要的是 **base64 编码的 FileDescriptorSet**。后果：
+    消费端拿不到 .proto，Foxglove Studio 无法解码任何 topic；更糟的是 schema_name
+    是合法 base64 字符的样子，解码一路静默产出垃圾，没人报错。
+
+    python 侧实现在 :mod:`datatools.transform.proto_fds`，C++ 侧同能力在
+    ``datatools_cpp/include/datatools_cpp/proto_schema.hpp``——两边语义必须一致，
+    否则同一个 topic 在两个后端的 schema 会打架。
+    """
+    if not schema_name:
+        return ""
+    try:
+        from datatools.transform.proto_fds import fds_b64_for, proto_class_for
+    except Exception:  # noqa: BLE001  protobuf 不可用时退回无 schema
+        return ""
+    cls = proto_class_for(schema_name)
+    if cls is None:
+        # 该类型没有对应 proto（或压根没 gencode）→ 明确传空，别传名字
+        return ""
+    try:
+        return fds_b64_for(cls)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 @dataclass
 class Config:
     """框架配置。"""
@@ -210,7 +239,7 @@ class Context:
             for t in topics:
                 if self._config.topic_filter and t.name not in self._config.topic_filter:
                     continue
-                ch = backend.advertise(t.name, t.schema_name)
+                ch = backend.advertise(t.name, _schema_desc_for(t.schema_name))
                 self._channel_map[backend.name][t.name] = ch
             _logger.info("[ctx] Backend '%s' started with %d channels", backend.name, len(self._channel_map[backend.name]))
 

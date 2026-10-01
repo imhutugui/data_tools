@@ -66,6 +66,8 @@ class LivoxCustomMsgConverter(TopicConverter):
         data: bytes,
         timestamp_ns: int,
         message_encoding: str = "cdr",
+        schema_definition: bytes = b"",
+        schema_name: str = "",
     ) -> Optional[ConvertedMessage]:
         if not _PROTO_AVAILABLE:
             return None
@@ -228,7 +230,7 @@ class LivoxCustomMsgConverter(TopicConverter):
 
 def _accept_point(x: float, y: float, z: float) -> bool:
     """是否保留该点。
-
+
     ⚠️ R6 契约（DATATOOLS_REQUIREMENTS.md）：**NaN/inf 原样保留，不做清洗**。
     slam_common 抽取时原样保留（apps/slam_runner/main.cpp 注释明确），proto3
     float 能表示 NaN/inf —— 过滤会让逐点索引错位、t_offset 对不上点。

@@ -62,6 +62,10 @@ _SCALARS = set(_PRIMITIVES) | _TIME_TYPES | {"string"}
 _SEP_RE = re.compile(r"^=+\s*$")
 _MSG_RE = re.compile(r"^MSG:\s*(\S+)\s*$")
 
+# 常量声明 ``TYPE NAME = value``。不能用 ``"=" in line``：有界数组
+# ``uint8[<=3] bounded_nums`` 里也有等号，会被误吞。
+_CONST_RE = re.compile(r"^\s*(\S+)\s+([A-Za-z_]\w*)\s*=\s*(.*?)\s*$")
+
 
 @dataclass
 class Ros1Field:
@@ -94,26 +98,37 @@ def _parse_type(type_str: str) -> Tuple[str, bool, Optional[int]]:
 
 
 def _parse_fields(lines: List[str]) -> List[Ros1Field]:
+    """
+    解析字段列表。
+
+    ⚠️ 两处都是踩过的坑：
+
+    1. **默认值语法第三列**：``float64 x 0`` 里 ``0`` 是默认值，字段名只有 ``x``。
+       把 ``"x 0"`` 当字段名，后续按名回填时全部查不到（值被静默丢弃）。
+    2. **常量判断不能用 ``"=" in rest``**：有界数组 ``uint8[<=3] bounded_nums``
+       里就有 ``=``，会被误判成常量整行丢掉。用正则保证 ``=`` 紧跟标识符。
+    """
     fields: List[Ros1Field] = []
     for raw in lines:
         # 去掉 '#' 注释
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
-        parts = line.split(None, 1)
-        if len(parts) < 2:
-            continue
-        type_str, rest = parts[0], parts[1].strip()
-        if "=" in rest:  # 常量: TYPE NAME=value
-            name, _, value = rest.partition("=")
-            base, arr, alen = _parse_type(type_str)
+
+        m = _CONST_RE.match(line)
+        if m:                                        # 常量: TYPE NAME=value
+            base, arr, alen = _parse_type(m.group(1))
             fields.append(Ros1Field(
-                name=name.strip(), base_type=base, array=arr, array_len=alen,
-                is_constant=True, constant=value.strip(),
+                name=m.group(2), base_type=base, array=arr, array_len=alen,
+                is_constant=True, constant=m.group(3).strip(),
             ))
             continue
-        base, arr, alen = _parse_type(type_str)
-        fields.append(Ros1Field(name=rest, base_type=base, array=arr, array_len=alen))
+
+        parts = line.split()                  # [类型, 字段名, (默认值…)]
+        if len(parts) < 2:
+            continue
+        base, arr, alen = _parse_type(parts[0])
+        fields.append(Ros1Field(name=parts[1], base_type=base, array=arr, array_len=alen))
     return fields
 
 
