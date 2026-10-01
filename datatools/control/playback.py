@@ -93,7 +93,10 @@ class PlaybackControl:
             return
 
         if log_time_ns < self._last_ns:
-            # 时间戳乱序（多 topic 交替）—— 仅更新 last，不 sleep
+            # log_time 回退（真乱序 / 不同时钟域）：立即发（不 sleep），
+            # 等价于补发迟到消息；不更新基准 _base_ns，后续消息节拍不受影响。
+            # 注意：有序数据流（mcap 录制器保证 / db3 ORDER BY timestamp）
+            # 不会触发此分支，多 topic 交替时 log_time 仍单调递增。
             self._last_ns = log_time_ns
             return
 

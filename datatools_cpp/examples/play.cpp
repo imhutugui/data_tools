@@ -11,8 +11,15 @@
 //   --endpoint <addr>  ZMQ PUB 绑定地址（默认 tcp://*:5556；仅 zmq 后端）
 //   --topic <name>     只回放指定 topic（可重复）
 //   --limit N          最多发布 N 条后退出（0 = 不限）
-//   --speed X          回放倍速（0 = 尽快跑，默认 0；>0 按数据 log_time 时间轴）
+//   --speed X          回放倍速（默认 1.0 = 按录制频率实时回放；
+//                      0 = 尽快跑不限速；>1 快进；<1 慢放）
 //   --hwm N            ZMQ high-water mark（默认 10000）
+//
+// 实时回放（speed=1.0）语义：所有 topic 共享同一条录制时间轴（首条消息
+// log_time 为基准），逐条 sleep_until(基准墙钟 + (log_time-base)/speed)。
+// 录制时 10Hz 雷达 / 200Hz IMU 交替写入 → 回放时 1 秒内均匀发出 10 帧雷达
+// + 200 条 IMU，各 topic 频率与录制频率一致。绝对时间对齐，单条误差不累计。
+// 前提：消息流按 log_time 全局有序（mcap 录制器保证；db3 有 ORDER BY timestamp）。
 //
 // ⚠️ 链接契约：本 binary 按字符串名查任意 proto 类型，
 //    xmake 里必须走 datatools_add_target(..., whole_archive_protos=true)。
@@ -27,6 +34,10 @@
 #include <datatools_cpp/source/rosbag2_reader.hpp>
 #include <datatools_cpp/transform/generic.hpp>
 #include <datatools_logging.hpp>
+
+#if defined(DATATOOLS_CPP_PLATFORM_WINDOWS)
+#include <windows.h>
+#endif
 
 #include <chrono>
 #include <cstring>
@@ -46,7 +57,7 @@ struct Options {
     std::string endpoint = "tcp://*:5556";
     std::vector<std::string> topics;
     long long limit = 0;   // 0 = 不限
-    double speed = 0.0;    // 0 = 尽快
+    double speed = 1.0;    // 1.0 = 实时（录制频率）；0 = 尽快
     int hwm = 10000;
 };
 
@@ -237,24 +248,48 @@ int main(int argc, char* argv[]) {
 
     RunStats stats;
     stats.t0 = std::chrono::steady_clock::now();
-    int64_t first_log_ns = std::numeric_limits<int64_t>::min();
+    int64_t base_log_ns = 0;          // 首条消息 log_time = 时间轴基准
     long long published_this_run = 0;
+    long long ts_regressions = 0;     // log_time 回退计数（乱序保护）
+
+#if defined(DATATOOLS_CPP_PLATFORM_WINDOWS)
+    // Windows 默认定时器粒度 ~15.6ms，200Hz（5ms 间隔）回放会成簇抖动；
+    // timeBeginPeriod(1) 提到 ~1-2ms。RAII 保证进程退出前恢复。
+    struct TimePeriodGuard {
+        TimePeriodGuard() {
+            HMODULE winmm = LoadLibraryA("winmm.dll");
+            if (winmm) {
+                auto fn = reinterpret_cast<HRESULT(WINAPI*)(UINT)>(
+                    reinterpret_cast<void*>(
+                        GetProcAddress(winmm, "timeBeginPeriod")));
+                if (fn) fn(1);
+                // 不 FreeLibrary：精度需保持到进程结束
+            }
+        }
+    };
+    TimePeriodGuard tp_guard;
+#endif
 
     auto handler = [&](const source::RawMessage& raw) -> bool {
         ++stats.read;
 
-        // 时间轴回放（speed>0 时按数据 log_time 节流）
+        // ── 时间轴回放：所有 topic 共享同一条录制时间轴 ──
+        // target_wall = t0 + (log_time - base_log_ns) / 1e9 / speed。
+        // 绝对时间对齐（sleep_until），单条误差不累计；speed=0 跳过节流。
         if (opt.speed > 0.0 && raw.log_time_ns > 0) {
-            if (first_log_ns == std::numeric_limits<int64_t>::min()) {
-                first_log_ns = raw.log_time_ns;
-            } else if (opt.speed > 0) {
-                double data_s =
-                    static_cast<double>(raw.log_time_ns - first_log_ns) / 1e9;
-                double wall_s = stats.duration_s();
-                double target = data_s / opt.speed;
-                if (target > wall_s) {
-                    std::this_thread::sleep_for(
-                        std::chrono::duration<double>(target - wall_s));
+            if (base_log_ns == 0) {
+                base_log_ns = raw.log_time_ns;
+            } else if (raw.log_time_ns < base_log_ns) {
+                // 时间戳早于基准（首条前乱序写入的小概率脏数据）→ 立即补发
+                ++ts_regressions;
+            } else {
+                auto target = stats.t0 +
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(
+                            static_cast<double>(raw.log_time_ns - base_log_ns) /
+                            1e9 / opt.speed));
+                if (target > std::chrono::steady_clock::now()) {
+                    std::this_thread::sleep_until(target);
                 }
             }
         }
@@ -293,6 +328,11 @@ int main(int argc, char* argv[]) {
     }
 
     std::printf("=== 完成: %s\n", stats.summary().c_str());
+    if (ts_regressions > 0) {
+        LOGF(W, "%lld 条消息 log_time 早于时间轴基准（乱序），已立即补发；"
+                "1 秒窗口内的均匀性对这些条目不保证",
+             ts_regressions);
+    }
     std::fflush(stdout);
     LOGF(I, "play 结束: %s", stats.summary().c_str());
     return 0;
