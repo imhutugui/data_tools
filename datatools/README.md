@@ -117,18 +117,24 @@ consumer.start();
 
 ## 线上消息格式
 
-### ZMQ（默认）
-多帧消息，`send_multipart([topic, payload])`：
-- Frame 0：topic 名称（UTF-8）
-- Frame 1：`[1B schema_version] + [标准 ROS2 protobuf payload]`
+三个后端统一走 **R3 帧格式** `[8B 大端 timestamp_ns][1B schema_ver][protobuf payload]`
+（打包见 `datatools/backend/frame_format.py::pack_frame()`，与 C++ 侧 `TS_PREFIX_SIZE` 对齐）。
+发布端把时间戳写入 8B 前缀，消费端不用解析 protobuf 就能拿到它做传感器同步。
 
-> 时间戳：ZMQ 帧未附加独立时间戳前缀，原始时间戳在 protobuf 的 `header.stamp`（`sec` + `nanosec`）字段内。
+### ZMQ（默认）
+多帧消息，`send_multipart([topic, frame])`：
+- Frame 0：topic 名称（UTF-8）
+- Frame 1：R3 帧 `[8B BE ts][1B ver][protobuf payload]`
+
+C++ 消费端的 `TopicMessage.timestamp_ns` 即取自这 8B 前缀（`payload` 已剥掉前缀）。
 
 ### eCAL
-单帧消息：`[8B 大端时间戳 (ns)] + [protobuf payload]`
+单帧消息：R3 帧 `[8B BE ts][1B ver][protobuf payload]`
 
-### Foxglove WebSocket
-Binary frame：`[8B 大端时间戳 (ns)] + [protobuf payload]`
+### WebSocket
+- **raw 协议**：binary frame，R3 帧（同上）
+- **Foxglove v1 协议**：走 Foxglove 原生字段（`send_message(fid, timestamp_ns, payload)`），
+  时间戳由协议字段承载，不是自定义前缀
 
 ## 支持的消息类型
 
