@@ -17,14 +17,17 @@
 
 ## R3 统一帧格式（硬性，文档曾写错）
 
-三个后端（ZMQ / eCAL / WS-raw）**统一** ，
-打包入口 （），
-与 C++ （8）对齐；C++  取这 8B 前缀。
-例外：Foxglove v1 协议走  原生字段，不是自定义前缀。
+三个后端（ZMQ / eCAL / WS-raw）**统一** `[8B 大端 timestamp_ns][1B schema_ver][protobuf payload]`，
+打包入口 `datatools/backend/frame_format.py::pack_frame()`（`struct.pack(">qB", ts, ver)`），
+与 C++ `TS_PREFIX_SIZE`（8）对齐；C++ `TopicMessage.timestamp_ns` 取这 8B 前缀。
+例外：Foxglove v1 协议走 `send_message(fid, ts, payload)` 原生字段，不是自定义前缀。
 
-⚠️ R3 之前 ZMQ 只有 1B 前缀、时间戳靠 proto ；README/ARCHITECTURE
+⚠️ R3 之前 ZMQ 只有 1B 前缀、时间戳靠 proto `header.stamp`；README/ARCHITECTURE
 都还留着旧描述（"ZMQ 未附加时间戳前缀"），2026-10-01 已按代码改正。改线上格式时
 **两份文档都要同步**，别只改一处。
+
+⚠️ 教训：用 bash `python -c "..."` 写含反引号的中文 md 会被**命令替换静默吞掉内联代码**，
+`\ufffd` 自检查不出来（不是坏字符，是内容消失）。写 md 一律用 Edit/Write 工具，别走 bash。
 
 ## 通用 ROS→Protobuf 转换（R8，硬性）
 
