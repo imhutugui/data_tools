@@ -270,13 +270,23 @@ class Backend(ABC):
 
 **各后端线上消息格式**（消费端需要对应解析）：
 
+三个后端统一走 **R3 帧格式**（R3 已落地，见 NEXT_STEPS P2-1）：
+
+```
+[8B 大端 timestamp_ns][1B schema_ver][protobuf payload]
+```
+
+打包见 `datatools/backend/frame_format.py::pack_frame()`，与 C++ 侧 `TS_PREFIX_SIZE` 对齐。
+
 | 后端 | 线上格式 | 时间戳位置 |
 |---|---|---|
-| **ZMQ** | 多帧：`[topic_utf8, [0x01+protobuf_payload]]` | 在 protobuf 消息的 `header.stamp` 字段内 |
-| **eCAL** | 单帧：`[8B_big_endian_timestamp_ns + protobuf_payload]` | payload 前 8 字节 |
-| **WebSocket** | binary frame：`[8B_big_endian_timestamp_ns + protobuf_payload]` | frame 前 8 字节 |
+| **ZMQ** | 多帧：`[topic_utf8, R3帧]` | R3 帧头前 8 字节（C++ `TopicMessage.timestamp_ns` 取自此处） |
+| **eCAL** | 单帧：`R3帧` | 同上 |
+| **WebSocket** | binary frame：`R3帧`（raw 协议） | 同上；Foxglove v1 协议走原生字段，时间戳由协议承载 |
 
-> **设计说明**：eCAL 和 WebSocket 的时间戳是额外附加的 8 字节前缀，方便消费端在不解析 protobuf 的情况下快速获取时间戳做同步；ZMQ 的时间戳已编码在 protobuf 消息的 `header.stamp` 字段内（标准 ROS2 结构），通过 1B schema_version 前缀 + payload 传递。
+> **设计说明**：时间戳统一由发布端写入 8B 前缀，消费端不用解析 protobuf 就能拿到它做
+> 传感器同步。`[1B schema_ver]`（默认 `0x01` = 标准 ROS2 proto）保留用于后续格式演进。
+> 注意：R3 之前 ZMQ 只带 1B 前缀、时间戳靠 `header.stamp`，该表曾按旧格式描述，现已统一。
 
 #### PlaybackControl（`control/playback.py`）
 
