@@ -44,6 +44,9 @@ pip install mcap mcap-ros2-pb3 protobuf pyzmq click pyyaml
 python -m datatools list /path/to/data.mcap
 python -m datatools list /path/to/data.bag
 
+# 2b. 机器可读输出（供 slam_runner 子进程消费，字段名锁定，见文末「对外接口契约」）
+python -m datatools list /path/to/data.mcap --json
+
 # 3. 启动 ZMQ 发布端（默认 5555 端口）
 python -m datatools serve /path/to/data.mcap --backend zmq
 
@@ -209,4 +212,40 @@ datatools/
 │   ├── standalone_odometry/  # ⚠️ 已废弃
 │   └── datatools/msg/        # ⚠️ 已废弃（旧 NavMsgs.proto）
 └── tests/
+
+## 对外接口契约（子进程对接）
+
+datatools 作为 slam_common `slam_runner` 的数据源子进程，有两个锁定契约（详见
+slam_common `docs/WEB_DATASET_WORKFLOW_DESIGN.md` §5.3），字段名改动会直接破坏对接：
+
+### D-1：`list --json`（机器可读数据集清单）
+
+向 stdout 打印**单个** JSON 对象，供调用方程序化读取：
+
+```json
+{"file": "/path/to/data.mcap",
+ "duration_ns": 200281791372,
+ "topics": [{"name": "/imu", "schema": "sensor_msgs/msg/Imu", "count": 40064, "hz": 200.038}]}
+```
+
+- `duration_ns`：文件首末消息时间差（ns）；拿不到为 `null`（不臆造）。
+- `topics[].hz`：由 `count / (duration_ns/1e9)` 估算；`duration_ns` 为 null 时该键省略。
+- **stdout 除这一个对象外不得有任何其它内容**：lpp 日志在该路径下被抬到 WARNING、转 stderr，
+  确保 JSON 不被污染。调用方直接 `json.loads(stdout.strip())` 即可。
+- 只读容器索引（db3 的 SQL `MIN/MAX(timestamp)`、mcap 的 summary Statistics、ros1 的
+  CHUNK_INFO），**不解码任何消息载荷**。
+
+### D-2：`serve` 就绪行（启动同步）
+
+`serve` 在 `ctx.start()` 之后、发布循环之前，逐后端向 stdout 打印一行就绪 JSON：
+
+```json
+{"event": "ready", "bind": "tcp://*:5555"}
+```
+
+- `bind` 为各后端实际绑定地址：ZMQ `tcp://*/ipc://`、WS `ws://host:port`、
+  eCAL `ecal://<process_name>`；未启动/绑定失败时为 `""`。
+- 消费端逐行读 stdout，非 JSON 行（横幅、统计）自然跳过；读到 `ready` 即认为已可连接订阅，
+  **不必猜端口再探测**。
+- 错误路径（bind 失败）在打印前抛异常，不会打出 `ready`。
 ```

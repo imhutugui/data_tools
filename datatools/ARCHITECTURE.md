@@ -905,6 +905,9 @@ python -m datatools list /path/to/data.mcap
 
 # 按名称过滤
 python -m datatools list /path/to/data.mcap --filter imu
+
+# 机器可读输出（供 slam_runner 子进程消费，字段名锁定，详见 §9.4）
+python -m datatools list /path/to/data.mcap --json
 ```
 
 ### 9.2 启动服务
@@ -933,6 +936,10 @@ python -m datatools serve --config config.yaml
 
 # IPC 模式（Linux 共享内存，性能更高）
 python -m datatools serve /path/to/data.mcap --ipc
+
+# 启动就绪行（D-2，供消费端子进程同步，详见 §9.4）：
+#   ctx.start() 后、发布循环前，逐后端打印 {"event":"ready","bind":"<实际地址>"}
+#   消费端逐行读 stdout 即可做启动同步，不必猜端口再探测
 ```
 
 #### 9.2.1 C++ 播放器（`datatools_cpp_play`）等价命令
@@ -957,6 +964,42 @@ python -m datatools serve /path/to/data.mcap --ipc
 
 - `Ctrl+C` 优雅退出，调用 `ctx.stop()` 释放资源
 - 数据源读完后自动退出，打印 `RunStats.summary()`
+
+### 9.4 对外接口契约（子进程对接）
+
+datatools 作为 slam_common `slam_runner` 的数据源子进程，有两个锁定契约
+（字段名改动会直接破坏对接）：
+
+**D-1 — `list --json`（机器可读数据集清单）**
+
+向 stdout 打印**单个** JSON 对象：
+
+```json
+{"file": "/path/to/data.mcap",
+ "duration_ns": 200281791372,
+ "topics": [{"name": "/imu", "schema": "sensor_msgs/msg/Imu", "count": 40064, "hz": 200.038}]}
+```
+
+- `duration_ns`：文件首末消息时间差（ns）；拿不到为 `null`（不臆造）。
+- `topics[].hz`：由 `count / (duration_ns/1e9)` 估算；`duration_ns` 为 null 时该键省略。
+- **stdout 除这一个对象外不得有任何其它内容**：lpp 日志在该路径下被抬到 WARNING、
+  转 stderr，确保 JSON 不被污染。调用方直接 `json.loads(stdout.strip())` 即可。
+- 实现只读容器索引（`DataSource.time_range_ns()`）：db3 走 SQL `MIN/MAX(timestamp)`、
+  mcap 优先 summary Statistics 兜底一遍遍历、ros1 用 CHUNK_INFO，**不解码任何载荷**。
+
+**D-2 — `serve` 就绪行（启动同步）**
+
+`serve` 在 `ctx.start()` 之后、发布循环之前，逐后端向 stdout 打印一行就绪 JSON：
+
+```json
+{"event": "ready", "bind": "tcp://*:5555"}
+```
+
+- `bind` 为各后端实际绑定地址（`Backend.bind_address`）：ZMQ `tcp://*/ipc://`、
+  WS `ws://host:port`、eCAL `ecal://<process_name>`；未启动/绑定失败为 `""`。
+- 消费端逐行读 stdout，非 JSON 行（横幅、统计）自然跳过；读到 `ready` 即认为可连接订阅，
+  **不必猜端口再探测**。
+- 错误路径（bind 失败）在打印前抛异常，不会打出 `ready`。
 
 ---
 
