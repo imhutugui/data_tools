@@ -258,6 +258,10 @@ class MsgFileIndex:
             return self
         self._loaded = True
         if not os.path.isdir(self.root):
+            # 目录不存在也要注入内置定义：.msg 语料是外部克隆物，新克隆的
+            # 仓库里没有它，但 builtin_interfaces 是**内置事实**，缺了它
+            # 整棵依赖 Header/Time 的类型树都解不出来。
+            self._inject_builtins()
             return self
 
         for dirpath, _dirnames, filenames in os.walk(self.root):
@@ -279,9 +283,13 @@ class MsgFileIndex:
                     continue
                 self._defs[full] = _parse_lines(lines, pkg)
         # 兜底注入：builtin_interfaces 通常是 .msg 仓库里缺的那一块
+        self._inject_builtins()
+        return self
+
+    def _inject_builtins(self) -> None:
+        """注入内置类型定义（不覆盖已有的）。"""
         for full, fields in _BUILTIN_DEFS.items():
             self._defs.setdefault(full, list(fields))
-        return self
 
     # -- 查询 --
     def get(self, type_name: str) -> Optional[List[RosMsgField]]:
