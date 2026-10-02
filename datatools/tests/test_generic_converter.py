@@ -33,6 +33,7 @@ from datatools.transform.rosmsg_defs import (
     get_default_index,
     normalize_ref,
     resolve_type,
+    type_to_pkg,
 )
 from datatools.transform.proto_fds import (
     build_file_descriptor_set,
@@ -41,6 +42,33 @@ from datatools.transform.proto_fds import (
 )
 from datatools.transform.converters.generic import GenericRosConverter
 from datatools.transform.converters.odometry import OdometryConverter
+
+
+# ---- .msg 语料守卫 ------------------------------------------------
+# 通用转换器的 **db3 路径**（容器里只有类型名、没有定义文本）完全依赖
+# ``proto/interfaces/msg_from_ros2/`` 这个本地 .msg 仓库。该目录是外部克隆物
+# 且被 .gitignore 排除，新克隆的仓库里没有它 —— 此时这些用例无法验证，跳过
+# 而不是报一堆无法理解的失败。
+#
+# 恢复方式：把 ROS2 common_interfaces 的 .msg 放到
+#   proto/interfaces/msg_from_ros2/common_interfaces/<pkg>/msg/*.msg
+# 内联定义路径（MCAP）的用例不受影响，它们不依赖本地语料。
+# tf2_msgs 是仓库里自带的少量样本（未被 gitignore），它的存在**不能**说明
+# 完整语料到位；真正的判据是标准包（sensor_msgs/nav_msgs/...）是否已加载。
+_STD_MARKER_PKGS = ("sensor_msgs", "nav_msgs", "geometry_msgs", "std_msgs")
+_HAS_MSG_CORPUS = any(
+    type_to_pkg(t) in _STD_MARKER_PKGS for t in get_default_index().known_types()
+)
+
+
+requires_msg_corpus = pytest.mark.skipif(
+    not _HAS_MSG_CORPUS,
+    reason=(
+        "缺少本地 .msg 语料 proto/interfaces/msg_from_ros2/common_interfaces/ "
+        "（外部克隆物，被 .gitignore 排除）。db3 路径的用例无法运行；"
+        "请补齐该目录后重跑。"
+    ),
+)
 
 
 SEC = 1700000123
@@ -158,6 +186,7 @@ def _create_db3(path: str, rows):
         conn.close()
 
 
+@requires_msg_corpus
 def test_db3_without_definition_text_still_converts(tmp_path):
     """
     db3 不带 msg 定义文本时，必须靠本地 .msg 索引兜底解出来。
@@ -246,6 +275,7 @@ def test_index_contains_builtin_time():
     "visualization_msgs/msg/MarkerArray",
     "livox_ros_driver2/msg/CustomMsg",
 ])
+@requires_msg_corpus
 def test_resolve_standard_types(type_name):
     tree = resolve_type(type_name)
     assert tree is not None, f"{type_name} 依赖缺失"
@@ -254,6 +284,7 @@ def test_resolve_standard_types(type_name):
     assert tree.order[-1] == normalize_ref(type_name)
 
 
+@requires_msg_corpus
 def test_resolve_normalizes_ros1_style_name():
     """ROS1 bag 里 schema_name 写作 sensor_msgs/Imu。"""
     assert normalize_ref("sensor_msgs/Imu") == "sensor_msgs/msg/Imu"
@@ -311,6 +342,7 @@ def test_fds_is_decodable():
 # ═══════════════════════════════════════════════════════════
 # 通用转换器：交叉比对手写 converter
 # ═══════════════════════════════════════════════════════════
+@requires_msg_corpus
 def test_generic_matches_handwritten_odometry():
     """
     同一份 CDR，通用 vs 手写，业务字段必须一致。
@@ -356,6 +388,7 @@ def test_generic_matches_handwritten_odometry():
     assert b.header.stamp.nanosec == NSEC
 
 
+@requires_msg_corpus
 def test_generic_handles_nested_and_repeated():
     """tf2_msgs/TFMessage：嵌套数组 + 内部动词 Geometry。"""
     from mcap_ros2._cdr import CdrWriter
@@ -400,12 +433,14 @@ def test_generic_never_raises_on_garbage():
                             schema_name="sensor_msgs/msg/Imu") is None
 
 
+@requires_msg_corpus
 def test_can_convert_is_false_for_unsupported():
     conv = GenericRosConverter()
     assert conv.can_convert("sensor_msgs/msg/Imu") is True
     assert conv.can_convert("no_such_pkg/msg/Nope") is False
 
 
+@requires_msg_corpus
 def test_schema_desc_attached():
     out = GenericRosConverter().convert(
         "/odom", _make_odometry_cdr(), 0, "cdr",
@@ -526,6 +561,7 @@ def test_bounded_array_not_mistaken_for_constant(parser_fn):
     assert fields[0].is_constant is True and fields[0].constant == "7"
 
 
+@requires_msg_corpus
 def test_msg_default_value_syntax():
     """
     ``float64 x 0`` 的 ``0`` 是 ROS 默认值，不是字段名的一部分。
@@ -542,6 +578,7 @@ def test_msg_default_value_syntax():
 # ═══════════════════════════════════════════════════════════
 # 注册表兜底路由
 # ═══════════════════════════════════════════════════════════
+@requires_msg_corpus
 def test_registry_routes_unknown_type_to_generic():
     """tf2 这类没有任何手写 converter 的类型，必须能被兜底接住。"""
     from datatools.source.base import RawMessage

@@ -555,6 +555,8 @@ def stub_ecal(monkeypatch):
     return core
 
 
+@pytest.mark.skipif(sys.platform.startswith("darwin"),
+                    reason="macOS 无 eCAL 官方构建")
 def test_ecal_backpressure_matches_zmq_semantics(stub_ecal):
     """eCAL 后端复用同一套 ack 闸：在途超限即阻塞，语义与 ZMQ 一致。"""
     from datatools.backend.ecal_backend import EcalBackend
@@ -618,6 +620,8 @@ def test_ecal_backpressure_matches_zmq_semantics(stub_ecal):
     assert backend.backpressure.degraded is False, "有协作消费端时不应降级"
 
 
+@pytest.mark.skipif(sys.platform.startswith("darwin"),
+                    reason="macOS 无 eCAL 官方构建")
 def test_ecal_backpressure_off_by_default(stub_ecal):
     """未配置 ecal_max_inflight 时，行为与改造前一致：不建 ack 通道、不阻塞。"""
     from datatools.backend.ecal_backend import EcalBackend
@@ -796,6 +800,8 @@ def test_context_wires_max_inflight_into_backend():
     assert zmq_backends[0]._config.zmq_ack_timeout == 7.5
 
 
+@pytest.mark.skipif(sys.platform.startswith("darwin"),
+                    reason="macOS 无 eCAL 官方构建")
 def test_context_wires_ecal_max_inflight():
     """eCAL 后端同样要在建实例前拿到配置。"""
     from datatools.context import Config, Context

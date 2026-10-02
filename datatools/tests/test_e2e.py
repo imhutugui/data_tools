@@ -21,6 +21,7 @@ import struct
 import sys
 import threading
 import time
+import math
 from typing import Dict, List, NamedTuple, Optional
 
 import zmq
@@ -77,16 +78,29 @@ def _make_imu_cdr(
 def _make_pointcloud2_cdr(
     sec: int, ns: int,
     x: List[float], y: List[float], z: List[float],
+    line: Optional[List[int]] = None,
 ) -> bytes:
     """
     构造 ROS2 sensor_msgs/PointCloud2 的 CDR 字节（用 CdrWriter 保证对齐）。
-    每个点: x (float32), y (float32), z (float32), intensity (float32)
+    每个点: x (float32), y (float32), z (float32), intensity (float32),
+            line (uint16)
+
+    ``line`` 不能省：PointCloud2Converter 默认 ``time_mode=auto``，帧里既没有
+    逐点硬件时刻时它会走 yaw 外推，而 yaw 外推**必须**有 line/ring 字段才能算出
+    逐点时刻（见 time_extrap.yaw_time_offsets）。缺了会抛 TimeExtrapError。
+    真实雷达本来也都有这个字段，之前夹具漏了才让 e2e 挂掉。
     """
     import io
     from mcap_ros2._cdr import CdrWriter
 
     n = len(x)
-    point_step = 16  # 4 x float32
+    assert len(y) == n and len(z) == n
+    if line is None:
+        line = [i % _PCL_N_LINES for i in range(n)]
+    assert len(line) == n
+
+    # x,y,z,intensity = 16B + line(uint16) = 18B，补齐到 20B
+    point_step = 20
 
     buf = io.BytesIO()
     w = CdrWriter(buf)
@@ -100,6 +114,7 @@ def _make_pointcloud2_cdr(
         ("y", 4, 7),
         ("z", 8, 7),
         ("intensity", 12, 7),
+        ("line", 16, 4),     # uint16 = datatype 4
     ]
     w.write_uint32(len(fields))
     for name, offset, dtype in fields:
@@ -112,13 +127,39 @@ def _make_pointcloud2_cdr(
     w.write_uint32(point_step * n)              # row_step
     data = bytearray()
     for i in range(n):
-        data += struct.pack("<4f", x[i], y[i], z[i], 0.5)
+        data += struct.pack("<4fH", x[i], y[i], z[i], 0.5, line[i])
+        data += b"\x00\x00"                     # 补齐 18 -> 20
     # ROS2 的 uint8[] data 是带 uint32 长度前缀的序列；
     # CdrWriter.write_bytes 只写裸字节，长度前缀需自行补上（parser 按带前缀读）。
     w.write_uint32(len(data))
     w.write_bytes(bytes(data))
     w.write_boolean(True)                       # is_dense
     return buf.getvalue()
+
+
+# 点云夹具的扫描形状。**每条线至少要 2 个点**：yaw 外推把每条线的第一个点
+# 当作锚点（用于定 yaw 起点）且不入输出，每线只有 1 个点会被全部丢光。
+_PCL_N_LINES = 6
+_PCL_PTS_PER_LINE = 4
+
+
+def _make_scan_cloud() -> tuple:
+    """
+    造一帧像样的机械雷达点云：``_PCL_N_LINES`` 条线，每条线上 yaw 递增。
+
+    Returns:
+        (x, y, z, line) 四个等长列表
+    """
+    x, y, z, line = [], [], [], []
+    for ln in range(_PCL_N_LINES):
+        radius = 2.0 + 0.5 * ln              # 每条线半径不同，看起来像同心环
+        for k in range(_PCL_PTS_PER_LINE):
+            angle = 2.0 * math.pi * k / _PCL_PTS_PER_LINE
+            x.append(radius * math.cos(angle))
+            y.append(radius * math.sin(angle))
+            z.append(0.1 * ln)
+            line.append(ln)
+    return x, y, z, line
 
 
 def _create_test_mcap(path: str, num_imu: int = 10, num_pc: int = 5) -> None:
@@ -167,12 +208,10 @@ def _create_test_mcap(path: str, num_imu: int = 10, num_pc: int = 5) -> None:
 
         # PointCloud2 messages
         for i in range(num_pc):
-            x = [1.0, 2.0, 3.0, 4.0, 5.0]
-            y = [0.1, 0.2, 0.3, 0.4, 0.5]
-            z = [0.0, 0.0, 0.0, 0.0, 0.0]
+            x, y, z, line = _make_scan_cloud()
             cdr = _make_pointcloud2_cdr(
                 sec=1700000000 + i, ns=0,
-                x=x, y=y, z=z,
+                x=x, y=y, z=z, line=line,
             )
             writer.add_message(
                 channel_id=ch_pc,
