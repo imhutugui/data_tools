@@ -102,6 +102,27 @@ python -m grpc_tools.protoc -I. --python_out=. $(find . -name "*.proto" | sed 's
 - Python：`datatools/platform_compat.py` 提供 `IS_MACOS/IS_WINDOWS/IS_LINUX`、`require_platform()`、`ecal_version()`。
 - C++：`datatools_cpp.hpp` 用 `DATATOOLS_CPP_HAS_ECAL`/`HAS_WS` 宏；xmake.lua 定义 `DATATOOLS_CPP_PLATFORM_*` 与 `--ecal_version` 触发的 `DATATOOLS_CPP_ECAL_VERSION_*`。**不要裸写 `__linux__`/`_WIN32`/`__APPLE__`。**
 
+## 对外 CLI 契约（D-1/D-2，硬接口，勿擅改字段名）
+
+datatools 作为 slam_common `slam_runner` 子进程的数据源，有两个锁定契约
+（见 slam_common `docs/WEB_DATASET_WORKFLOW_DESIGN.md` §5.3），字段名改动会
+直接破坏对接：
+
+- **D-1 `list --json`**：向 stdout 打印**单个** JSON 对象
+  `{"file":str, "duration_ns":int|null, "topics":[{"name":str,"schema":str,"count":int,"hz":float 可省}]}`。
+  硬约束：① stdout 除这个对象外不得有任何其它内容（lpp 日志转 WARNING→stderr，
+  必须在 `_cmd_list_json` 开头 `root.setLevel(WARNING)` 才能拦住 INFO 污染）；
+  ② duration_ns/hz 拿不到给 null/省略键，**不臆造**；③ 只读容器索引
+  （db3 的 SQL `MIN/MAX(timestamp)`、mcap 的 summary Statistics、ros1 的
+  CHUNK_INFO），不解码载荷。各 Source 实现 `time_range_ns()→(首ns,末ns)|None`。
+- **D-2 serve 就绪行**：`ctx.start()` 之后、发布循环之前，逐后端打印
+  `{"event":"ready","bind":"<实际绑定地址>"}`（每后端一行）。消费端逐行读做
+  子进程启动同步，不必猜端口再探测。各 Backend 实现 `bind_address`（zmq
+  `tcp://*/ipc://`、ws `ws://host:port`、ecal `ecal://process_name`；未启动返回""）。
+  错误路径（bind 失败）在打印前抛异常，不打 ready。
+
+⚠️ 改 `--json` 输出或 ready 行 JSON 结构前，先去 slam_common 侧对拍消费端。
+
 ## 统一日志 lpp（硬性）
 与 slam_common 同一份，格式逐字符对齐。
 - C++：`#include "datatools_logging.hpp"` → `LOG(I,...)`（流式）/`LOGF(I,"fmt",...)`（printf，**std::string 必须 .c_str()**）。头在 `thirdparty/lpp/`。
