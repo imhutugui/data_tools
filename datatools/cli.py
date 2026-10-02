@@ -7,6 +7,10 @@ datatools.cli — 命令行入口。
     python -m datatools list /path/to/data.mcap
     python -m datatools list /path/to/data.bag --filter imu
 
+    # 机器可读输出（供 slam_common 的 slam_runner 子进程消费，见 D-1）：
+    # 单个 JSON 对象 {"file","duration_ns","topics":[{name,schema,count,hz?}]}
+    python -m datatools list /path/to/data.bag --json
+
     # 消息定义预览（ros1msg / ros2msg，供通用 ROS1 解析器参考）
     python -m datatools list /path/to/data.mcap --definitions
     python -m datatools topic /path/to/data.mcap /livox/lidar
@@ -57,6 +61,8 @@ def main() -> None:
     p_list.add_argument("--filter", help="Only show matching topics (substring)")
     p_list.add_argument("--definitions", action="store_true",
                         help="同时打印每个 topic 的消息定义 (ros1msg/ros2msg)")
+    p_list.add_argument("--json", action="store_true",
+                        help="输出单个 JSON 对象（机器可读，供 slam_runner 等子进程消费）")
 
     # ── topic 命令 ──
     p_topic = subparsers.add_parser(
@@ -206,7 +212,7 @@ def main() -> None:
     install(level=logging.DEBUG if verbose else None)
 
     if args.command == "list":
-        _cmd_list(args.file, args.filter, args.definitions)
+        _cmd_list(args.file, args.filter, args.definitions, as_json=args.json)
     elif args.command == "topic":
         _cmd_topic(args.file, args.topic, args.no_definition)
     elif args.command == "decode":
@@ -236,8 +242,13 @@ def _print_definition(schema_name: str, definition: bytes, indent: str = "") -> 
 
 
 def _cmd_list(file_path: str, filter_str: Optional[str],
-              definitions: bool = False) -> None:
-    """列出文件中的所有 topic；可选打印消息定义。"""
+              definitions: bool = False, as_json: bool = False) -> None:
+    """列出文件中的所有 topic；可选打印消息定义；--json 输出机器可读 JSON (D-1)。"""
+    if as_json:
+        # 机器可读路径与人类表格路径分开：整段 stdout 只放一个 JSON 对象
+        _cmd_list_json(file_path, filter_str)
+        return
+
     config = Config(source_path=file_path)
     ctx = Context.from_config(config)
 
@@ -262,6 +273,63 @@ def _cmd_list(file_path: str, filter_str: Optional[str],
                 _print_definition(t.schema_name, t.schema_definition)
     finally:
         ctx.stop()
+
+
+def _cmd_list_json(file_path: str, filter_str: Optional[str]) -> None:
+    """
+    D-1: ``list --json`` —— 向 stdout 打印**单个** JSON 对象。
+
+    契约（slam_common ``docs/WEB_DATASET_WORKFLOW_DESIGN.md`` §5.3 D-1，
+    字段名不得改动）::
+
+        {"file": "<原样传入的路径>",
+         "duration_ns": <int|null>,
+         "topics": [{"name": str, "schema": str, "count": int, "hz": <float 可省>}]}
+
+    三条硬约束：
+      1. stdout 除这一个对象外不得有任何其它内容 —— lpp 日志的 INFO 默认写
+         stdout（见 :mod:`datatools.lpp_log`），所以这里把 root level 抬到
+         WARNING，旁白一律走 stderr，人类可读表格路径不受影响。
+      2. duration/hz 拿不到就给 null / 省略键，不臆造数值。
+      3. 只读容器索引/统计（ROS1 的 CHUNK_INFO、MCAP 的 summary Statistics、
+         db3 的 SQL 聚合），不解码任何消息载荷。
+    """
+    from datatools.source.rosbag_source import RosbagSource
+
+    root = logging.getLogger()
+    if root.level < logging.WARNING:
+        root.setLevel(logging.WARNING)
+
+    src = RosbagSource(file_path)
+    try:
+        src.open()
+        topics = src.discover()
+        time_range = src.time_range_ns()
+    finally:
+        src.close()
+
+    duration_ns: Optional[int] = None
+    if time_range is not None:
+        delta = int(time_range[1]) - int(time_range[0])
+        if delta > 0:
+            duration_ns = delta
+
+    out_topics = []
+    for t in topics:
+        if filter_str and filter_str not in t.name and filter_str not in t.schema_name:
+            continue
+        entry: Dict[str, Any] = {
+            "name": t.name,
+            "schema": t.schema_name,
+            "count": int(t.message_count),
+        }
+        if duration_ns is not None:
+            # count 为 0 时 hz 就是 0，属正常值而非"估算不出"
+            entry["hz"] = round(int(t.message_count) * 1e9 / duration_ns, 3)
+        out_topics.append(entry)
+
+    payload = {"file": file_path, "duration_ns": duration_ns, "topics": out_topics}
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
 def _cmd_topic(file_path: str, topic_query: str, no_definition: bool = False) -> None:
@@ -479,6 +547,19 @@ def _cmd_validate(args) -> None:
     sys.exit(0 if ok else 1)
 
 
+def _print_ready_line(backend) -> None:
+    """
+    D-2：serve 的启动就绪行 —— 一行 JSON 并 flush。
+
+    ``{"event": "ready", "bind": "<实际绑定地址>"}``（单后端 zmq 的默认路径，
+    如 ``tcp://*:5555``；IPC 为 ``ipc://...``，eCAL/ws 各自给自身通道地址）。
+    消费端逐行读 stdout，非 JSON 的横幅/统计行自然被跳过。
+    """
+    addr = getattr(backend, "bind_address", "") or ""
+    print(json.dumps({"event": "ready", "bind": addr}, ensure_ascii=False),
+          flush=True)
+
+
 def _cmd_serve(args) -> None:
     """启动数据服务。"""
 
@@ -596,6 +677,12 @@ def _cmd_serve(args) -> None:
 
     try:
         ctx.start()
+        # D-2：就绪行。此刻所有选定 backend 已完成 bind / 发布通道建立，
+        # 而 run() 一条消息都还没发 —— slam_runner 用它做子进程启动同步
+        # （不必猜端口再探测）。多后端时每个已建立的通道各一行。
+        # bind 失败会在这里之前抛异常，错误路径不会打出 ready。
+        for backend in ctx.backends:
+            _print_ready_line(backend)
         if args.warmup > 0:
             # 必须在 bind 之后、发布循环之前睡 —— 让消费端的 SUB 完成
             # ZMTP 握手 + SUBSCRIBE 递送。晚一秒都行，晚一毫秒都不行

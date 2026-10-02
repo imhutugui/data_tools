@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Iterator, List, NamedTuple, Optional, Set
+from typing import Iterator, List, NamedTuple, Optional, Set, Tuple
 
 
 class RawMessage(NamedTuple):
@@ -109,3 +109,17 @@ class DataSource(ABC):
     def supports_seek(self) -> bool:
         """是否支持 seek_to()。"""
         return False
+
+    # ------------------------------------------------------------------
+    # 时间范围（D-1：`list --json` 的 duration_ns 字段）
+    # 只读容器索引/统计，不解码任何消息载荷。
+    # ------------------------------------------------------------------
+
+    def time_range_ns(self) -> Optional[Tuple[int, int]]:
+        """
+        文件首末消息时间 (纳秒)。
+
+        Returns:
+            ``(首时间, 末时间)``；容器无索引且未做任何遍历时返回 None（不臆造）。
+        """
+        return None

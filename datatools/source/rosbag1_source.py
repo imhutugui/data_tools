@@ -389,6 +389,31 @@ class Ros1BagSource(DataSource):
         ]
 
     # ------------------------------------------------------------------
+    # D-1: 首末消息时间——CHUNK_INFO 记录自带 start_time/end_time（容器索引，
+    # open() 时已读入 _chunk_times），未分块的 bag 用顶层 MSG_DATA 的时间。
+    # 不解压任何 chunk、不读载荷。
+    # ------------------------------------------------------------------
+
+    def time_range_ns(self) -> Optional[Tuple[int, int]]:
+        if not self._opened:
+            self.open()
+        starts: List[int] = []
+        ends: List[int] = []
+        for start_ns, end_ns, _pos in self._chunk_times:
+            if start_ns > 0:
+                starts.append(start_ns)
+            if end_ns > 0:
+                ends.append(end_ns)
+        for seg in self._segments:
+            if seg[0] == "msg" and seg[2] > 0:
+                starts.append(seg[2])
+                ends.append(seg[2])
+        if not starts or not ends:
+            return None
+        first, last = min(starts), max(ends)
+        return (first, last) if last > first else None
+
+    # ------------------------------------------------------------------
     # 迭代消息
     # ------------------------------------------------------------------
     def iter_messages(

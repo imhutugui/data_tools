@@ -92,6 +92,15 @@ class Backend(ABC):
         ...
 
     @property
+    def bind_address(self) -> str:
+        """
+        实际对外提供数据的通道地址（D-2 就绪行 ``{"event":"ready","bind":...}`` 用）。
+
+        默认空串 = 该后端没有"地址"概念或未绑定成功；各后端在 start() 后覆写。
+        """
+        return ""
+
+    @property
     @abstractmethod
     def name(self) -> str:
         """后端名称标识。"""

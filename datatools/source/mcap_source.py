@@ -7,7 +7,7 @@ datatools.source.mcap_source — MCAP 文件数据源。
 
 from __future__ import annotations
 
-from typing import Iterator, List, Optional, Set
+from typing import Iterator, List, Optional, Set, Tuple
 
 from mcap.reader import make_reader
 
@@ -32,6 +32,8 @@ class McapSource(DataSource):
         self._file_handle = None
         self._topics: List[TopicInfo] = []
         self._opened = False
+        # D-1: discover() 顺带记录的首末 log_time（summary 缺失时的兜底）
+        self._time_range_ns: Optional[Tuple[int, int]] = None
         # R8 seek 状态（seek_to() 设置，iter_messages() 消费）
         self._seek_target_ns: Optional[int] = None
         self._seek_eof: bool = False
@@ -53,6 +55,8 @@ class McapSource(DataSource):
         reader = make_reader(self._file_handle)
 
         topic_map: dict[str, dict] = {}
+        first_ns: Optional[int] = None
+        last_ns: Optional[int] = None
         for schema, channel, message in reader.iter_messages():
             tname = channel.topic
             if tname not in topic_map:
@@ -63,6 +67,14 @@ class McapSource(DataSource):
                     "count": 0,
                 }
             topic_map[tname]["count"] += 1
+            # D-1 兜底：无 summary 的 MCAP 靠这一遍遍历拿到首末 log_time
+            log_time = int(message.log_time)
+            if first_ns is None or log_time < first_ns:
+                first_ns = log_time
+            if last_ns is None or log_time > last_ns:
+                last_ns = log_time
+        if first_ns is not None and last_ns is not None:
+            self._time_range_ns = (first_ns, last_ns)
 
         self._topics = [
             TopicInfo(
@@ -137,6 +149,31 @@ class McapSource(DataSource):
 
     def supports_seek(self) -> bool:
         return True
+
+    # ------------------------------------------------------------------
+    # D-1: 首末消息时间（duration_ns 的来源）——优先读 summary 的
+    # Statistics 记录（毫秒级），无 summary 时用 discover() 遍历时记下的值。
+    # ------------------------------------------------------------------
+
+    def time_range_ns(self) -> Optional[Tuple[int, int]]:
+        if self._time_range_ns is not None:
+            return self._time_range_ns
+        if not self._opened:
+            self.open()
+        try:
+            self._file_handle.seek(0)
+            summary = make_reader(self._file_handle).get_summary()
+        except Exception:  # noqa: BLE001 - 读不出统计就没有 duration，不报错
+            return None
+        stats = summary.statistics if summary is not None else None
+        if stats is None or not stats.message_count:
+            return None
+        start_ns = int(stats.message_start_time)
+        end_ns = int(stats.message_end_time)
+        if start_ns <= 0 or end_ns <= start_ns:
+            return None
+        self._time_range_ns = (start_ns, end_ns)
+        return self._time_range_ns
 
     def seek_to(self, timestamp_ns: int) -> bool:
         """定位到 timestamp_ns 的下一条消息（按 log_time）。

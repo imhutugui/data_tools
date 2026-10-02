@@ -57,6 +57,7 @@ class ZmqBackend(Backend):
         self._channels: Dict[ChannelId, str] = {}
         self._counter: int = 0
         self._started = False
+        self._bind_addr: str = ""
 
         # R5 背压（与 eCAL 共用同一套 ack 闸，见 backend/backpressure.py）
         self._bp = AckBackpressure(
@@ -74,6 +75,11 @@ class ZmqBackend(Backend):
     def backpressure(self) -> AckBackpressure:
         """R5 背压闸（测试/监控用）。"""
         return self._bp
+
+    @property
+    def bind_address(self) -> str:
+        """D-2: start() 实际 bind 的地址（tcp://*:P 或 ipc:// 路径）；未启动为空。"""
+        return self._bind_addr if self._started else ""
 
     def _ack_addr(self) -> str:
         explicit = getattr(self._config, "zmq_ack_bind_addr", "") or ""
@@ -104,6 +110,7 @@ class ZmqBackend(Backend):
             _logger.info("[zmq] backend bound to %s (TCP)", bind_addr)
 
         self._pub.bind(bind_addr)
+        self._bind_addr = bind_addr   # D-2: 就绪行报的是实际绑定地址
         self._started = True
 
         # R5: 背压 ack 通道（DEALER bind，消费端 connect 后先发 hello ack）

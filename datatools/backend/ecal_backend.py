@@ -115,6 +115,16 @@ class EcalBackend(Backend):
         """R5 背压闸（测试/监控用）。"""
         return self._bp
 
+    @property
+    def bind_address(self) -> str:
+        """
+        D-2 就绪行用的地址。eCAL 没有端口概念，发布通道由进程名 + topic 标识，
+        这里给 ``ecal://<process_name>``；未启动返回空串。
+        """
+        if not self._started:
+            return ""
+        return f"ecal://{self._config.ecal_process_name}"
+
     def start(self) -> None:
         # macOS 无 eCAL 官方构建（共享内存 IPC 不可用）—— 显式拒绝，
         # 不要退化成 "pip install ecal5" 这种在 macOS 上无解的提示。

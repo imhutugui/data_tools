@@ -56,6 +56,13 @@ class WsBackend(Backend):
     def name(self) -> str:
         return "ws"
 
+    @property
+    def bind_address(self) -> str:
+        """D-2: 实际监听的 ws 地址；未启动为空。"""
+        if not self._started:
+            return ""
+        return f"ws://{self._config.ws_host}:{self._config.ws_port}"
+
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------

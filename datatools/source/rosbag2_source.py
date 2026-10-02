@@ -45,7 +45,7 @@ from __future__ import annotations
 from datatools.lpp_log import get_logger
 import os
 import sqlite3
-from typing import Dict, Iterator, List, Optional, Set
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 from datatools.source.base import DataSource, RawMessage, TopicInfo
 
@@ -168,6 +168,25 @@ class Ros2BagSource(DataSource):
             )
         out.sort(key=lambda t: t.name)
         return out
+
+    # ------------------------------------------------------------------
+    # D-1: 首末消息时间。SQLite 直接聚合 timestamp 列——不回读 data BLOB
+    # （大载荷在 overflow 页，聚合只取行首前缀），百 MB 级文件实测秒级。
+    # ------------------------------------------------------------------
+
+    def time_range_ns(self) -> Optional[Tuple[int, int]]:
+        self._check_open()
+        try:
+            row = self._conn.execute(
+                "SELECT MIN(timestamp), MAX(timestamp) FROM messages"
+            ).fetchone()
+        except sqlite3.Error as e:
+            _logger.warning("[source] db3 时间范围读取失败: %s", e)
+            return None
+        if not row or row[0] is None or row[1] is None:
+            return None
+        first, last = int(row[0]), int(row[1])
+        return (first, last) if last > first else None
 
     def iter_messages(
         self,

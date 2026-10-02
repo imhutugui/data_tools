@@ -21,7 +21,7 @@ datatools.source.rosbag_source — rosbag 文件数据源（按容器格式分�
 
 from __future__ import annotations
 
-from typing import Iterator, List, Optional, Set
+from typing import Iterator, List, Optional, Set, Tuple
 
 from datatools.source.base import DataSource, RawMessage, TopicInfo
 from datatools.source.mcap_source import McapSource
@@ -98,3 +98,10 @@ class RosbagSource(DataSource):
 
     def close(self) -> None:
         self._impl.close()
+
+    def time_range_ns(self) -> Optional[Tuple[int, int]]:
+        """首末消息时间 (纳秒)；底层容器不支持或读不到时返回 None。"""
+        range_fn = getattr(self._impl, "time_range_ns", None)
+        if not callable(range_fn):
+            return None
+        return range_fn()
