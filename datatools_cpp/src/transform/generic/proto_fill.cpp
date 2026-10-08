@@ -177,8 +177,18 @@ bool set_leaf(google::protobuf::Message* msg, const Seg& seg, const FieldValue& 
 }
 
 // 按 dotted_path 下钻到叶子并赋值；中间段必须是 message 才能继续往下钻。
-bool fill_one(google::protobuf::Message* root, const std::string& path,
-              const FieldValue& fv) {
+//
+// kSkip 只有一种情况：**叶子字段名在 proto 描述符里不存在**。对齐 Python
+// converters/generic.py 的 `continue`（注释原文 "ROS1 Header.seq 等"）：ROS1 的
+// std_msgs/Header 比 ROS2 多一个前导 `uint32 seq`，按 ROS1 定义解出来的路径里有
+// header.seq，而 ROS2 proto 的 Header 没有这个字段。原来这里一律 false 的后果是
+// **任何带 Header 的 ROS1 消息都转不出来**（实测 ros1 bag 的 /scan、/odom 全量
+// 丢弃），而"丢掉一个 ROS1 独有字段"和"整条 topic 不可用"完全不是一个量级。
+// 路径中段缺失、中段不是 message、类型/枚举/下标不兼容仍然算失败。
+enum class FillResult { kOk, kSkip, kFail };
+
+FillResult fill_one(google::protobuf::Message* root, const std::string& path,
+                    const FieldValue& fv) {
     std::vector<std::string> parts;
     std::string cur;
     for (char ch : path) {
@@ -192,20 +202,19 @@ bool fill_one(google::protobuf::Message* root, const std::string& path,
         }
     }
     if (!cur.empty()) parts.push_back(cur);
-    if (parts.empty()) return false;
+    if (parts.empty()) return FillResult::kFail;
 
     google::protobuf::Message* msg = root;
     for (size_t i = 0; i + 1 < parts.size(); ++i) {
         Seg seg;
-        if (!parse_seg(parts[i], seg)) return false;
+        if (!parse_seg(parts[i], seg)) return FillResult::kFail;
         auto* d = msg->GetDescriptor();
         auto* r = msg->GetReflection();
         const FieldDescriptor* fd = d->FindFieldByName(seg.name);
-        // 中间段字段在 proto 里不存在 → 整棵子树都无处安放，跳过 (见 set_leaf)。
-        if (!fd) return true;
-        if (fd->cpp_type() != FieldDescriptor::CPPTYPE_MESSAGE) return false;
+        if (!fd) return FillResult::kFail;
+        if (fd->cpp_type() != FieldDescriptor::CPPTYPE_MESSAGE) return FillResult::kFail;
         if (fd->is_repeated()) {
-            if (seg.index < 0) return false;
+            if (seg.index < 0) return FillResult::kFail;
             while (r->FieldSize(*msg, fd) <= seg.index) r->AddMessage(msg, fd);
             msg = r->MutableRepeatedMessage(msg, fd, seg.index);
         } else {
@@ -213,8 +222,10 @@ bool fill_one(google::protobuf::Message* root, const std::string& path,
         }
     }
     Seg leaf;
-    if (!parse_seg(parts.back(), leaf)) return false;
-    return set_leaf(msg, leaf, fv);
+    if (!parse_seg(parts.back(), leaf)) return FillResult::kFail;
+    if (!msg->GetDescriptor()->FindFieldByName(leaf.name))
+        return FillResult::kSkip;
+    return set_leaf(msg, leaf, fv) ? FillResult::kOk : FillResult::kFail;
 }
 
 }  // namespace
@@ -232,10 +243,15 @@ std::unique_ptr<google::protobuf::Message> new_message_by_name(
 
 bool fill_message(google::protobuf::Message* msg, const FieldValues& values) {
     if (!msg) return false;
+    size_t skipped = 0;
     for (const auto& fv : values) {
-        if (!fill_one(msg, fv.dotted_path, fv)) return false;
+        const FillResult r = fill_one(msg, fv.dotted_path, fv);
+        if (r == FillResult::kFail) return false;
+        if (r == FillResult::kSkip) ++skipped;
     }
-    return true;
+    // 全被跳过 = 一个字段都没写进去，等价于"这条消息我们解不出来"，不能算成功：
+    // 半路认错会让调用方拿到一条默认值消息，比直接丢弃更难查。
+    return skipped != values.size();
 }
 
 bool convert_generic(std::string_view proto_full_name,
