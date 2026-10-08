@@ -106,7 +106,21 @@ void McapReader::close() {
     segments_.clear();
     chunk_buffer_.clear();
     message_buffer_.clear();
+    has_stats_ = false;
+    stats_message_count_ = 0;
+    stats_start_ns_ = 0;
+    stats_end_ns_ = 0;
     opened_ = false;
+}
+
+std::optional<std::pair<int64_t, int64_t>> McapReader::time_range_ns() const {
+    if (!has_stats_ || stats_message_count_ == 0) {
+        return std::nullopt;
+    }
+    if (stats_start_ns_ <= 0 || stats_end_ns_ <= stats_start_ns_) {
+        return std::nullopt;
+    }
+    return std::make_pair(stats_start_ns_, stats_end_ns_);
 }
 
 void McapReader::scan() {
@@ -269,9 +283,12 @@ void McapReader::parse_statistics(const std::vector<uint8_t>& content) {
     (void)attachment_count;
     (void)metadata_count;
     (void)chunk_count;
-    (void)message_count;
-    (void)start_time;
-    (void)end_time;
+    // D-1: message_count / start / end 落下来供 time_range_ns() 用（语义对齐
+    // Python mcap_source.time_range_ns：message_count==0 视为无有效统计）。
+    has_stats_ = true;
+    stats_message_count_ = message_count;
+    stats_start_ns_ = static_cast<int64_t>(start_time);
+    stats_end_ns_ = static_cast<int64_t>(end_time);
     if (!cur.read_u32(counts_len)) {
         return;
     }

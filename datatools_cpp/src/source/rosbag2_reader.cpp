@@ -171,6 +171,26 @@ int64_t Ros2BagReader::message_count(const std::string& topic) const {
     return it == counts_by_name_.end() ? -1 : it->second;
 }
 
+std::optional<std::pair<int64_t, int64_t>> Ros2BagReader::time_range_ns() {
+    if (db_ == nullptr) {
+        open();
+    }
+    Stmt stmt;
+    if (!stmt.prepare(db_, "SELECT MIN(timestamp), MAX(timestamp) FROM messages")) {
+        return std::nullopt;  // 读不到就不臆造（与 Python 端一致：返回 None）
+    }
+    if (!stmt.step() || sqlite3_column_type(stmt.stmt, 0) == SQLITE_NULL ||
+        sqlite3_column_type(stmt.stmt, 1) == SQLITE_NULL) {
+        return std::nullopt;  // 空容器
+    }
+    const int64_t first = sqlite3_column_int64(stmt.stmt, 0);
+    const int64_t last = sqlite3_column_int64(stmt.stmt, 1);
+    if (last <= first) {
+        return std::nullopt;
+    }
+    return std::make_pair(first, last);
+}
+
 std::vector<TopicInfo> Ros2BagReader::discover() {
     if (db_ == nullptr) {
         open();

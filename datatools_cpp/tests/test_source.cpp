@@ -23,6 +23,7 @@
 //   * ROS1 CustomMsg 解码 → PointCloud2 proto（点数、步长、首点坐标）
 //   * ROS1 Imu 解码 → Imu proto（|a| ≈ 1 g 量级）
 
+#include <datatools_cpp/source/inspect.hpp>
 #include <datatools_cpp/source/mcap_reader.hpp>
 #include <datatools_cpp/source/rosbag1_reader.hpp>
 #include <datatools_cpp/source/rosbag2_reader.hpp>
@@ -410,7 +411,7 @@ int run_db3_builtin() {
     {
         datatools::source::Ros2BagReader reader(path_old);
         reader.open();
-
+
         const auto topics = reader.discover();
         check("db3/old discover: 2 个 topic", topics.size() == 2,
               std::to_string(topics.size()));
@@ -427,7 +428,7 @@ int run_db3_builtin() {
                   by_name["/simple"].schema_encoding == "ros2msg");
         check("db3/old discover: 无定义文本（db3 不携带）",
               by_name.count("/simple") && by_name["/simple"].schema_definition.empty());
-
+
         struct Seen {
             std::string topic;
             int64_t ts = 0;
@@ -455,7 +456,7 @@ int run_db3_builtin() {
         check("db3/old iter: payload 字节一致",
               seen.size() >= 3 && seen[0].data == simple_payload(42) &&
                   seen[1].data == livox_payload(3));
-
+
         // 过滤：topic / max_messages / 时间窗
         MessageFilter only;
         only.topics = {"/livox/lidar"};
@@ -465,12 +466,12 @@ int run_db3_builtin() {
             return true;
         });
         check("db3/old filter: topic 过滤（3 条）", n_only == 3, std::to_string(n_only));
-
+
         MessageFilter capped;
         capped.max_messages = 2;
         check("db3/old filter: max_messages = 2",
               reader.for_each_message(capped, [](const RawMessage&) { return true; }) == 2);
-
+
         MessageFilter window;
         window.start_time_ns = ns_of(kLivoxNsec[0]);
         window.end_time_ns = ns_of(kSimpleNsec[1]);
@@ -481,10 +482,20 @@ int run_db3_builtin() {
         });
         check("db3/old filter: 时间窗（闭区间）", window_ts.size() == 2,
               std::to_string(window_ts.size()));
-
+
+        // --- D-1: time_range_ns（SQL MIN/MAX(timestamp)，不回读 data BLOB）---
+        const auto db3_range = reader.time_range_ns();
+        check("db3/old time_range: 首末 = MIN/MAX(timestamp)",
+              db3_range.has_value() && db3_range->first == ns_of(kSimpleNsec[0]) &&
+                  db3_range->second == ns_of(kLivoxNsec[2]),
+              db3_range.has_value()
+                  ? (std::to_string(db3_range->first) + ".." +
+                     std::to_string(db3_range->second))
+                  : "nullopt");
+
         reader.close();
     }
-
+
     // ── 新版 schema（有 messages.encoding 列）──
     const std::string path_new = temp_path("datatools_cpp_source_builtin_new.db3");
     write_db3(path_new, /*with_encoding_col=*/true);
@@ -506,7 +517,63 @@ int run_db3_builtin() {
               std::to_string(n_all));
         reader.close();
     }
-
+
+    // ── D-1 inspect：统一入口 + JSON 序列化（合成 old db3）──
+    {
+        const auto r = datatools::source::inspect_file(path_old);
+        check("inspect/db3: kind == Rosbag2Sqlite",
+              r.kind == datatools::source::BagKind::Rosbag2Sqlite);
+        check("inspect/db3: file 原样透出", r.file == path_old);
+        // 行时间戳范围：ns_of(0) .. ns_of(2500000) → duration 2500000
+        check("inspect/db3: duration == 2500000",
+              r.has_duration && r.duration_ns == 2500000,
+              std::to_string(r.duration_ns));
+        check("inspect/db3: 2 topics", r.topics.size() == 2,
+              std::to_string(r.topics.size()));
+        std::map<std::string, const datatools::source::InspectTopic*> by_name;
+        for (const auto& t : r.topics) {
+            by_name[t.name] = &t;
+        }
+        bool hz_ok = false;
+        if (by_name.count("/simple") && by_name.count("/livox/lidar")) {
+            const auto* s = by_name["/simple"];
+            hz_ok = s->count == 3 && s->has_hz && std::fabs(s->hz - 1200.0) < 1e-9;
+        }
+        check("inspect/db3: count/hz（3 条 / 2.5ms → 1200Hz）", hz_ok);
+        const std::string json = datatools::source::inspect_to_d1_json(r);
+        check("inspect/db3: JSON 字段齐全且顺序正确",
+              json.find("{\"file\":") == 0 &&
+                  json.find("\"duration_ns\":2500000") != std::string::npos &&
+                  json.find("\"name\":\"/simple\"") != std::string::npos &&
+                  json.find("\"schema\":\"my_pkg/Simple\"") != std::string::npos &&
+                  json.find("\"count\":3") != std::string::npos &&
+                  json.find("\"hz\":1200.0") != std::string::npos,
+              json.substr(0, 120));
+        // filter：子串命中 name 或 schema
+        const auto rf = datatools::source::inspect_file(path_old, "simple");
+        check("inspect/db3: filter 收窄到 1 topic",
+              rf.topics.size() == 1 && rf.topics[0].name == "/simple",
+              std::to_string(rf.topics.size()));
+    }
+
+    // ── D-1 JSON 转义与 null 形态（不依赖真实容器）──
+    {
+        datatools::source::InspectResult fake;
+        fake.file = "E:\\d\\a.db3";  // Windows 反斜杠在 JSON 里要转义成两个
+        datatools::source::InspectTopic ft;
+        ft.name = "/a\"b";
+        ft.schema = "x/Y";
+        ft.count = 2;
+        fake.topics.push_back(ft);
+        const std::string jf = datatools::source::inspect_to_d1_json(fake);
+        check("inspect/json: 反斜杠/引号转义 + duration_ns:null",
+              jf.find("\"file\":\"E:\\\\d\\\\a.db3\"") != std::string::npos &&
+                  jf.find("\"name\":\"/a\\\"b\"") != std::string::npos &&
+                  jf.find("\"duration_ns\":null") != std::string::npos &&
+                  jf.find("\"hz\"") == std::string::npos,
+              jf);
+    }
+
     // ── 坏容器错误路径 ──
     const std::string bad_path = temp_path("datatools_cpp_source_builtin_bad.db3");
     {
@@ -521,14 +588,14 @@ int run_db3_builtin() {
         bad_threw = true;
     }
     check("db3/bad: 非容器头抛 Ros2BagError", bad_threw);
-
+
     std::error_code ec;
     std::filesystem::remove(path_old, ec);
     std::filesystem::remove(path_new, ec);
     std::filesystem::remove(bad_path, ec);
     return g_failures;
 }
-
+
 // ═════════════════════════════════════════════════════════
 // 内置自检
 // ═════════════════════════════════════════════════════════
@@ -564,6 +631,17 @@ int run_builtin() {
           by_name.count("/simple") ? std::to_string(by_name["/simple"].message_count) : "");
     check("discover: 计数 /livox/lidar == 3",
           by_name.count("/livox/lidar") && by_name["/livox/lidar"].message_count == 3);
+
+    // --- D-1: time_range_ns（CHUNK_INFO 自带 start/end，不解压任何 chunk）---
+    // 合成 bag 两个 CHUNK_INFO 的 (start,end) = (ns_of(0), ns_of(0)) 与
+    // (ns_of(500000), ns_of(500000)) → 范围 [ns_of(0), ns_of(500000)]。
+    const auto bag_range = reader.time_range_ns();
+    check("time_range: 首末来自 CHUNK_INFO",
+          bag_range.has_value() && bag_range->first == ns_of(kSimpleNsec[0]) &&
+              bag_range->second == ns_of(kLivoxNsec[0]),
+          bag_range.has_value()
+              ? (std::to_string(bag_range->first) + ".." + std::to_string(bag_range->second))
+              : "nullopt");
 
     // --- iter（文件顺序 + 时间戳 + 编码 + payload）---
     struct Seen {
@@ -721,6 +799,28 @@ int run_builtin() {
               std::fabs(imu_proto.angular_velocity().x() - 0.01) < 1e-12 &&
               imu_proto.header().stamp().sec() == 1700000000 &&
               imu_proto.header().stamp().nanosec() == 123456789);
+
+    // --- D-1 inspect（bag）：duration 500000ns → 3 条 topic 均为 6000Hz ---
+    {
+        const auto r = datatools::source::inspect_file(path);
+        check("inspect/bag: kind == Ros1Bag", r.kind == datatools::source::BagKind::Ros1Bag);
+        check("inspect/bag: duration == 500000",
+              r.has_duration && r.duration_ns == 500000,
+              std::to_string(r.duration_ns));
+        check("inspect/bag: 2 topics", r.topics.size() == 2,
+              std::to_string(r.topics.size()));
+        bool hz_ok = false;
+        for (const auto& t : r.topics) {
+            hz_ok = hz_ok || (t.count == 3 && t.has_hz &&
+                              std::fabs(t.hz - 6000.0) < 1e-9);
+        }
+        check("inspect/bag: count/hz（3 条 / 0.5ms → 6000Hz）", hz_ok);
+        const std::string json = datatools::source::inspect_to_d1_json(r);
+        check("inspect/bag: JSON 含 hz:6000.0",
+              json.find("\"duration_ns\":500000") != std::string::npos &&
+                  json.find("\"hz\":6000.0") != std::string::npos,
+              json.substr(0, 120));
+    }
 
     std::error_code ec;
     std::filesystem::remove(path, ec);

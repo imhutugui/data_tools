@@ -27,8 +27,10 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "datatools_cpp/export.hpp"
@@ -96,6 +98,13 @@ public:
     /// 连接表（conn id → 连接信息）。
     const std::map<uint32_t, Ros1Connection>& connections() const { return connections_; }
 
+    /// D-1: 首末消息时间 (ns)——CHUNK_INFO 记录自带 start_time/end_time（容器
+    /// 索引，open() 第一遍扫描已读入 chunk_times_），未分块的 bag 用顶层
+    /// MSG_DATA 的时间；取 min(starts)/max(ends)。不解压任何 chunk、不读载荷。
+    /// 全部无效或末<=首返回 nullopt（与 Python 端 rosbag1_source.time_range_ns
+    /// 语义一致）。
+    std::optional<std::pair<int64_t, int64_t>> time_range_ns();
+
 private:
     /// 文件顺序片段：分块（需解压）或顶层消息（直接读）。
     struct Segment {
@@ -126,6 +135,7 @@ private:
     std::map<uint32_t, Ros1Connection> connections_;
     std::vector<Segment> segments_;
     std::vector<std::pair<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>>> chunk_infos_;
+    std::vector<std::pair<int64_t, int64_t>> chunk_times_;  // CHUNK_INFO 的 (start, end) ns
     std::map<std::string, int64_t> counts_;
     std::vector<uint8_t> chunk_buffer_;  // 当前分块的解压结果（回调期间有效）
     bool opened_ = false;

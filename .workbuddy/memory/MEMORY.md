@@ -115,6 +115,12 @@ datatools 作为 slam_common `slam_runner` 子进程的数据源，有两个锁�
   ② duration_ns/hz 拿不到给 null/省略键，**不臆造**；③ 只读容器索引
   （db3 的 SQL `MIN/MAX(timestamp)`、mcap 的 summary Statistics、ros1 的
   CHUNK_INFO），不解码载荷。各 Source 实现 `time_range_ns()→(首ns,末ns)|None`。
+  **C++ 等价物已落地（2026-10-09）**：`datatools_cpp` 三 reader 均有
+  `time_range_ns()`；统一入口 `source/inspect.hpp::inspect_file()`；
+  CLI `datatools_inspect <file> [--filter STR]`（stdout 单 JSON，旁白 stderr）。
+  slam_common 只需把 `datatools_argv_` 换成该 exe + 去掉 `list --json` 前缀。
+  ⚠️ 话题顺序不是 D-1 契约：Python 三容器顺序本就不一致（db3 按 name /
+  ros1 按 conn / mcap 按首现），C++ 按 conn/channel id——消费端必须按 name 索引。
 - **D-2 serve 就绪行**：`ctx.start()` 之后、发布循环之前，逐后端打印
   `{"event":"ready","bind":"<实际绑定地址>"}`（每后端一行）。消费端逐行读做
   子进程启动同步，不必猜端口再探测。各 Backend 实现 `bind_address`（zmq
@@ -138,7 +144,9 @@ datatools 作为 slam_common `slam_runner` 子进程的数据源，有两个锁�
 - `datatools/tests/` 7 个 error 是既有（test_converters/test_ros1_parser 是脚本式，依赖 `check` fixture，非 pytest 原生）。
 - bash 有 `timeout` 命令：`timeout 90 python -m pytest <用例>` 定位挂死。
 - **xmake 3.1 `-P` 模式下 build 目录跟随 cwd**：在仓库根跑 `xmake -P datatools_cpp` 产物落在 `E:\work\data_tools\build\` 而非 datatools_cpp/build（日志说 linking 但旧路径 exe 时间戳不变，极具迷惑性）。
-- **xmake 构建必须原生 PowerShell**；`xmake -P dir build <target>` 语法错（'build' 当 target 名），用 `xmake f -P dir ...` 配置 / `xmake -P dir <target>` 构建。会话工具 stdout 被吞时用 `xmake ... *> log` 落盘（UTF-16，iconv 转）再读。
+- **xmake 构建必须原生 PowerShell**；构建指定 target 的正确语法 `xmake build <target>`（`xmake <target>` 报 `invalid task`，即使 target 已注册）。会话工具 stdout 被吞时用 `xmake ... *> log` 落盘（UTF-16，iconv 转）再读。
+- **MSVC：行注释行尾 `\` 是行继续符**（`// ... \（反斜杠）` 吞下一行，C4010+C2065）。注释别以反斜杠结尾。
+- **D-1 的 C++ inspect（2026-10-09 落地）**：`datatools_inspect` CLI + `inspect_file()` 库入口；真实数据 db3/bag/mcap 三方对拍 hz 逐值一致。详见 memory/2026-10-09.md 与 CPP_DESIGN.md v0.16。
 - **回放节流（play.cpp）**：默认 speed=1.0 实时，sleep_until 绝对对齐共享一条录制时间轴，Windows 已加 timeBeginPeriod(1)（15.6ms 默认粒度扛不住 200Hz）。验证脚本 `datatools/tests/verify_replay_rate.py`。
 - 资料库网页有登录墙，**不要用 WebFetch**，用 library skill。
 

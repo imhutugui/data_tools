@@ -33,9 +33,11 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "datatools_cpp/export.hpp"
@@ -86,6 +88,11 @@ public:
 
     /// 单条 topic 的消息计数（未打开/未知 topic 返回 -1）。
     int64_t message_count(const std::string& topic) const;
+
+    /// D-1: 首末消息时间 (ns)——SQL 聚合 MIN/MAX(timestamp)，不回读 data BLOB
+    /// （大载荷在 overflow 页，聚合只取行首前缀）。空表/末<=首/读失败返回
+    /// nullopt（不臆造，与 Python 端 rosbag2_source.time_range_ns 语义一致）。
+    std::optional<std::pair<int64_t, int64_t>> time_range_ns();
 
 private:
     void load_topics();

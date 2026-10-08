@@ -4,6 +4,36 @@
 > **日期**: 2026-09-20
 > **前置条件**: Python 端（datatools）已支持 ZMQ/eCAL/WS 三后端发布 + ZMQ/eCAL/WS 三后端订阅
 >
+> ### v0.16 变更（D-1 inspect：C++ 容器话题探查，slam_common 脱离 Python 依赖）
+>
+> slam_common 的 `playback_manager` 目前 spawn Python `datatools list --json`
+> 做数据集探查（D-1）；本次把这条链路补齐为 C++ 实现：
+>
+> - **三个 reader 补 `time_range_ns()`**（D-1 的 duration 来源，语义逐字对齐
+>   Python 端三个 source）：
+>   - db3：SQL `MIN/MAX(timestamp)`，不回读 data BLOB；
+>   - mcap：summary Statistics 的 start/end（此前 `parse_statistics` 已读到
+>     但被 `(void)` 丢弃）；
+>   - ros1：CHUNK_INFO header 的 start_time/end_time（secs+nsecs 组合）+
+>     未分块 MSG_DATA 的时间，取 min(starts)/max(ends)。
+> - **统一入口 `source/inspect.hpp`**：`detect_bag_kind`（16 字节嗅探，对齐
+>   Python `_detect_container_format`，Unknown 回退按 mcap 处理）→
+>   `inspect_file(path, filter)` → `inspect_to_d1_json()`（手写序列化，
+>   字段顺序与 Python json.dumps 一致；json_lite 的 object 是 std::map，
+>   dump 时 key 按字母序，故不用它）。hz = round3(count·1e9/duration)。
+> - **CLI `datatools_inspect <file> [--filter STR]`**（xmake target 在
+>   examples 开关下）：stdout 只打一个 D-1 JSON 对象，旁白一律 stderr；
+>   不接 lpp（避免日志污染 stdout）。slam_common 把 spawn 目标换成
+>   `datatools_inspect <abs>`（去掉 `list --json` 前缀）即可脱 Python。
+> - **话题顺序不是 D-1 契约**：Python 端三种容器 discover() 顺序本就不一致
+>   （db3 按 name、ros1 按 conn、mcap 按首现），C++ mcap/ros1 按 channel id /
+>   conn id——消费端必须按 name 索引（slam_common 的 classifyTopicRole 就是）。
+> - 验证：合成 bag/db3 单测 15 项 + 真实数据三方对拍——ZF0701_0.db3、
+>   F1/un_lidar.bag、由 db3 转制的 mcap 样例，duration_ns / count / hz
+>   与 Python `list --json` 逐值一致（hz 精确到第三位小数）。
+> - 踩坑：`// 注释行尾写反斜杠续行` 会被 MSVC 当行继续符吞掉下一行
+>   （C4010 warning + 后续 C2065）。
+
 > ### v0.15 变更（Windows 真机构建验证通过 + 由此暴露的 6 处真实缺陷）
 >
 > 在 Windows / MSVC 14.51（VS 2026）+ xrepo 依赖下，`datatools_cpp` 已从零完成

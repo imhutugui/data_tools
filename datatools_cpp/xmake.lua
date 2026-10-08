@@ -688,6 +688,10 @@ if has_config("examples") then
     -- → publish → zmq/ecal。按名查任意 proto，必须 whole_archive 全量 gencode。
     -- 双后端可用性由源内 DATATOOLS_CPP_HAS_ZMQ/ECAL 宏裁剪，任一后端配置均可编。
     datatools_add_target("datatools_cpp_play", "binary", "examples/play.cpp", nil, true)
+    -- 容器话题探查 CLI（D-1 `list --json` 的 C++ 等价物，slam_common 可借此
+    -- 脱离 Python 依赖）: datatools_inspect <file> [--filter STR]
+    -- → stdout 单个 JSON 对象。只读容器索引/统计，不碰 proto，无需 whole_archive。
+    datatools_add_target("datatools_inspect", "binary", "examples/inspect_bag.cpp")
     if has_config("ecal") then
         datatools_add_target("datatools_ecal_producer_example", "binary", "examples/ecal_producer_example.cpp")
         datatools_add_target("datatools_ecal_consumer_example", "binary", "examples/ecal_consumer_example.cpp")

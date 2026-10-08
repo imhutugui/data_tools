@@ -25,8 +25,10 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "datatools_cpp/export.hpp"
@@ -75,6 +77,11 @@ public:
     /// 所有 topic（消息数来自 summary 的 Statistics；无 summary 时为 -1）。
     std::vector<TopicInfo> discover();
 
+    /// D-1: 首末消息时间 (ns)——summary 的 Statistics（message_start/end_time）。
+    /// 无 summary / 总消息数为 0 / start<=0 / 末<=首返回 nullopt
+    /// （与 Python 端 mcap_source.time_range_ns 语义一致）。
+    std::optional<std::pair<int64_t, int64_t>> time_range_ns() const;
+
     /// 按文件顺序流式迭代消息，返回实际回调的消息条数。
     size_t for_each_message(const MessageFilter& filter, const Handler& handler);
 
@@ -121,6 +128,11 @@ private:
     std::map<uint16_t, SchemaInfo> schemas_;
     std::map<uint16_t, ChannelInfo> channels_;
     std::map<uint16_t, int64_t> channel_counts_;
+    // summary Statistics 的关键字段（parse_statistics 落下，time_range_ns 用）。
+    bool has_stats_ = false;
+    uint64_t stats_message_count_ = 0;
+    int64_t stats_start_ns_ = 0;
+    int64_t stats_end_ns_ = 0;
     std::vector<Segment> segments_;
     std::vector<uint8_t> chunk_buffer_;
     std::vector<uint8_t> message_buffer_;

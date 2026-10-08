@@ -211,9 +211,44 @@ void Ros1BagReader::close() {
     connections_.clear();
     segments_.clear();
     chunk_infos_.clear();
+    chunk_times_.clear();
     counts_.clear();
     chunk_buffer_.clear();
     opened_ = false;
+}
+
+std::optional<std::pair<int64_t, int64_t>> Ros1BagReader::time_range_ns() {
+    if (!opened_) {
+        open();
+    }
+    bool any = false;
+    int64_t first = 0, last = 0;
+    const auto take_start = [&](int64_t t) {
+        if (t > 0) {
+            first = any ? std::min(first, t) : t;
+            any = true;
+        }
+    };
+    const auto take_end = [&](int64_t t) {
+        if (t > 0) {
+            last = any ? std::max(last, t) : t;
+            any = true;
+        }
+    };
+    for (const auto& [start_ns, end_ns] : chunk_times_) {
+        take_start(start_ns);
+        take_end(end_ns);
+    }
+    for (const auto& seg : segments_) {
+        if (seg.kind == Segment::Kind::Message) {
+            take_start(seg.time_ns);
+            take_end(seg.time_ns);
+        }
+    }
+    if (!any || last <= first) {
+        return std::nullopt;
+    }
+    return std::make_pair(first, last);
 }
 
 void Ros1BagReader::scan() {
@@ -257,6 +292,20 @@ void Ros1BagReader::scan() {
                                          le_u32(data.data() + i * 8 + 4));
                 }
                 chunk_infos_.emplace_back(0, std::move(entries));
+                // D-1: start/end time 落下来（secs+nsecs 组合，不是 uint64 ns），
+                // 供 time_range_ns() 用——与 Python 端 _chunk_times 同源。
+                int64_t start_ns = 0, end_ns = 0;
+                const auto st = rec.header.find("start_time");
+                if (st != rec.header.end() && st->second.size() >= 8) {
+                    start_ns = detail::bag_time_ns(
+                        reinterpret_cast<const uint8_t*>(st->second.data()));
+                }
+                const auto et = rec.header.find("end_time");
+                if (et != rec.header.end() && et->second.size() >= 8) {
+                    end_ns = detail::bag_time_ns(
+                        reinterpret_cast<const uint8_t*>(et->second.data()));
+                }
+                chunk_times_.emplace_back(start_ns, end_ns);
                 break;
             }
 
