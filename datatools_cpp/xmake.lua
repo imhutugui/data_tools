@@ -615,6 +615,25 @@ local function datatools_add_target(name, kind, files, extra_packages, whole_arc
         if whole_archive_protos then
             if is_plat("windows") then
                 add_ldflags("/WHOLEARCHIVE:datatools_protos.lib", {force = true})
+            elseif is_plat("macosx", "iphoneos") then
+                -- ⚠️ Apple ld64 **不认** GNU 的 --whole-archive：直接
+                -- "ld: unknown options: --whole-archive --no-whole-archive"
+                -- 链接失败（slam_common 全量构建实测，2026-10-10）。
+                -- -force_load 是 ld64 的对应物，但它**不走 -L 也不补 lib
+                -- 前缀**，只按真实产物绝对路径加载 —— 所以路径必须自己拼。
+                -- 布局与 slam_common 的 add_whole_archive_ros_protos()
+                -- 逐字同源（那边 2026-10-08 实测过 -L 形式在本机不生效）。
+                -- os.projectdir() 的两种形态都正确：独立构建时是本工程根，
+                -- 被 includes() 进别的工程（slam_common）时是那个工程的根，
+                -- 而 datatools_protos.a 作为依赖产物落在对应工程自己的
+                -- build/ 下，且依赖先于本 target 构建，链接时必然存在。
+                local _builddir = get_config("builddir") or "build"
+                local _mode = get_config("mode") or "release"
+                local _arch = get_config("arch") or os.arch()
+                local _plat = is_plat("iphoneos") and "iphoneos" or "macosx"
+                local _protos = path.join(os.projectdir(), _builddir, _plat, _arch,
+                                          _mode, "libdatatools_protos.a")
+                add_ldflags("-Wl,-force_load," .. _protos, {force = true})
             else
                 add_ldflags("-Wl,--whole-archive -ldatatools_protos -Wl,--no-whole-archive",
                            {force = true})
