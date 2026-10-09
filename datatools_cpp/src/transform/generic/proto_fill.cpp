@@ -81,7 +81,12 @@ bool set_leaf(google::protobuf::Message* msg, const Seg& seg, const FieldValue& 
     auto* d = msg->GetDescriptor();
     auto* r = msg->GetReflection();
     const FieldDescriptor* fd = d->FindFieldByName(seg.name);
-    if (!fd) return false;
+    // proto 里没有这个字段 = 源消息独有、目标 proto 无对应 (典型: ROS1 Header.seq,
+    // ROS2 std_msgs/msg/Header 已无 seq)。语义与 Python 端 generic.py 的
+    // `if fd is None: continue  # ROS1 Header.seq 等` 一致 —— **跳过**该字段，
+    // 而不是让整条消息转换失败 (实测: 失败会让 LaserScan/Odometry 整条 topic
+    // 一帧都出不来，症状与"数据集没有这个 topic"完全同形)。
+    if (!fd) return true;
 
     // message 类型必须靠导航下钻，不能作为叶子直接赋值。
     if (fd->cpp_type() == FieldDescriptor::CPPTYPE_MESSAGE) return false;
@@ -196,7 +201,8 @@ bool fill_one(google::protobuf::Message* root, const std::string& path,
         auto* d = msg->GetDescriptor();
         auto* r = msg->GetReflection();
         const FieldDescriptor* fd = d->FindFieldByName(seg.name);
-        if (!fd) return false;
+        // 中间段字段在 proto 里不存在 → 整棵子树都无处安放，跳过 (见 set_leaf)。
+        if (!fd) return true;
         if (fd->cpp_type() != FieldDescriptor::CPPTYPE_MESSAGE) return false;
         if (fd->is_repeated()) {
             if (seg.index < 0) return false;

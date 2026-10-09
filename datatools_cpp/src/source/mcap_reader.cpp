@@ -338,9 +338,13 @@ bool McapReader::emit(uint16_t channel_id, int64_t log_time_ns, int64_t publish_
     const SchemaInfo* sc = schema_of(ch->schema_id);
     RawMessage msg;
     msg.topic = ch->topic;
-    msg.schema_name = sc ? sc->name : std::string();
+    // ⚠️ 不能写成 `sc ? sc->name : std::string()`：条件运算符的统一类型是
+    // std::string（纯右值），会把结果拷成临时对象再赋给 string_view，语句结束后
+    // 立即悬空（实测表现为 schema_name 变成随机二进制、转换器全部失败）。
+    // 两个分支都给 string_view，引用直接指向 schemas_ 里的稳定存储。
+    msg.schema_name = sc ? std::string_view(sc->name) : std::string_view();
     msg.message_encoding = ch->message_encoding;
-    msg.schema_definition = sc ? sc->data : std::string();
+    msg.schema_definition = sc ? std::string_view(sc->data) : std::string_view();
     msg.timestamp_ns = publish_time_ns != 0 ? publish_time_ns : log_time_ns;
     msg.log_time_ns = log_time_ns;
     msg.data = data;
