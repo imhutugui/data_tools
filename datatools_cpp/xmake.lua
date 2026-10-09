@@ -198,6 +198,15 @@ if has_config("source") then
     -- 与 protobuf 3.12.4 同理避免源码编译 abseil 循环依赖；Windows 无系统包
     -- 概念，xmake 会自动落回 xrepo 源码编译）。
     add_requires("sqlite3", {system = is_plat("linux")})
+    -- zstd 是可选依赖，默认关闭：离线环境（xrepo 拉不到包）也能照常构建，
+    -- 只是遇到 zstd 压缩的 MCAP chunk 会抛一条带指引的错误。
+    -- 需要时：xmake f --zstd=y（会现场编译 zstd 源码）。
+    -- ⚠️ 必须在 source 块里：用 zstd 的是 mcap_reader.cpp（source 层），
+    -- 挂在 ws 块下时 ws=false 的常规构建里 add_packages("zstd") 会静默拿到
+    -- 空包 → 宏开了、头文件没进来 → C1083。
+    if has_config("zstd") then
+        add_requires("zstd", {system = false})
+    end
 end
 
 if has_config("ws") then
@@ -221,12 +230,6 @@ if has_config("ws") then
     add_requires("boost >=1.70", {system = false, configs = {cmake = false}})
     if has_config("tls") then
         add_requires("openssl", {system = false})
-    end
-    -- zstd 是可选依赖，默认关闭：离线环境（xrepo 拉不到包）也能照常构建，
-    -- 只是遇到 zstd 压缩的 MCAP chunk 会抛一条带指引的错误。
-    -- 需要时：xmake f --zstd=y（会现场编译 zstd 源码）。
-    if has_config("zstd") then
-        add_requires("zstd", {system = false})
     end
 end
 
