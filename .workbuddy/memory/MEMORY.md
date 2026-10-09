@@ -41,6 +41,17 @@
 7. db3（rosbag2 SQLite）不带 msg 定义文本（`schema_definition` 恒 `b""`），只存 type 名，100% 依赖本地 `.msg` 索引（141类型）。最易悄悄退化。
    已用 `E:/dataset/ZF0701/ZF0701_0.db3`（1GB,42067条）验证：全量成功。
 
+### ⚠️ C++ proto_fill / mcap_reader 已踩坑（勿回退，2026-10-09）
+- `proto_fill.cpp` 的 `set_leaf`/`fill_one`：proto 中无对应字段（`fd==nullptr`）时
+  **`return true` 跳过**，不得 `return false` 让整条消息失败——与 Python 端
+  `generic.py` 的 `if fd is None: continue` 对齐。典型：ROS1 `Header.seq`、
+  ROS2 `std_msgs/msg/Header` 已无 seq。曾因 `return false` 导致
+  LaserScan/Odometry **整条 topic 一帧都出不来**，症状与"数据集没有这个 topic"同形。
+- `mcap_reader.cpp` 的 `emit`：`RawMessage.schema_name/schema_definition` 必须是
+  `std::string_view` 直指 `schemas_` 稳定存储，**不能**写 `sc ? sc->name : std::string()`——
+  条件运算符统一类型是临时 `std::string`（纯右值），赋给 `string_view` 后语句结束即悬空
+  （实测 schema_name 变随机二进制、转换器全失败）。
+
 ### ⚠️ C++ 侧 proto 覆盖只有 16 个（前置阻塞）
 `proto/ros2_std`=16（C++现用）/ `proto/interfaces/proto_from_ros2`=196（Python现用）/ `proto/interfaces/msg_from_ros2`=139（msg定义，C++没有）。
 两侧 `.proto` 同源，解法 `xmake f --proto_src_dir=.../proto/interfaces/proto_from_ros2`（xmake.lua:60）。代价：196组.pb.cc 编译变慢，建议可选开关。
