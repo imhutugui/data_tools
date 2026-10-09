@@ -331,6 +331,9 @@ int sqlite3_bind_blob(struct sqlite3_stmt*, int, const void*, int, void (*)(void
 }
 
 void write_db3(const std::string& path, bool with_encoding_col) {
+    // 上次崩溃可能遗留同名文件，CREATE TABLE 会因表已存在失败 → 先清掉保证幂等。
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
     sqlite3* db = nullptr;
     if (sqlite3_open(path.c_str(), &db) != 0 /*SQLITE_OK*/) {
         throw std::runtime_error("无法创建临时 db3: " + path);
