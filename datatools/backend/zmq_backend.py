@@ -157,21 +157,29 @@ class ZmqBackend(Backend):
         # 与 eCAL 后端共用 AckBackpressure，语义完全一致。
         self._bp.acquire()
 
-        # 多帧: [topic, 8B_ts + 1B_ver + payload]（R3 统一帧格式）
-        frame1 = ff.pack_frame(payload, timestamp_ns)
-        self._pub.send_multipart([topic.encode("utf-8"), frame1])
-        # EOF 控制帧走 publish_eof()
+        # 多帧: [topic, payload]。
+        #   * Frame0 = topic —— 这是**寻址**，不是载荷信封：同一个端口上靠它区分
+        #     两个 topic，与旧版把它叫"帧1"是两回事。
+        #   * Frame1 = **裸 proto 字节**（2026-10-14 起不再有 9 字节帧头），
+        #     理由与失去的东西见 backend/frame_format.py 的模块 docstring。
+        self._pub.send_multipart([topic.encode("utf-8"), payload])
+        # EOF 控制帧已取消，见 publish_eof()。
 
     def publish_eof(self, timestamp_ns: int) -> None:
-        """R4: 数据源读完后发布流结束控制帧到约定 topic（默认 __eof）。
+        """⚠️ **不再发送任何东西**（2026-10-14）。
 
-        ⚠️ 消费端必须同时实现超时兜底——发布端可能异常退出而永远不发 EOF。
+        EOF 控制帧的载体就是那个 9 字节帧头（`schema_ver=0x00`）。载荷级格式下
+        帧头没有了，所以 ZMQ 出口**没有流结束信号**：消费端靠**空闲超时**判定
+        （它本来就必须有超时兜底 —— 发布端可能异常退出而永远不发 EOF）。
+
+        方法保留是为了不破 `context.py` 的 `getattr(backend, "publish_eof", None)`
+        调用点；它现在只写一条日志，让"以为发了 EOF"这件事在日志里看得见。
         """
         if not self._started or self._pub is None:
             return
-        frame = ff.pack_eof_frame(timestamp_ns)
-        self._pub.send_multipart([ff.EOF_TOPIC.encode("utf-8"), frame])
-        _logger.info("[zmq] EOF frame published to %s (ts=%d)", ff.EOF_TOPIC, timestamp_ns)
+        _logger.info(
+            "[zmq] publish_eof() 已变为空操作：载荷级格式下没有 EOF 控制帧，"
+            "消费端按空闲超时判定流结束 (ts=%d)", timestamp_ns)
 
     def is_healthy(self) -> bool:
         return self._started and self._pub is not None

@@ -274,11 +274,13 @@ def start_zmq_consumer(
         if sub in socks:
             topic_b, frame_b = sub.recv_multipart()
             topic = topic_b.decode("utf-8")
-            # R3 统一帧格式: [8B BE ts][1B schema_ver][payload]
-            parsed = ff.parse_frame(frame_b)
-            if parsed is None:
-                continue
-            ts_ns, version, payload = parsed
+            # 载荷级格式（2026-10-14）：Frame1 **就是** proto 字节，没有帧头。
+            # ⚠️ 不要再用 ff.parse_frame —— 它对裸 proto 会把前 9 个字节当帧头
+            #    吃掉，返回一条被砍头的 payload（"收得到但字段少一截"）。
+            # 时间戳同理：在消息自己的 header.stamp 里，帧里没有了。
+            payload = frame_b
+            version = ff.SCHEMA_VERSION_PROTO
+            ts_ns = 0
 
             results[topic] = CollectedMsg(
                 topic=topic, payload=payload, version=version, timestamp_ns=ts_ns

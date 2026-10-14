@@ -52,22 +52,19 @@ void MessagePublisher::publish(const std::string& topic,
     if (!_impl->running) {
         throw std::runtime_error("Publisher not running");
     }
-    // R3 统一帧格式: frame[1] = [8B BE ts][1B schema_ver][payload]
-    std::vector<uint8_t> frame1;
-    frame1.reserve(FRAME_HEADER_SIZE + payload_size);
-    uint64_t be_val = static_cast<uint64_t>(timestamp_ns);
-    for (int i = 7; i >= 0; --i) {
-        frame1.push_back(static_cast<uint8_t>((be_val >> (i * 8)) & 0xFF));
-    }
-    frame1.push_back(schema_version);
-    if (payload_size > 0) {
-        frame1.insert(frame1.end(), payload, payload + payload_size);
-    }
+    // 载荷级格式（2026-10-14）：
+    //   frame[0] = topic —— 这是**寻址**，不是载荷信封（同端口靠它区分 topic）
+    //   frame[1] = **裸 proto 字节**，没有任何帧头
+    // 理由见 Python 侧 backend/frame_format.py 的模块 docstring。
+    (void)timestamp_ns;    // 不再上线：时间戳在消息自己的 header.stamp 里
+    (void)schema_version;  // 帧头没了，schema_ver 唯一的作用（EOF）也已取消
 
     zmq::message_t f0(topic.size());
     std::memcpy(static_cast<uint8_t*>(f0.data()), topic.data(), topic.size());
-    zmq::message_t f1(frame1.size());
-    std::memcpy(static_cast<uint8_t*>(f1.data()), frame1.data(), frame1.size());
+    zmq::message_t f1(payload_size);
+    if (payload_size > 0) {
+        std::memcpy(static_cast<uint8_t*>(f1.data()), payload, payload_size);
+    }
 
     // ZMQ PUB send_multipart
     auto ok = _impl->sock->send(f0, zmq::send_flags::sndmore)

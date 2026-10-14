@@ -39,10 +39,17 @@ struct EcalConsumer::Impl {
 
     std::atomic<size_t> received{0};
 
-    /// eCAL 接收回调：解析统一帧格式 [8B BE ts][1B ver][payload] → 分发。
+    /// eCAL 接收回调：**整帧就是裸 proto 字节** → 分发。
     /// 本机 eCAL（5.12+/6.x）签名为
     /// (const STopicId&, const SDataTypeInformation&, const SReceiveCallbackData&)，
     /// 字段名为 buffer / buffer_size（旧版是 buf / size）。
+    ///
+    /// ⚠️ 载荷级格式（2026-10-14 起）：没有帧头可解，所以
+    ///   * `timestamp_ns` 恒为 0 —— 时间戳在消息自己的 `header.stamp` 里
+    ///     （那是数据时刻；`data->send_timestamp` 是发布时刻，回放时无关，
+    ///      不能拿它替代）；
+    ///   * **没有 EOF 控制帧**：流结束由消费者的空闲超时判定，
+    ///     所以每一条收到的帧都要回 ack。
     void handle(const std::string& topic,
                 const eCAL::SReceiveCallbackData* data) {
         if (data == nullptr || data->buffer == nullptr) {
@@ -50,26 +57,14 @@ struct EcalConsumer::Impl {
         }
         const auto* raw = static_cast<const uint8_t*>(data->buffer);
         const size_t size = static_cast<size_t>(data->buffer_size);
-        if (size < FRAME_HEADER_SIZE) {
-            return;  // 非法帧（帧头不完整）
+        if (size == 0) {
+            return;  // 空帧解不出任何类型
         }
-
-        // 8B big-endian int64 时间戳 + 1B schema_ver
-        uint64_t be = 0;
-        for (int i = 0; i < 8; ++i) {
-            be = (be << 8) | raw[i];
-        }
-        const uint8_t schema_ver = raw[TS_PREFIX_SIZE];
 
         TopicMessage msg;
-        msg.timestamp_ns = static_cast<int64_t>(be);
-        msg.payload.assign(raw + FRAME_HEADER_SIZE, raw + size);
-        if (schema_ver == SCHEMA_VERSION_EOF) {
-            // R4: EOF 控制帧 → 以约定 topic 分发空 payload
-            msg.topic = EOF_TOPIC;
-        } else {
-            msg.topic = topic;
-        }
+        msg.topic = topic;
+        msg.timestamp_ns = 0;
+        msg.payload.assign(raw, raw + size);
 
         received.fetch_add(1, std::memory_order_relaxed);
 
@@ -83,9 +78,9 @@ struct EcalConsumer::Impl {
         }
 
 #ifdef DATATOOLS_CPP_HAS_ZMQ
-        // R5：数据帧"处理完"（回调返回）后回一条 ack。
-        // EOF 控制帧不回 —— 发布端 publish_eof() 不经过 acquire()。
-        if (ack && msg.topic != EOF_TOPIC) {
+        // R5：每一条数据帧"处理完"（回调返回）后回一条 ack。
+        // （过去这里排除了 EOF 控制帧，因为它不经 acquire()；现在没有 EOF 了。）
+        if (ack) {
             ack->ack();
         }
 #endif

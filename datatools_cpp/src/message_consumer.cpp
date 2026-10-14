@@ -156,7 +156,8 @@ void MessageConsumer::run()
             std::string topic(static_cast<char*>(topic_data), topic_len);
             zmq_msg_close(&frame);
 
-            // 还有后继帧吗（协议上是 [1B schema_version] + [protobuf payload]）
+            // 还有后继帧吗：协议是 [topic][payload]，payload 是**裸 proto 字节**
+            // （载荷级格式，2026-10-14 起没有 9 字节帧头）。
             int more = 0;
             std::size_t more_len = sizeof(more);
             zmq_getsockopt(sock, ZMQ_RCVMORE, &more, &more_len);
@@ -175,34 +176,20 @@ void MessageConsumer::run()
 
             TopicMessage msg;
             msg.topic = topic;
-            // R3 统一帧格式: [8B BE ts][1B schema_ver][payload]
-            if (plen >= FRAME_HEADER_SIZE) {
-                uint64_t be_val = 0;
-                for (int i = 0; i < 8; ++i) {
-                    be_val = (be_val << 8) | pdata[i];
-                }
-                msg.timestamp_ns = static_cast<int64_t>(be_val);
-                const uint8_t schema_ver = pdata[TS_PREFIX_SIZE];
-                msg.payload.assign(pdata + FRAME_HEADER_SIZE, pdata + plen);
-                if (schema_ver == SCHEMA_VERSION_EOF || topic == EOF_TOPIC) {
-                    // R4: EOF 控制帧 → 以约定 topic 分发空 payload
-                    msg.topic = EOF_TOPIC;
-                    msg.payload.clear();
-                }
-            } else {
-                msg.timestamp_ns = 0;
-                msg.payload.clear();
-            }
+            // 没有帧头可解：整段就是 proto，时间戳在消息自己的 header.stamp 里
+            // （数据时刻）。这里恒填 0 —— 发布时刻（若中间件提供）在回放场景下
+            // 与数据时刻无关，拿它当代替会让多传感器归并错位。
+            msg.timestamp_ns = 0;
+            msg.payload.assign(pdata, pdata + plen);
 
             zmq_msg_close(&payload_frame);
 
             if (_impl->callback)
                 _impl->callback(msg);
 
-            // R5：数据帧"处理完"（回调返回）后回一条 ack。
-            // EOF 控制帧不回 —— 发布端 publish_eof() 不经过 acquire()，
-            // 多回一条会让在途计数多减 1。
-            if (_impl->ack && msg.topic != EOF_TOPIC)
+            // R5：每一条数据帧"处理完"（回调返回）后回一条 ack。
+            // （过去这里排除了 EOF 控制帧，因为它不经 acquire()；现在没有 EOF 了。）
+            if (_impl->ack)
                 _impl->ack->ack();
         }
     }

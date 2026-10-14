@@ -114,8 +114,9 @@ class ZmqSubBackend(SubBackend):
     def add_callback(self, handle: SubscriptionHandle, cb: Callable[[str, bytes], None]) -> None:
         """给某个订阅句柄注册回调。
 
-        payload 已去掉 8B ts + 1B schema 前缀；EOF 控制帧会以
-        (topic="__eof", payload=b"", timestamp_ns=<最后一条消息 ts>) 分发。
+        `payload` 就是 `frame[1]` 的**裸 proto 字节**（载荷级格式，2026-10-14 起
+        没有 8B ts + 1B ver 前缀，也没有 EOF 控制帧）。
+        `timestamp_ns` 恒为 0 —— 时间戳在消息自己的 `header.stamp` 里（数据时刻）。
         回调也接受可选第三参 timestamp_ns（向后兼容两参回调）。
         """
         topic = self._handles.get(handle, "")
@@ -146,32 +147,16 @@ class ZmqSubBackend(SubBackend):
                     break
                 if len(frames) < 2:
                     continue
+                # Frame0 = topic（寻址，不是载荷信封）；Frame1 = 裸 proto 字节。
+                # 载荷级格式（2026-10-14）：**没有帧头可解**，时间戳一律给 0 ——
+                # 它在消息自己的 header.stamp 里（数据时刻）。
                 topic = frames[0].decode("utf-8", errors="replace")
-                frame1 = frames[1]
-                parsed = ff.parse_frame(frame1)
-                if parsed is None:
-                    continue
-                ts_ns, schema_ver, payload = parsed
-                if schema_ver == ff.SCHEMA_VERSION_EOF or topic == ff.EOF_TOPIC:
-                    # R4: EOF 控制帧 → 以约定 topic 分发，payload 为空
-                    self._dispatch(ff.EOF_TOPIC, b"", ts_ns)
-                    continue
-                self._dispatch(topic, payload, ts_ns)
+                self._dispatch(topic, frames[1], 0)
 
     def _dispatch(self, topic: str, payload: bytes, timestamp_ns: int = 0) -> None:
         with self._lock:
-            if topic == ff.EOF_TOPIC:
-                # EOF 是流级事件：分发给所有已注册回调（每个 cb 收到 ("__eof", b"", ts)）
-                seen = set()
-                cbs = []
-                for cbs_list in self._callbacks.values():
-                    for cb in cbs_list:
-                        if id(cb) not in seen:
-                            seen.add(id(cb))
-                            cbs.append(cb)
-            else:
-                cbs = list(self._callbacks.get(topic, []))
-                cbs += list(self._callbacks.get("*", []))
+            cbs = list(self._callbacks.get(topic, []))
+            cbs += list(self._callbacks.get("*", []))
         for cb in cbs:
             try:
                 # 新签名 cb(topic, payload, timestamp_ns)；旧两参回调
@@ -182,10 +167,9 @@ class ZmqSubBackend(SubBackend):
                     cb(topic, payload)
             except Exception as e:
                 _logger.warning("[zmq-sub] Callback error on %s: %s", topic, e)
-        # R5：数据帧"处理完"（分发回调跑完）后回一条 ack。
-        # EOF 控制帧不回 —— 发布端 publish_eof() 不经过 acquire()，
-        # 多回一条会让在途计数多减 1。
-        if topic != ff.EOF_TOPIC and self._ack is not None:
+        # R5：每一条数据帧处理完都回 ack。
+        # （过去这里排除了 EOF 控制帧，因为它不经 acquire()；现在没有 EOF 了。）
+        if self._ack is not None:
             self._ack.ack()
 
     def is_healthy(self) -> bool:

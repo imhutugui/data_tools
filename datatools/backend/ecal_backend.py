@@ -219,21 +219,28 @@ class EcalBackend(Backend):
             raise RuntimeError(f"Unknown eCAL channel {channel_id}")
         # R5 背压：与 ZMQ 后端同一套语义（阻塞而非丢弃）
         self._bp.acquire()
-        # R3 统一帧格式: [8B BE ts][1B schema_ver][payload]
-        pub.send(ff.pack_frame(payload, timestamp_ns))
+        # 载荷级格式（2026-10-14）：**整帧就是 proto 字节，零帧头**。
+        # 理由与失去的东西见 backend/frame_format.py 的模块 docstring。
+        # `timestamp_ns` 仍然接受但**不上线** —— 时间戳在消息自己的 header.stamp 里，
+        # 而那是数据时刻；这里的入参是发布时刻，回放场景下两者无关。
+        pub.send(payload)
         self._counters[channel_id] = self._counters.get(channel_id, 0) + 1
 
     def publish_eof(self, timestamp_ns: int) -> None:
-        """R4: 数据源读完后发流结束控制帧。
+        """⚠️ **不再发送任何东西**（2026-10-14）。
 
-        ⚠️ 消费端必须同时实现超时兜底——发布端可能异常退出而永远不发 EOF。
+        EOF 控制帧的载体就是那个 9 字节帧头（`schema_ver=0x00`）。载荷级格式下
+        帧头没有了，所以 eCAL 出口**没有流结束信号**：消费端靠**空闲超时**判定
+        （它本来就必须有超时兜底 —— 发布端可能异常退出而永远不发 EOF）。
+
+        方法保留是为了不破 `context.py` 的 `getattr(backend, "publish_eof", None)`
+        调用点；它现在只写一条日志，让"以为发了 EOF"这件事在日志里看得见。
         """
         if not self._started:
             return
-        ecal_topic = f"proto:{ff.EOF_TOPIC.lstrip('/')}"
-        pub = self._ecal.publisher(ecal_topic, "proto")
-        pub.send(ff.pack_eof_frame(timestamp_ns))
-        _logger.info("[ecal] EOF frame published to %s (ts=%d)", ecal_topic, timestamp_ns)
+        _logger.info(
+            "[ecal] publish_eof() 已变为空操作：载荷级格式下没有 EOF 控制帧，"
+            "消费端按空闲超时判定流结束 (ts=%d)", timestamp_ns)
 
     def is_healthy(self) -> bool:
         return self._started and self._ecal is not None

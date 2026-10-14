@@ -40,31 +40,41 @@ public:
     MessagePublisher(const MessagePublisher&) = delete;
     MessagePublisher& operator=(const MessagePublisher&) = delete;
 
-    /// 发布单条消息（ZMQ 多帧 [topic, 8B_ts + 1B_ver + payload]，ts=0 表示未提供）
+    /// 发布单条消息：ZMQ 多帧 `[topic, 裸 proto payload]`。
+    ///
+    /// 载荷级格式（2026-10-14）：`payload` 直接上线，
+    /// **不要**先过 `pack_proto`（那个会加 9 字节帧头，在这里会变成消息内容）。
+    /// `schema_version` 保留仅为兼容调用方，现已不产生任何线上字节。
     void publish(const std::string& topic,
                  const uint8_t* payload, size_t payload_size,
                  uint8_t schema_version = SCHEMA_VERSION_PROTO);
 
-    /// 发布单条消息（带时间戳；R3 统一帧格式）
+    /// 发布单条消息（带时间戳参数，现已不上线：时间戳在 proto 的 header.stamp 里）
     void publish(const std::string& topic,
                  const uint8_t* payload, size_t payload_size,
                  int64_t timestamp_ns,
                  uint8_t schema_version = SCHEMA_VERSION_PROTO);
 
-    /// 便捷：发布 proto 消息（自动 pack + 帧头 + topic 组装）
+    /// 便捷：发布 proto 消息（序列化 + topic 组装）
     template <typename T>
     void publish_proto(const std::string& topic, const T& msg,
                        int64_t timestamp_ns = 0) {
-        auto packed = pack_proto(msg, timestamp_ns);
-        publish(topic, packed.data(), packed.size());
+        // ⚠️ 这里**不能**再走 `pack_proto`：那个会加 9 字节帧头，而 publish()
+        // 现在把入参当裸 payload 发，于是帧头会变成消息内容的一部分 —— 对端
+        // 解出来是"字段错位的 proto"或一片 unknown field，而不是报错。
+        // 载荷级格式下载荷就是 msg 的序列化字节本身。
+        (void)timestamp_ns;
+        const std::string bytes = msg.SerializeAsString();
+        publish(topic, reinterpret_cast<const uint8_t*>(bytes.data()),
+                bytes.size());
     }
 
-    /// 便捷：发布 proto 消息并指定 schema 版本号
+    /// 便捷：发布 proto 消息并指定 schema 版本号（现已不上线，保留签名）
     template <typename T>
     void publish_proto(const std::string& topic, const T& msg,
                        int64_t timestamp_ns, uint8_t schema_version) {
-        auto packed = pack_proto(msg, timestamp_ns, schema_version);
-        publish(topic, packed.data(), packed.size(), timestamp_ns, schema_version);
+        (void)schema_version;
+        publish_proto(topic, msg, timestamp_ns);
     }
 
     /// 是否已启动

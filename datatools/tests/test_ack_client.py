@@ -250,11 +250,13 @@ def _bare_sub() -> ZmqSubBackend:
     return ZmqSubBackend(SubConfig(ack_enabled=False))
 
 
-def test_ack_sent_after_callbacks_and_not_for_eof():
-    """数据帧：回调跑完才回 ack；EOF 控制帧：不回。
+def test_ack_sent_after_callbacks_for_every_frame():
+    """**每一条帧**都在回调跑完后回恰好一条 ack（2026-10-14 起没有 EOF 特例）。
 
-    EOF 不回是因为发布端 publish_eof() 不经过 acquire()（zmq_backend.py /
-    ecal_backend.py 均只在 publish() 里 acquire），回了会让在途计数多减 1。
+    载荷级格式把 EOF 整个拿掉了（它的载体就是被去掉的 9 字节帧头），于是
+    "EOF 不回 ack"这条特例消失。这条特例本身是有代价的：少回一条会让发布端的
+    在途额度永久少一格，积够 max_inflight 就死锁 —— 所以现在**每一条**都回，
+    包括"订阅表里查不到"的 topic（它同样占用了发布端一格在途额度）。
     """
     sub = _bare_sub()
     rec = _RecordingAck()
@@ -265,14 +267,17 @@ def test_ack_sent_after_callbacks_and_not_for_eof():
     order: list[str] = []
     sub.add_callback(handle, lambda t, p, ts: order.append("cb"))
 
-    sub._dispatch("/imu", b"payload", 1234)
+    sub._dispatch("/imu", b"payload", 0)
     assert order == ["cb"], "回调未执行"
     assert rec.calls == 1, "数据帧必须回 ack"
 
-    order.clear()
-    sub._dispatch(ff.EOF_TOPIC, b"", 5678)
-    assert order == ["cb"], "EOF 也应分发给回调（流级事件）"
-    assert rec.calls == 1, f"EOF 不应回 ack（发布端 publish_eof 不 acquire），实际 calls={rec.calls}"
+    # 第二条必须再记一记：只回第一条会在途额度慢慢被占满。
+    sub._dispatch("/imu", b"payload2", 0)
+    assert rec.calls == 2, f"每一条帧各回一条 ack，实际 calls={rec.calls}"
+
+    # 订阅表里查不到的 topic：没有回调，但帧已经被发布端算进在途额度了。
+    sub._dispatch("/not-subscribed", b"x", 0)
+    assert rec.calls == 3, "未订阅 topic 的帧也必须回 ack（否则在途额度被永久占住）"
 
 
 def test_no_ack_client_means_dispatch_still_works():
@@ -311,8 +316,8 @@ def test_ecal_sub_uses_default_ack_port():
         "eCAL 订阅端默认必须参与背压 —— 不参与就是在丢帧")
 
 
-def test_ecal_sub_dispatch_acks_data_and_skips_eof():
-    """eCAL 订阅端 _dispatch 与 ZMQ 同一条回执规则：数据回、EOF 不回。"""
+def test_ecal_sub_dispatch_acks_every_frame():
+    """eCAL 订阅端 _dispatch 与 ZMQ 同一条回执规则：每一条帧各回一条 ack。"""
     from datatools.subscriber.ecal_subscriber import EcalSubBackend
 
     sub = EcalSubBackend(SubConfig(name="ecal"))
@@ -324,12 +329,12 @@ def test_ecal_sub_dispatch_acks_data_and_skips_eof():
     order: list[str] = []
     sub.add_callback(handle, lambda t, p, ts: order.append("cb"))
 
-    sub._dispatch("/imu", b"payload", 42)
+    sub._dispatch("/imu", b"payload", 0)
     assert order == ["cb"]
     assert rec.calls == 1, "eCAL 数据帧必须回 ack"
 
-    sub._dispatch(ff.EOF_TOPIC, b"", 43)
-    assert rec.calls == 1, "eCAL EOF 不应回 ack"
+    sub._dispatch("/imu", b"payload2", 0)
+    assert rec.calls == 2, f"每一条帧各回一条 ack，实际 calls={rec.calls}"
 
 
 def test_ecal_sub_stop_tears_down_ack():

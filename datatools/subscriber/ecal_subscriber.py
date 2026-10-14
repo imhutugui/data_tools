@@ -1,14 +1,15 @@
 """
 datatools.subscriber.ecal_subscriber — eCAL 5 订阅端。
 
-与 EcalBackend (publish) 对称，从 eCAL 订阅 proto:{topic}，
-解析 8B_ts + payload，按 topic 分发给注册的回调。
+与 EcalBackend (publish) 对称，从 eCAL 订阅 proto:{topic}，按 topic 分发给回调。
 
-线上格式约定（R3 统一后，与 EcalBackend.publish 一致）：
-  单帧: [8B BE timestamp_ns] + [1B schema_ver] + [protobuf payload]
+线上格式（**载荷级**，2026-10-14 起）：
+  单帧: [protobuf payload]          ← 整帧就是 proto，**没有帧头**
   topic 名: "proto:{topic.lstrip('/')}"
 
-回调签名 cb(topic, payload, timestamp_ns)；EOF 控制帧以 ("__eof", b"", ts) 分发。
+回调签名 cb(topic, payload, timestamp_ns)。⚠️ `timestamp_ns` 一律为 0：帧头没了，
+时间戳在消息自己的 `header.stamp` 里（数据时刻）。也**没有 EOF 控制帧**了 ——
+流结束由消费者的空闲超时判定。理由见 backend/frame_format.py 的模块 docstring。
 
 实现说明：
   - 使用 eCAL subscriber 的内建回调机制（set_callback / set_receive_callback），
@@ -49,22 +50,17 @@ def _import_ecal_core():
 
 
 def _make_sub_callback(topic: str, dispatch: Callable[[str, bytes], None]):
-    """构造 eCAL 订阅回调，解析统一帧格式后转发给 dispatch。
+    """构造 eCAL 订阅回调，把**裸 proto 字节**转发给 dispatch。
 
     回调签名兼容两种 eCAL API：旧版 f(topic, payload)，新版 f(topic, payload, time)。
     """
 
     def _on_receive(ecal_topic: str, payload: bytes, time=None):
         # eCAL 回调在 eCAL 内部接收线程中运行；保持轻量，不做重活
-        parsed = ff.parse_frame(payload) if payload else None
-        if parsed is None:
+        # 载荷级格式：整帧就是 proto，没有帧头可解，dispatch 的 ts 给 0。
+        if not payload:
             return
-        ts_ns, schema_ver, proto_payload = parsed
-        if schema_ver == ff.SCHEMA_VERSION_EOF:
-            # R4: EOF 控制帧 → 约定 topic，payload 为空
-            dispatch(ff.EOF_TOPIC, b"", ts_ns)
-            return
-        dispatch(topic, proto_payload, ts_ns)
+        dispatch(topic, payload, 0)
 
     return _on_receive
 
@@ -201,18 +197,8 @@ class EcalSubBackend(SubBackend):
 
     def _dispatch(self, topic: str, payload: bytes, timestamp_ns: int = 0) -> None:
         with self._lock:
-            if topic == ff.EOF_TOPIC:
-                # EOF 是流级事件：分发给所有已注册回调
-                seen = set()
-                cbs = []
-                for cbs_list in self._callbacks.values():
-                    for cb in cbs_list:
-                        if id(cb) not in seen:
-                            seen.add(id(cb))
-                            cbs.append(cb)
-            else:
-                cbs = list(self._callbacks.get(topic, []))
-                cbs += list(self._callbacks.get("*", []))
+            cbs = list(self._callbacks.get(topic, []))
+            cbs += list(self._callbacks.get("*", []))
         for cb in cbs:
             try:
                 try:
@@ -221,8 +207,10 @@ class EcalSubBackend(SubBackend):
                     cb(topic, payload)
             except Exception as e:
                 _logger.warning("[ecal-sub] Callback error on %s: %s", topic, e)
-        # R5：数据帧处理完后回 ack；EOF 控制帧不回（发布端 publish_eof 不 acquire）
-        if topic != ff.EOF_TOPIC and self._ack is not None:
+        # R5：每一条数据帧处理完都回 ack。
+        # （过去这里排除了 EOF 控制帧，因为它不经 acquire()；现在没有 EOF 了，
+        #  每一条都是数据帧。）
+        if self._ack is not None:
             self._ack.ack()
 
     def is_healthy(self) -> bool:

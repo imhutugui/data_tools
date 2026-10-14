@@ -1,30 +1,44 @@
 // datatools_cpp — Proto 解析工具。
 //
-// 提供 protobuf 消息的 wire 解析/序列化函数。
-// 三个后端统一载荷帧格式（v2，与 Python datatools.backend.frame_format 一致）：
+// ⚠️ **2026-10-14 起 eCAL / ZMQ 的线上载荷是裸 proto，没有帧头。** 本文件因此
+// 分成两套，**不要混用**：
 //
-//     [8B 大端 timestamp_ns]  [1B schema_ver]  [protobuf payload]
+// 一、载荷级（eCAL / ZMQ，现役）：
 //
-//   - ZMQ:  多帧 Frame0 = topic (UTF-8)，Frame1 = 上述格式
-//   - eCAL: 单帧 = 上述格式
-//   - WS:   raw 模式 binary 帧 = 上述格式（foxglove 模式走协议自带 ts）
+//     [protobuf payload]                     ← 整段就是 proto 序列化字节
 //
-// schema_ver: 0x01 = protobuf 数据帧，0x00 = EOF 控制帧（无 payload，topic "__eof"）。
-// 消费端除 EOF 外必须同时实现超时兜底（发布端可能异常退出而不发 EOF）。
+//   - ZMQ:  多帧 Frame0 = topic (UTF-8)，Frame1 = **裸 proto**
+//           （Frame0 是**寻址**，不是载荷信封：同端口靠它区分 topic）
+//   - eCAL: 单帧 = 裸 proto
 //
-// 用法:
+//   发布端直接 `Send(payload, size)` / `send_multipart([topic, payload])`；
+//   消费端把收到的整段当 payload。时间戳在消息自己的 `header.stamp` 里，
+//   **不要**想从帧里拿 —— 而且不能拿中间件的发送时刻替代：回放场景下
+//   发送时刻与数据时刻无关，用它归并多传感器会错位。
+//   也**没有 EOF 控制帧**了（它的载体就是帧头）：流结束由消费者的空闲超时判定，
+//   而超时兜底本来就是必须的（发布端可能异常退出）。
+//
+// 二、带帧头（**仅 WS raw**，见 ws_subscriber_protocol.cpp）：
+//
+//     [8B 大端 timestamp_ns]  [1B schema_ver]  [payload]
+//     schema_ver: 0x01 = protobuf 数据帧，0x00 = EOF 控制帧
+//
+//   下面 `pack_proto` / `parse_packed_frame` / `parse_zmq_frames` / `HEADER_SIZE`
+//   / `EOF_TOPIC` 这些**只服务这一套**。改 eCAL/ZMQ 时不要顺手改它们；
+//   反过来，在 eCAL/ZMQ 路径上调 `pack_proto` 会把 9 字节帧头塞进 payload 里 ——
+//   对端解出来是"字段错位的 proto"或一片 unknown field，而不是一个报错。
+//
+// 用法（现役路径）:
 //
 //     #include <datatools_cpp/proto_utils.hpp>
 //
-//     // 解析 ZMQ 多帧消息
-//     ZmqMessage zmq_msg;
-//     parse_zmq_frames(frames, zmq_msg);
-//     Imu imu;
-//     parse_proto(zmq_msg.payload.data(), zmq_msg.payload.size(), imu);
+//     // 发布：直接发序列化字节
+//     const auto bytes = imu.SerializeAsString();
+//     pub.publish("/imu", reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
 //
-//     // 序列化 proto 消息为 wire bytes
-//     auto packed = pack_proto(imu);
-//     pub.publish("/sensor_msgs/Imu", packed.data(), packed.size());
+//     // 消费：整段就是消息
+//     Imu imu;
+//     parse_proto(msg.payload.data(), msg.payload.size(), imu);
 
 #ifndef DATATOOLS_CPP_PROTO_UTILS_HPP
 #define DATATOOLS_CPP_PROTO_UTILS_HPP
