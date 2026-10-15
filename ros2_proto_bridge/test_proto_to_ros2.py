@@ -11,7 +11,9 @@
   4. 入口便捷方法与错误路径（未知 topic / 坏 payload）
   5. e2e：datatools ZMQ 后端发布 → ProtoToRos2Bridge 订阅 → 回调拿到 ROS2 msg
   6. e2e：同上走 WS 后端（依赖 websockets）
-  7. 单条坏消息只计数、不打断接收线程
+  7. e2e：同上走 eCAL 后端（依赖本机 eCAL Python 绑定；发布/订阅双端同进程，
+     覆盖真实共享内存投递 + eCAL 6 的 initialize 签名分派，2026-10-16 新增）
+  8. 单条坏消息只计数、不打断接收线程
 """
 
 from __future__ import annotations
@@ -200,6 +202,10 @@ def test_roundtrip_multiple_types():
     od.pose.covariance.extend([0.0] * 36)
     od.twist.twist.linear.x = 1.0
     od.twist.twist.angular.z = 0.1
+    # 定长 covariance 必须两侧齐全：ROS2 侧 double[36] 无缺省概念（原生
+    # ndarray 恒 36 元），正向回写会带上 36 个 0；源 proto 若省略它，字节
+    # 级回环就必然对不上（回退树下碰巧能过是掩盖了这一点）。与 pose 一致。
+    od.twist.covariance.extend([0.0] * 36)
     obj = assert_roundtrip(od, "Odometry")
     assert obj.pose.pose.position.x == 10.5
     assert len(obj.pose.covariance) == 36
@@ -288,6 +294,14 @@ def test_native_or_fallback():
         assert _as_bytes(pc_obj.data) == bytes([1, 2, 3, 255])
         print(f"  PointCloud2.data 容器类型: {type(pc_obj.data).__name__}")
 
+        # 定长字段缺省补齐：proto 省略 covariance 时，原生对象补成全零 36
+        # 元（rclpy 的 fixed-size 数值数组不允许空序列）。
+        empty_od = registry().get_proto_class("nav_msgs.msg.Odometry")()
+        od_obj = rev.convert(empty_od)
+        assert len(list(od_obj.twist.covariance)) == 36, od_obj.twist.covariance
+        assert len(list(od_obj.pose.covariance)) == 36, od_obj.pose.covariance
+        print("  定长 covariance 缺省补齐 36 元 OK")
+
     # 强制回退：即便有 ROS2 也必须给 RosMsgNode
     forced = ProtoToRos2Converter(reg, prefer_ros2=False).convert(imu)
     assert isinstance(forced, RosMsgNode)
@@ -361,6 +375,15 @@ def _run_e2e(backend: str, timeout: float = 8.0):
         addr = f"ws://127.0.0.1:{port}"
         bridge = ProtoToRos2Bridge(registry(), backend="ws", ws_url=addr)
         pub_cfg = BackendConfig(name="ws", ws_port=port)
+    elif backend == "ecal":
+        # eCAL 没有地址概念：同一进程里发布端/订阅端各建一个 eCAL 参与者，
+        # 进程名必须不同（同名会共用同一参与者身份）。发现周期约 1s，
+        # 订阅端比发布端晚建，前 ~1s 的帧会正常丢失 —— 所以 timeout 给足。
+        addr = "ecal"
+        bridge = ProtoToRos2Bridge(registry(), backend="ecal",
+                                   ecal_process_name="ros2_bridge_e2e_sub")
+        pub_cfg = BackendConfig(name="ecal",
+                                ecal_process_name="ros2_bridge_e2e_pub")
     else:
         raise ValueError(backend)
 
@@ -416,6 +439,31 @@ def test_ws_end_to_end():
         return
     _run_e2e("ws")
     print("  ✅ WS e2e OK\n")
+
+
+def test_ecal_end_to_end():
+    """eCAL 真链路：发布端 pub.send 裸 proto → 共享内存投递 → 桥订阅 →
+    转 ROS2 msg。
+
+    为什么单独立一条：ZMQ/WS 两条 e2e 都不经过 eCAL 的 initialize 签名、
+    进程参与者注册与 SHM 投递 —— 2026-10-16 之前这条只测到"后端能选中"，
+    订阅端 start() 里的 v5 签名 initialize 在 eCAL 6.1 上直接 TypeError，
+    整条反向链路其实从没通过。
+    """
+    print("=== Test: e2e — eCAL 发布 → 桥订阅 → ROS2 msg ===")
+    from datatools.platform_compat import PLATFORM
+    if PLATFORM == "macos":
+        print("  ⏭ macOS 不支持 eCAL — 跳过\n")
+        return
+    try:
+        # 发现周期 ~1s，订阅端晚于发布端建立 —— 给 15s 保证 ≥10 条送达
+        _run_e2e("ecal", timeout=15.0)
+    except RuntimeError as e:
+        if "eCAL not installed" in str(e):
+            print(f"  ⏭ 跳过：{e}\n")
+            return
+        raise
+    print("  ✅ eCAL e2e OK\n")
 
 
 def test_ecal_backend_selected():
@@ -492,6 +540,7 @@ if __name__ == "__main__":
     test_entrypoints_and_errors()
     test_zmq_end_to_end()
     test_ws_end_to_end()
+    test_ecal_end_to_end()
     test_ecal_backend_selected()
     test_bad_message_does_not_break_loop()
 

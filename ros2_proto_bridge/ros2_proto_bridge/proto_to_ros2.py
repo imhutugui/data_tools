@@ -366,6 +366,20 @@ class ProtoToRos2Converter:
             # 默认值不可用（回退树 / 非预期容器）→ 通用形态
             cands.append(list(values))
         cands.append(list(values))
+
+        # 定长容器补齐（2026-10-16）：rclpy 的 fixed-size 数值数组（如
+        # double[36] covariance，默认值是长度>0 的 ndarray/array）不允许
+        # 空/短序列，而 proto3 repeated 可以缺省 —— 缺的位按目标默认值的
+        # 尾部补齐。变长字段默认容器为空，不会走到这里。
+        try:
+            fixed = len(default) > 0 and len(values) < len(default)
+        except TypeError:
+            fixed = False
+        if fixed:
+            padded = list(values) + list(default)[len(values):]
+            if isinstance(default, _array.array):
+                cands.append(_array.array(default.typecode, padded))
+            cands.append(padded)
         return _dedup(cands)
 
     # ---------------- 底层赋值 ----------------
