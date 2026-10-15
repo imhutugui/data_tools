@@ -3,7 +3,7 @@
 // 对齐 Python datatools.backend.ecal_backend.EcalBackend：
 //   - topic 名映射: "/sensor_msgs/Imu" → eCAL topic "proto:sensor_msgs/Imu"
 //   - topic 类型名: "proto"
-//   - 单帧格式:     [8B big-endian timestamp_ns] + [protobuf payload]
+//   - 单帧格式:     裸 protobuf payload（无 8B 时间戳前缀；时间戳在 header.stamp）
 //
 // 一个 EcalPublisher 实例可以发布多个 topic（按 topic 名自动创建 CPublisher）。
 //
@@ -60,8 +60,9 @@ public:
                  const uint8_t* payload, size_t payload_size,
                  int64_t timestamp_ns);
 
-    /// 便捷：序列化 proto + 8B 大端时间戳前缀 + 发布（按 channel id）。
-    /// 注意：publish() 会附加 8B 时间戳前缀，因此这里只传序列化后的 payload。
+    /// 便捷：SerializeAsString 后裸发布（按 channel id）。
+    /// 载荷级格式（2026-10-14）：publish() 不附加任何前缀，timestamp_ns 不上线
+    /// （时间戳在消息自己的 header.stamp 里）。
     template <typename T>
     void publish_proto(int channel_id, const T& msg, int64_t timestamp_ns) {
         const std::string bytes = msg.SerializeAsString();
@@ -70,7 +71,7 @@ public:
                 timestamp_ns);
     }
 
-    /// 便捷：序列化 proto + 8B 大端时间戳前缀 + 发布（按 topic 名）。
+    /// 便捷：SerializeAsString 后裸发布（按 topic 名；无前缀，ts_ns 不上线）。
     template <typename T>
     void publish_proto(const std::string& topic, const T& msg, int64_t timestamp_ns) {
         const std::string bytes = msg.SerializeAsString();

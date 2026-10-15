@@ -2,7 +2,7 @@
 //
 // 对齐 Python datatools.backend.zmq_backend.ZmqBackend：
 // 使用 ZMQ PUB socket，多帧 [topic_utf8, 帧] 格式发布 protobuf 消息。
-// 帧格式（R3 统一）: [8B BE timestamp_ns][1B schema_ver][protobuf payload]
+// 帧格式（载荷级裸 proto，2026-10-14 起）: 多帧 [topic_utf8, 裸 protobuf payload]，无帧头
 //
 // 用法:
 //

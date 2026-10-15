@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """互验⑤：C++ eCAL producer → Python EcalSubBackend。
 
-C++ datatools_ecal_producer_example 发布 [8B BE ts] + Imu protobuf 到
-eCAL topic "proto:sensor_msgs/Imu"；Python EcalSubBackend 订阅、剥 8B
-时间戳、pb2 真解析并校验序号连续性。
+C++ datatools_ecal_producer_example 发布裸 Imu protobuf（载荷级格式，无帧头）到
+eCAL topic "proto:sensor_msgs/Imu"；Python EcalSubBackend 订阅、pb2 真解析
+并校验序号连续性（时间戳取 header.stamp）。
 
 用法: cxx_ecal_producer_to_py.py <frames> <cxx_producer_bin> <pyproto_dir>
 """

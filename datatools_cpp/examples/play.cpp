@@ -1,7 +1,7 @@
 // datatools_cpp — 通用转换 play 主循环（对齐 Python datatools/context.py 的 run()）。
 //
 // 数据源 → RawMessage → ConverterRegistry::convert（fast path 优先 + 通用兜底）
-// → 纯 proto bytes + ts → MessagePublisher / EcalPublisher（内部加 R3 帧头）。
+// → 纯 proto bytes + ts → MessagePublisher / EcalPublisher（发裸 proto 载荷，无帧头）。
 // 整条链路零手写类型代码：任何有 gencode + .msg 定义的数据类型都能自动转换发布。
 //
 // 用法:
@@ -169,7 +169,7 @@ int main(int argc, char* argv[]) {
     registry.register_builtin_fast_paths();
 
     // ── 3. 发布端：zmq / ecal 双后端（按构建期宏可用性裁剪），统一签名
-    //    (topic, 纯_proto_bytes, size, ts) —— 两个 publisher 内部都各自加 R3 帧头 ──
+    //    (topic, 纯_proto_bytes, size, ts) —— 两个 publisher 都裸发，无帧头 ──
     using SendFn = std::function<void(const std::string&, const uint8_t*,
                                       size_t, int64_t)>;
     SendFn send;
@@ -302,8 +302,9 @@ int main(int argc, char* argv[]) {
         }
         ++stats.converted;
 
-        // ── 发布：publish() 内部负责 R3 帧头 [8B BE ts][1B ver][payload]，
-        //    这里只给纯 proto bytes + 时间戳（勿传 pack_proto 产物 → 双层头）──
+        // ── 发布：publish() 把入参直接当线上载荷发（载荷级格式，无帧头），
+        //    时间戳靠 msg 自己的 header.stamp；勿传 pack_proto 产物 —— 它仍带
+        //    9B 帧头，会被当成 payload 内容发出去 ──
         std::string serialized = msg->SerializeAsString();
         send(std::string(raw.topic),
              reinterpret_cast<const uint8_t*>(serialized.data()),

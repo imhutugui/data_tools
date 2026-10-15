@@ -2,7 +2,8 @@
 //
 // 对齐 Python datatools.subscriber.ecal_subscriber.EcalSubBackend：
 //   - 订阅 eCAL topic "proto:{topic去掉前导/}"，类型 "proto"
-//   - 单帧格式 [8B big-endian timestamp_ns] + [protobuf payload]
+//   - 单帧格式 裸 protobuf payload（载荷级，2026-10-14；timestamp_ns 恒为 0，
+//     时间戳在消息自己的 header.stamp 里）
 //   - 回调由 eCAL 内部接收线程驱动（无需 Python 侧那种轮询）
 //
 // 用法:

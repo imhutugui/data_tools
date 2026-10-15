@@ -5,7 +5,8 @@
 // 线上格式与 Python EcalBackend 完全一致：
 //
 //   eCAL topic "proto:sensor_msgs/Imu", 类型 "proto"
-//   payload = [8B big-endian timestamp_ns] + [protobuf Imu]
+//   payload = 裸 protobuf Imu（载荷级格式，2026-10-14 起无帧头；
+//             时间戳在消息自己的 header.stamp 里）
 //
 // 编译（需 eCAL）:
 //   xmake f --ecal=y && xmake build

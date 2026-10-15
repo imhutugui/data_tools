@@ -1,7 +1,7 @@
 // datatools_cpp — eCAL 消费端示例 / 自检程序。
 //
-// 订阅与 Python EcalSubBackend 一致的 eCAL topic，剥离 8B 大端时间戳前缀，
-// 解析 protobuf 并统计。支持同时订阅多个 topic，并按 topic 分别校验
+// 订阅与 Python EcalSubBackend 一致的 eCAL topic，整段即裸 proto（2026-10-14 起
+// 无任何前缀），直接解析 protobuf 并统计。支持同时订阅多个 topic，并按 topic 分别校验
 // 序号连续性与时间戳单调性。用于跨进程 round-trip 测试。
 //
 // 运行:

@@ -179,7 +179,8 @@ class EcalSubBackend(SubBackend):
     def add_callback(self, handle: SubscriptionHandle, cb: Callable[[str, bytes], None]) -> None:
         """给某个订阅句柄注册 Python 侧回调。
 
-        payload 已去掉 8B ts + 1B schema 前缀；EOF 控制帧以 ("__eof", b"", ts) 分发。
+        payload 即整段裸 proto（2026-10-14 起无 8B ts / 1B schema 前缀），
+        timestamp_ns 恒为 0；EOF 控制帧已取消（发布端不再发送）。
         回调也接受可选第三参 timestamp_ns（向后兼容两参回调）。
         """
         topic = self._topics.get(handle, "")

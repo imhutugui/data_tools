@@ -298,39 +298,37 @@ ros2_std/
 
 ## 3. Wire 协议规范（C++ 端实现）
 
-### 3.1 ZMQ 多帧格式（Python ZmqBackend 兼容）
+### 3.1 ZMQ 多帧格式（Python ZmqBackend 兼容；载荷级裸 proto，2026-10-14 起）
 
 ```
-Frame 0: [topic_utf8]            e.g. b"/sensor_msgs/Imu"
-Frame 1: [1B_schema_version + payload]
-         schema_version = 0x01 (protobuf)
-         payload = SerializeToString()
+Frame 0: [topic_utf8]            e.g. b"/sensor_msgs/Imu"（寻址，不是信封）
+Frame 1: [payload]                = SerializeToString()，无任何前缀
 ```
 
 **Python 端发布**（`ZmqBackend.publish`）：
 ```python
 frame1 = b"/sensor_msgs/Imu"
-frame2 = b"\x01" + msg.SerializeToString()
+frame2 = msg.SerializeToString()
 zmq_pub.send_multipart([frame1, frame2])
 ```
 
 **C++ 端解析**：
 ```cpp
 std::vector<zmq::message_t> frames = zmq_poller.recv_multipart();
-// frames[0] = topic, frames[1] = schema + payload
+// frames[0] = topic, frames[1] = 裸 proto（无帧头）
 std::string topic = std::string(frames[0].data(), frames[0].size());
-auto schema_ver = static_cast<uint8_t>(frames[1].data()[0]);
-const auto* payload = reinterpret_cast<const char*>(frames[1].data()) + 1;
-auto payload_size = frames[1].size() - 1;
+const auto* payload = reinterpret_cast<const char*>(frames[1].data());
+auto payload_size = frames[1].size();
 
 Imu msg;
 msg.ParseFromArray(payload, payload_size);
+// 时间戳取 msg.header.stamp()（数据时刻）；TopicMessage.timestamp_ns 恒为 0
 ```
 
 ### 3.2 eCAL 单帧格式（Python EcalBackend 兼容）
 
 ```
-单帧: [8B_timestamp_ns (big-endian, signed) + payload]
+单帧: [payload]（裸 proto，无 8B 时间戳前缀；时间戳在 header.stamp）
 topic 由 eCAL 订阅 topic 名指定，如 "proto:/sensor_msgs/Imu"
 ```
 
@@ -463,7 +461,7 @@ CDR 载荷内:  header.stamp             ← 传感器产生数据的时间（�
 
 源码 `examples/play.cpp`，是 Python `context.run()` 的 C++ 等价物：读 MCAP / rosbag2
 → `ConverterRegistry::convert`（fast path 优先 + 通用兜底，§3.4）→ 纯 proto bytes + ts →
-`MessagePublisher` / `EcalPublisher`（内部各加 R3 帧头 `[8B BE ts][1B ver][payload]`）。
+`MessagePublisher` / `EcalPublisher`（发**裸 proto 载荷**，无帧头；时间戳在 `header.stamp`）。
 **整条链路零手写类型代码**——任何有 gencode + `.msg` 定义的数据类型都能自动转换发布。
 
 #### 命令行参数
@@ -584,7 +582,8 @@ template <typename T>
 bool parse_proto(const uint8_t* data, size_t size, T& out);
 
 /// 从 ZMQ 多帧消息解析 topic + payload + schema_version。
-/// @param frames  ZMQ 多帧数据（frames[0]=topic, frames[1]=schema+payload）
+/// @param frames  ZMQ 多帧数据（frames[0]=topic, frames[1]=载荷）。帧头时代兼容
+///               解析；现役 eCAL/ZMQ 路径 frame[1] 即裸 proto，勿用本函数砍头
 /// @return 解析结果
 struct ZmqMessage {
     std::string topic;
@@ -593,14 +592,15 @@ struct ZmqMessage {
 };
 static bool parse_zmq_frames(const std::vector<zmq::message_t>& frames, ZmqMessage& out);
 
-/// 从 eCAL/WS 单帧 [8B_ts + payload] 提取时间戳和 payload。
+/// 从带帧头单帧 [8B_ts + 1B_ver + payload] 提取时间戳和 payload（仅 WS raw）。
 struct PackedMessage {
     int64_t timestamp_ns;
     std::vector<uint8_t> payload;
 };
 static bool parse_packed_frame(const uint8_t* data, size_t size, PackedMessage& out);
 
-/// 将 proto 消息序列化为 wire bytes（1B schema 前缀 + payload）
+/// 将 proto 消息序列化为带帧头 wire bytes（[8B_ts + 1B_ver + payload]；
+/// 仅 WS 用，eCAL/ZMQ 路径调它会把 9 字节帧头塞进载荷）
 template <typename T>
 std::vector<uint8_t> pack_proto(const T& msg, uint8_t schema_version = 0x01);
 
@@ -620,19 +620,19 @@ public:
                               int hwm = 10000);
     ~MessagePublisher();
 
-    /// 发布单条消息（ZMQ 多帧）
+    /// 发布单条消息（ZMQ 多帧，载荷级裸 proto）
     /// @param topic    topic 名，如 "/sensor_msgs/Imu"
-    /// @param payload  protobuf 序列化 bytes（不含 schema 前缀）
-    /// @param schema_version  默认 0x01（protobuf）
+    /// @param payload  protobuf 序列化 bytes（直接上线，无任何前缀）
+    /// @param schema_version  保留签名，已不产生线上字节
     void publish(const std::string& topic,
                  const uint8_t* payload, size_t payload_size,
                  uint8_t schema_version = 0x01);
 
-    /// 便捷：发布 proto 消息（自动 pack + 1B 前缀）
+    /// 便捷：发布 proto 消息（裸序列化字节；勿走 pack_proto —— 它会加 9B 帧头）
     template <typename T>
     void publish_proto(const std::string& topic, const T& msg) {
-        auto packed = pack_proto(msg);
-        publish(topic, packed.data(), packed.size());
+        const std::string bytes = msg.SerializeAsString();
+        publish(topic, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
     }
 
     /// 是否已启动
@@ -672,8 +672,8 @@ bool ecal_is_running();
 ### 4.5 `ecal_publisher.hpp` — eCAL 发布端（已实现）
 
 一个实例可发布多个 topic（按 topic 名自动创建 `eCAL::CPublisher`）。
-`publish()` 内部附加 8B 大端时间戳前缀，因此传入的 `payload` **不含**前缀
-（与 `MessagePublisher::publish` 的 1B schema 前缀约定同理）。
+`publish()` 直接把 `payload` 发上线，**不附加任何前缀**（载荷级格式，2026-10-14；
+`ts_ns` 入参不再上线，时间戳在消息自己的 `header.stamp` 里）。
 
 ```cpp
 namespace datatools {
@@ -689,7 +689,7 @@ public:
     void publish(const std::string& topic,
                  const uint8_t* payload, size_t size, int64_t ts_ns);
 
-    /// 自动 SerializeAsString + 附加 8B 大端 ts 前缀 + 发布
+    /// 自动 SerializeAsString + 裸发布（无帧头；ts_ns 不上线）
     template <typename T>
     void publish_proto(const std::string& topic, const T& msg, int64_t ts_ns);
     template <typename T>
@@ -710,7 +710,8 @@ public:
 ### 4.6 `ecal_consumer.hpp` — eCAL 消费端（已实现）
 
 回调由 eCAL 内部接收线程驱动，无需 Python 侧那种轮询线程。
-`TopicMessage.payload` 已剥离 8B 时间戳前缀，`timestamp_ns` 已还原为大端解析值。
+`TopicMessage.payload` 即整段裸 proto（载荷级格式，2026-10-14）；`timestamp_ns` 恒为 0 ——
+时间戳在消息自己的 `header.stamp` 里（数据时刻）。
 
 ```cpp
 namespace datatools {
@@ -1358,7 +1359,7 @@ rawprefix 场景的 1B 前缀流服务端由测试程序自身实现（`--serve-
 | 限制 | 说明 |
 |---|---|
 | ZMQ PUB/SUB 慢启动 | SUB 连接建立前的消息丢失，发布端需等订阅端就绪 |
-| `timestamp_ns` 在 ZMQ 帧中填 0 | 需从 `header.stamp`（sec+ns）读取；eCAL/WS 帧已有 8B 前缀 |
+| `timestamp_ns` 在 ZMQ/eCAL 帧中恒为 0 | 载荷级格式无帧头（2026-10-14）——必须从 `header.stamp`（sec+ns）读取；仅 WS 帧仍带 8B 前缀 |
 | eCAL 无连接语义 | 发布端必须在订阅端注册完成后才能发第一批数据，否则会丢帧。用 `EcalPublisher::subscriber_count()` 轮询等待解决 |
 | eCAL 单缓冲丢帧 | 默认 SHM 单缓冲，订阅端处理不过来时旧帧会被覆盖（eCAL 设计如此，面向周期传感器数据） |
 | eCAL macOS 不支持 | eCAL 仅 Linux/Windows |

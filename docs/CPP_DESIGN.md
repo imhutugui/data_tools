@@ -28,7 +28,7 @@
 | 模块 | 文件 | 作用 | 现状 |
 |---|---|---|---|
 | 原始消息 | `include/datatools_cpp/source/raw_message.hpp:34` | `RawMessage`：topic / schema_name / message_encoding / schema_definition / data / size | ✅ 与 Python `RawMessage` 字段逐一对齐 |
-| wire 解析/序列化 | `include/datatools_cpp/proto_utils.hpp` | `parse_proto<>()` / `pack_proto<>()`；统一帧格式 `[8B BE ts][1B schema_ver][payload]` | ✅ 通用，与后端无关 |
+| wire 解析/序列化 | `include/datatools_cpp/proto_utils.hpp` | `parse_proto<>()` / `pack_proto<>()`；eCAL/ZMQ 现役为**载荷级裸 proto**（2026-10-14），`pack_proto` 的 9 字节帧头仅 WS raw 使用 | ✅ 通用，与后端无关 |
 | schema 生成 | `include/datatools_cpp/proto_schema.hpp` | `schema_name<T>()` / `schema_bytes<T>()` / `schema_base64<T>()`（FileDescriptorSet） | ✅ 基于**具体类型 T**，非通用 |
 | 手写转换器 | `include/datatools_cpp/transform/convert.hpp` | `custom_msg_to_pointcloud2()` / `imu_to_proto()` | ⚠️ **仅 2 种类型**（Livox CustomMsg→PCL2、Imu） |
 | ROS1 解码 | `include/datatools_cpp/transform/ros1_decode.hpp` | `decode_custom_msg()` / `decode_imu()` | ⚠️ **仅 2 种类型**，且只支持 ROS1 |

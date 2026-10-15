@@ -3,10 +3,11 @@ datatools.backend.zmq_backend — ZMQ PUB/SUB 发布端。
 
 默认跨平台后端。支持 TCP 和 IPC (共享内存) 传输。
 
-线上格式 (多帧消息，R3 统一后)：
-  Frame 0: topic_name (UTF-8, 如 "/sensor_msgs/Imu")
-  Frame 1: [8B BE timestamp_ns] + [1B schema_ver] + [protobuf payload]
-           （schema_ver=0x01 数据帧 / 0x00 EOF 控制帧，见 backend/frame_format.py）
+线上格式（载荷级裸 proto，2026-10-14 起）：
+  Frame 0: topic_name (UTF-8, 如 "/sensor_msgs/Imu") —— 寻址，不是载荷信封
+  Frame 1: **裸 protobuf payload**（无帧头；时间戳在消息自己的 header.stamp 里）
+           9B 帧头与 EOF 控制帧已随 R3 一起取消（理由见 backend/frame_format.py
+           的模块 docstring），流结束由消费端空闲超时判定。
 
 背压（R5，可选）：config.zmq_max_inflight > 0 时额外 bind DEALER ack 通道
 （地址 = 数据端口 + 1，或 config.zmq_ack_bind_addr），协作型消费端 connect 后

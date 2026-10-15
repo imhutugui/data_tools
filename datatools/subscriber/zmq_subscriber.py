@@ -1,13 +1,13 @@
 """
 datatools.subscriber.zmq_subscriber — ZMQ SUB 订阅端。
 
-与 ZmqBackend (PUB) 配对，解析多帧消息：
+与 ZmqBackend (PUB) 配对，接收多帧消息（载荷级裸 proto，2026-10-14 起）：
   Frame 0: topic (UTF-8)
-  Frame 1: [8B BE timestamp_ns] + [1B schema_ver] + [protobuf payload]
-           （schema_ver=0x01 数据帧 / 0x00 EOF 控制帧，见 backend/frame_format.py）
+  Frame 1: **裸 protobuf payload**（无帧头；时间戳在消息自己的 header.stamp 里）
 
-回调签名 cb(topic, payload, timestamp_ns)；EOF 控制帧（topic "__eof"）
-也会以 payload=b"" 分发，消费端应实现超时兜底（发布端可能异常退出）。
+回调签名 cb(topic, payload, timestamp_ns)，timestamp_ns 恒为 0。EOF 控制帧已随
+9B 帧头取消（发布端不再发送），流结束由消费端空闲超时判定 —— 发布端可能异常
+退出，超时兜底必须实现。
 
 线上格式与 C++ datatools::MessageConsumer 完全一致。
 """

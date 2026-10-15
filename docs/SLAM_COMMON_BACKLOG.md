@@ -58,8 +58,8 @@ grep -rn "history\|depth\|max_inflight\|backpressure\|QOS\|qos" \
 
 发布路径就是裸 send，没有任何 QOS / history / depth 设置：
 
-- `datatools/backend/ecal_backend.py:110`　`pub.send(ff.pack_frame(payload, timestamp_ns))`
-- `datatools/backend/ecal_backend.py:122`　`pub.send(ff.pack_eof_frame(timestamp_ns))`
+- `datatools/backend/ecal_backend.py:226`　`pub.send(payload)`（2026-10-14 起裸发，无帧头）
+- `datatools/backend/ecal_backend.py:229`　`publish_eof()` 已随帧头取消，不再发送任何东西
 
 `datatools/backend/frame_format.py:30` 的 docstring 自己也写明了这条界线：
 
@@ -67,7 +67,7 @@ grep -rn "history\|depth\|max_inflight\|backpressure\|QOS\|qos" \
 
 **为什么这条必须补**：eCAL 默认 publisher history 是小缓冲、满载丢最旧。对 SLAM 而言
 **丢 IMU 会让去畸变直接崩**，而点云丢帧表现为"轨迹偶发漂移"——**不报错，且极难定位**。
-slam_common 的批次 C3 一旦按 R3/R4 接上 eCAL，这就是第一批会被踩的坑。
+slam_common 的批次 C3 接上 eCAL 时，这就是第一批会被踩的坑。
 
 ### 1.3 要改什么
 
@@ -280,3 +280,7 @@ n_scans = 6                              # MID360；按雷达型号可配
 | NaN / inf | **原样保留，不做清洗** |
 | 背压语义 | **阻塞发布端，不是丢弃** —— 丢 IMU 会让去畸变崩 |
 | RPC 超时 | 异步 + 超时 + 失败也回包 |
+
+> **2026-10-14 更新**：上表「帧格式」「EOF」两行已被**载荷级裸 proto** 取代 ——
+> eCAL/ZMQ 线上无帧头（帧头仅 WS 保留），EOF 控制帧取消、流结束只靠消费端
+> 空闲超时。现行事实来源：`slam_common/docs/PAYLOAD_LEVEL_WIRE_FORMAT.md`。

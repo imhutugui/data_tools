@@ -270,23 +270,23 @@ class Backend(ABC):
 
 **各后端线上消息格式**（消费端需要对应解析）：
 
-三个后端统一走 **R3 帧格式**（R3 已落地，见 NEXT_STEPS P2-1）：
+eCAL / ZMQ 走**载荷级裸 proto**（2026-10-14 起，取代原 R3 帧头；决策与代价见
+`slam_common/docs/PAYLOAD_LEVEL_WIRE_FORMAT.md`）：
 
 ```
-[8B 大端 timestamp_ns][1B schema_ver][protobuf payload]
+[protobuf payload]        ← 整段就是 proto 序列化字节，无帧头
 ```
-
-打包见 `datatools/backend/frame_format.py::pack_frame()`，与 C++ 侧 `TS_PREFIX_SIZE` 对齐。
 
 | 后端 | 线上格式 | 时间戳位置 |
 |---|---|---|
-| **ZMQ** | 多帧：`[topic_utf8, R3帧]` | R3 帧头前 8 字节（C++ `TopicMessage.timestamp_ns` 取自此处） |
-| **eCAL** | 单帧：`R3帧` | 同上 |
-| **WebSocket** | binary frame：`R3帧`（raw 协议） | 同上；Foxglove v1 协议走原生字段，时间戳由协议承载 |
+| **ZMQ** | 多帧：`[topic_utf8, 裸 proto]` | 消息自己的 `header.stamp`（`TopicMessage.timestamp_ns` 恒为 0） |
+| **eCAL** | 单帧：裸 proto | 同上 |
+| **WebSocket** | binary frame：仍带 R3 帧头 `[8B BE ts][1B ver][payload]`（raw 协议，仅此通道） | 帧头前 8 字节；Foxglove v1 协议走原生字段，时间戳由协议承载 |
 
-> **设计说明**：时间戳统一由发布端写入 8B 前缀，消费端不用解析 protobuf 就能拿到它做
-> 传感器同步。`[1B schema_ver]`（默认 `0x01` = 标准 ROS2 proto）保留用于后续格式演进。
-> 注意：R3 之前 ZMQ 只带 1B 前缀、时间戳靠 `header.stamp`，该表曾按旧格式描述，现已统一。
+> **设计说明**：R3 曾把时间戳统一写进 8B 前缀（消费端免反序列化），2026-10-14 改回
+> 载荷级格式后 eCAL/ZMQ 一律取 `header.stamp`（数据时刻）—— 回放场景下帧头携带的
+> 发布时刻与数据时刻无关，不能用来归并多传感器。EOF 控制帧（`schema_ver=0x00`）的
+> 载体就是帧头，也随之取消：流结束由消费端空闲超时判定。
 
 #### PlaybackControl（`control/playback.py`）
 
@@ -315,14 +315,13 @@ pb.request_seek(target_ns)
 #### ZMQ（默认，跨平台）
 
 ```
-PUB → SUB 多帧消息：
+PUB → SUB 多帧消息（载荷级裸 proto，2026-10-14 起）：
 
 Frame 0: topic 名称 (UTF-8 bytes)
-         例: b"/vanjee_lidar_imu_packets"
+         例: b"/vanjee_lidar_imu_packets" —— 寻址，不是信封
 
-Frame 1: [1B schema_version] + [protobuf payload]
-         schema_version = 0x01
-         payload = 任意 protobuf 消息的 SerializeToString() 结果
+Frame 1: 裸 protobuf payload（无任何前缀）
+         = 任意 protobuf 消息的 SerializeToString() 结果
 ```
 
 **Python 消费端**：
@@ -334,8 +333,7 @@ sub.connect("tcp://localhost:5555")
 sub.setsockopt_string(zmq.SUBSCRIBE, "vanjee")  # 前缀过滤
 topic_b, payload = sub.recv_multipart()
 topic = topic_b.decode()
-version = payload[0]       # 0x01
-proto_bytes = payload[1:]
+proto_bytes = payload      # 整段就是 proto；时间戳在 header.stamp 里
 ```
 
 #### eCAL（Linux/Windows 共享内存）
@@ -554,7 +552,7 @@ python -m datatools serve --config config.yaml
 C++ 端提供的独立二进制（源码 `datatools_cpp/examples/play.cpp`），等价于 Python
 `serve` 的"读取 → 通用转换 → 发布"主循环，但**不依赖 Python、零手写类型代码**。
 整条链路：`数据源 → RawMessage → ConverterRegistry::convert（fast path + 通用兜底）
-→ 标准 ROS2 proto → MessagePublisher / EcalPublisher（内部加 R3 帧头）`。
+→ 标准 ROS2 proto → MessagePublisher / EcalPublisher（发裸 proto 载荷，无帧头）`。
 
 #### 命令行参数
 
@@ -726,8 +724,8 @@ consumer.subscribe({"/imu", "/lidar"});
 
 consumer.on_message([](const datatools::TopicMessage& msg) {
     // msg.topic      — topic 名称
-    // msg.payload    — protobuf 二进制（已去掉 1B schema 前缀）
-    // msg.timestamp_ns — 时间戳（当前默认为 0，需从 payload 内 proto 字段读取）
+    // msg.payload    — protobuf 二进制（整段即裸 proto，无前缀）
+    // msg.timestamp_ns — 恒为 0；时间戳从 payload 内 proto 字段（header.stamp）读取
     auto imu = parse_imu(msg.payload);
 });
 
@@ -788,7 +786,7 @@ imu.mutable_header()->mutable_stamp()->set_nanosec(0);
 imu.mutable_angular_velocity()->set_z(0.003f);
 imu.mutable_linear_acceleration()->set_z(9.81f);
 
-// 发布（自动序列化 + 1B schema 前缀 + ZMQ 多帧 [topic, payload]）
+// 发布（自动序列化 + ZMQ 多帧 [topic, 裸 payload]，无前缀）
 pub.publish_proto("/sensor_msgs/Imu", imu);
 
 // 或裸发布（已有 proto bytes）
@@ -804,8 +802,8 @@ pub.stop();
 | API | 说明 |
 |---|---|
 | `MessagePublisher(endpoint, hwm)` | ZMQ PUB 绑定，默认 `tcp://*:5555`，HWM 10000 |
-| `publish(topic, payload, size, schema_ver)` | 裸发布（`payload` 不含 1B 前缀） |
-| `publish_proto<T>(topic, msg)` | 便捷：自动 `pack_proto(msg)` + 1B 前缀 |
+| `publish(topic, payload, size, schema_ver)` | 裸发布：`payload` 直接上线（`schema_version` 已不产生任何线上字节） |
+| `publish_proto<T>(topic, msg)` | 便捷：`msg.SerializeAsString()` 后裸发布（勿先 `pack_proto` —— 它仍会加 9B 帧头） |
 | `stop()` | 关闭 socket + context |
 
 **Proto 解析工具**（`proto_utils.hpp`）：
@@ -813,10 +811,10 @@ pub.stop();
 | API | 说明 |
 |---|---|
 | `parse_proto<T>(data, size, out)` | 从 payload bytes 解析 proto |
-| `parse_zmq_frames(frames, out)` | 从 ZMQ 多帧提取 topic + schema_ver + payload |
-| `parse_packed_frame(data, size, out)` | 从 `[8B_ts + payload]` 提取时间戳 + payload |
-| `pack_proto<T>(msg)` | 序列化 proto 为 `[1B_schema + payload]` |
-| `pack_packed_frame<T>(msg, ts_ns)` | 打包为 `[8B_ts + payload]`（eCAL/WS 格式） |
+| `parse_zmq_frames(frames, out)` | 从 ZMQ 多帧提取 topic + schema_ver + payload（帧头时代兼容；现役路径 frame[1] 即裸 proto，勿用它砍头） |
+| `parse_packed_frame(data, size, out)` | 从 `[8B_ts + 1B_ver + payload]` 提取时间戳 + payload（**仅 WS raw**） |
+| `pack_proto<T>(msg)` | 序列化 proto 为 `[8B_ts + 1B_ver + payload]`（**仅 WS**；eCAL/ZMQ 调它会把帧头塞进载荷） |
+| `pack_packed_frame<T>(msg, ts_ns)` | 打包为带帧头单帧（**仅 WS**） |
 
 ### 8.5 C++ eCAL 后端（v1.4 新增）
 
@@ -827,7 +825,7 @@ pub.stop();
 ```
 eCAL topic 名: "/imu" → "proto:imu"（去掉前导 '/'）
 eCAL 类型名:   "proto"
-payload:       [8B big-endian timestamp_ns] + [protobuf payload]
+payload:       裸 protobuf payload（无 8B 时间戳前缀；时间戳在 header.stamp）
 ```
 
 **发布端**（`ecal_publisher.hpp`）：
@@ -839,7 +837,7 @@ datatools::EcalPublisher pub("datatools_pub");
 pub.advertise("/sensor_msgs/Imu");
 // eCAL 无连接语义：等订阅端注册完成再发，否则丢首批帧
 while (pub.subscriber_count("/sensor_msgs/Imu") == 0) { /* wait */ }
-pub.publish_proto("/sensor_msgs/Imu", imu, ts_ns);  // 自动附加 8B 大端时间戳
+pub.publish_proto("/sensor_msgs/Imu", imu, ts_ns);  // ts_ns 不上线（时间在 header.stamp）
 ```
 
 **消费端**（`ecal_consumer.hpp`）：
@@ -852,7 +850,7 @@ sub.subscribe({"/sensor_msgs/Imu"});
 sub.on_message([](const datatools::TopicMessage& msg) {
     sensor_msgs::msg::pb::Imu imu;
     datatools::parse_proto(msg.payload.data(), msg.payload.size(), imu);
-    // msg.timestamp_ns 已从 8B 大端前缀还原
+    // msg.timestamp_ns 恒为 0（载荷级格式无前缀；时间在 header.stamp）
 });
 sub.start();   // 非阻塞（eCAL 接收线程驱动回调）
 sub.run();     // 阻塞，直到 stop()
@@ -1162,8 +1160,8 @@ datatools 作为 slam_common `slam_runner` 的数据源子进程，有两个锁�
 ### P0 — 高优先级
 
 **1. C++ eCAL 消费端** ✅ 已完成（v1.4）
-- `datatools_cpp/src/ecal_consumer.cpp`：`EcalConsumer`（eCAL 订阅 + 8B 前缀剥离 + 回调分发）
-- `datatools_cpp/src/ecal_publisher.cpp`：`EcalPublisher`（eCAL 发布 + 8B 大端时间戳前缀）
+- `datatools_cpp/src/ecal_consumer.cpp`：`EcalConsumer`（eCAL 订阅 + 裸 proto 回调分发，2026-10-14 起无前缀）
+- `datatools_cpp/src/ecal_publisher.cpp`：`EcalPublisher`（eCAL 发布，裸 proto 载荷，无时间戳前缀）
 - `datatools_cpp/src/ecal_runtime.cpp`：进程级引用计数生命周期
 - `datatools_cpp/tests/test_ecal_roundtrip.sh`：跨进程往返测试（小载荷 100/100 + 大载荷 20/20 + 多 topic 200/200 + 订阅端离线/被 kill）
 - 遗留：~~C++ ↔ Python 跨语言 eCAL 互验~~ ✅ 已完成（v1.10，`test_xlang_interop.sh` 场景 5/6）
@@ -1385,9 +1383,9 @@ from datatools.proto.ros2_std.sensor_msgs.msg import Imu_pb2
 from datatools.proto.ros2_std.sensor_msgs.msg import PointCloud2_pb2, LaserScan_pb2
 from datatools.proto.ros2_std.nav_msgs.msg import Odometry_pb2, Path_pb2
 
-# 反序列化收到的 ZMQ payload（去掉 1B schema_version 前缀）
+# 反序列化收到的 ZMQ payload（载荷级裸 proto，无前缀）
 imu = Imu_pb2.Imu()
-imu.ParseFromString(payload[1:])   # payload[0] = 0x01
+imu.ParseFromString(payload)       # 时间戳在 header.stamp 里
 ts_ns = imu.header.stamp.sec * 1_000_000_000 + imu.header.stamp.nanosec
 
 # WS 订阅端（标准 Foxglove v1 模式）

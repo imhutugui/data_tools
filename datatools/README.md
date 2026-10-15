@@ -120,22 +120,24 @@ consumer.start();
 
 ## 线上消息格式
 
-三个后端统一走 **R3 帧格式** `[8B 大端 timestamp_ns][1B schema_ver][protobuf payload]`
-（打包见 `datatools/backend/frame_format.py::pack_frame()`，与 C++ 侧 `TS_PREFIX_SIZE` 对齐）。
-发布端把时间戳写入 8B 前缀，消费端不用解析 protobuf 就能拿到它做传感器同步。
+eCAL / ZMQ 走**载荷级裸 proto**（2026-10-14 起）：线上只有 proto 序列化字节，
+没有帧头、没有 EOF 控制帧；时间戳取消息自己的 `header.stamp`，流结束由消费端
+空闲超时判定（理由见 `datatools/backend/frame_format.py` 模块 docstring）。
+原 R3 帧头 `[8B 大端 timestamp_ns][1B schema_ver]` **只剩 WS raw 通道在用**
+（打包见 `frame_format.py::pack_frame()`，其 docstring 已标注“仅 WS”）。
 
 ### ZMQ（默认）
-多帧消息，`send_multipart([topic, frame])`：
-- Frame 0：topic 名称（UTF-8）
-- Frame 1：R3 帧 `[8B BE ts][1B ver][protobuf payload]`
+多帧消息，`send_multipart([topic, payload])`：
+- Frame 0：topic 名称（UTF-8）—— 寻址，不是信封
+- Frame 1：**裸 protobuf payload**
 
-C++ 消费端的 `TopicMessage.timestamp_ns` 即取自这 8B 前缀（`payload` 已剥掉前缀）。
+C++ 消费端的 `TopicMessage.payload` 即整段 proto；`timestamp_ns` 恒为 0。
 
 ### eCAL
-单帧消息：R3 帧 `[8B BE ts][1B ver][protobuf payload]`
+单帧消息：**裸 protobuf payload**（topic 名 `proto:{topic}`）。
 
 ### WebSocket
-- **raw 协议**：binary frame，R3 帧（同上）
+- **raw 协议**：binary frame，仍带 R3 帧头 `[8B BE ts][1B ver][payload]`（仅此通道）
 - **Foxglove v1 协议**：走 Foxglove 原生字段（`send_message(fid, timestamp_ns, payload)`），
   时间戳由协议字段承载，不是自定义前缀
 

@@ -392,7 +392,8 @@ class WsBackend(Backend):
 
     async def _broadcast_message(self, ch_id: ChannelId, ts_ns: int, payload: bytes) -> None:
         """向所有已连接客户端广播二进制消息。"""
-        # R3 统一帧格式: [8B BE ts_ns] + [1B schema_ver] + [payload]
+        # WS 帧格式（R3 遗留，**仅 WS raw**；eCAL/ZMQ 已是载荷级裸 proto）:
+        # [8B BE ts_ns] + [1B schema_ver] + [payload]
         binary_payload = ff.pack_frame(payload, ts_ns)
         frame = json.dumps({
             "op": "binary",

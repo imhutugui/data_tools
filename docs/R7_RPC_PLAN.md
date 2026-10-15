@@ -20,7 +20,8 @@
 | **eCAL 6.1 client 注册暖机 ~1-2s（双平台一致）** | client 构造后其自身注册需约一个 registration_refresh 周期才传播到 server，期间调用必然超时；`is_connected()`/`IsConnected()` 在 t≈1.0s 翻转 true，此后调用 100% 成功。两侧包装层已内置等待（Python `wait_for_service()`；C++ 构造尾部轮询 2s） |
 | Windows 下 eCAL 监控 API 全部失效 | Python `get_monitoring` RuntimeError、C++ `eCAL::Monitoring::GetMonitoring` 失败、`ecal_mon_cli.exe -l` 挂死。跨进程排障改用 `netstat -ano | grep <PID>` 看 server 的 `LISTENING 0.0.0.0:<动态端口>` |
 
-> ⚠️ R3 已统一帧格式 `[8B BE ts][1B ver][payload]`——**service 请求/响应不复用该格式**。
+> ⚠️ 数据帧曾统一为 `[8B BE ts][1B ver][payload]`（R3；2026-10-14 起 eCAL/ZMQ 已改载荷级
+> 裸 proto，帧头仅 WS 保留）——**service 请求/响应从不复用该格式**。
 > RPC 是独立语义（无 topic、无时间戳归并需求），request/response 直接裸 proto 序列化。
 > 服务名/方法名走 eCAL 的 `service_name + method_name` 二级命名，不占 topic 命名空间（契约 §5 的 topic 命名约定不受影响）。
 

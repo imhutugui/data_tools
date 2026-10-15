@@ -40,9 +40,9 @@ void MessagePublisher::publish(const std::string& topic,
     if (!_impl->running) {
         throw std::runtime_error("Publisher not running");
     }
-    // R3: frame[1] = [8B BE ts=0][1B schema_ver][payload]。
-    // C++ 发布端无时钟入参（时间戳在 proto header 里），填 0 表示"未提供"；
-    // 需要 ts 时请改用 publish(topic, payload, size, ts, ver) 重载。
+    // 载荷级格式（2026-10-14）：frame[1] 即裸 payload，无帧头 ——
+    // 本重载仅签名兼容，timestamp_ns/schema_version 由委托的重载丢弃
+    // （时间戳在 proto 的 header.stamp 里，不上线）。
     publish(topic, payload, payload_size, /*timestamp_ns=*/0, schema_version);
 }
 

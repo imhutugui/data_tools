@@ -3,8 +3,9 @@
 // 内部依赖 ZMQ C++ API（zmq.h）。
 
 #include "datatools_cpp/message_consumer.hpp"
-// R3 帧格式常量（FRAME_HEADER_SIZE / TS_PREFIX_SIZE / SCHEMA_VERSION_* / EOF_TOPIC）。
-// MSVC 下此前靠其它头文件的传递包含侥幸可见，GCC 严格按 include 列表——补上。
+// 线格式常量（FRAME_HEADER_SIZE / TS_PREFIX_SIZE / SCHEMA_VERSION_* / EOF_TOPIC）——
+// 载荷级格式（2026-10-14）后本文件不再解析帧头，这些常量只剩 WS 路径在用；
+// 此处保留包含以维持 include 完整性（MSVC 此前靠传递包含侥幸可见，GCC 严格按列表）。
 #include "datatools_cpp/proto_utils.hpp"
 // R5 背压消费端 ack（与 Python subscriber/ack_client.py 同协议）
 #include "datatools_cpp/ack_client.hpp"

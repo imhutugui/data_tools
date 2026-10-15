@@ -3,9 +3,9 @@
 // 定义消费端回调使用的 TopicMessage / MessageCallback，
 // 供 ZMQ（message_consumer.hpp）与 eCAL（ecal_consumer.hpp）共用。
 //
-// 线上格式约定（各后端）：
-//   - ZMQ: 多帧 [topic_utf8, 1B_schema + protobuf_payload]
-//   - eCAL: 单帧 [8B_big_endian_timestamp_ns + protobuf_payload]
+// 线上格式约定（各后端，载荷级裸 proto，2026-10-14 起）：
+//   - ZMQ: 多帧 [topic_utf8, 裸 protobuf_payload]（帧头仅 WS 保留）
+//   - eCAL: 单帧 [裸 protobuf_payload]
 
 #ifndef DATATOOLS_CPP_MESSAGE_TYPES_HPP
 #define DATATOOLS_CPP_MESSAGE_TYPES_HPP
@@ -20,7 +20,7 @@ namespace datatools {
 /// 每条消息收到的回调参数（payload 已去掉后端私有前缀）。
 struct TopicMessage {
     std::string topic;             // topic 名称，如 "/sensor_msgs/Imu"
-    std::vector<uint8_t> payload;  // protobuf 二进制（不含 1B schema / 8B ts 前缀）
+    std::vector<uint8_t> payload;  // protobuf 二进制（整段即载荷，无任何前缀）
     int64_t timestamp_ns;          // 消息时间戳（纳秒，0 表示后端未提供）
 };
 

@@ -101,7 +101,7 @@ struct PackedMessage {
 /// 从 wire bytes 解析 protobuf 消息。
 ///
 /// @tparam T  继承自 google::protobuf::Message 的类型（如 sensor_msgs::Imu）
-/// @param data   指向 payload bytes（不含 1B schema 前缀）
+/// @param data   指向裸 payload bytes（无任何前缀）
 /// @param size   bytes 长度
 /// @param out    输出消息对象
 /// @return 成功 true；失败（data==nullptr / 格式错误）false
