@@ -629,8 +629,32 @@ def test_registry_warns_once_per_topic(caplog):
     逐条打 WARN 的后果：一个 10Hz 的坏 topic 跑 10 分钟 = 6000 行日志，
     真正需要看的那条会被完全埋掉。
     """
+    import contextlib
     import logging
     from datatools.source.base import RawMessage
+
+    @contextlib.contextmanager
+    def root_capturable():
+        """临时把 registry logger 的 propagate 打开，让 caplog 收得到记录。
+
+        caplog 的 LogCaptureHandler 挂在 root logger 上，记录必须传播到 root
+        才会进 caplog.records。但本机装了 ROS2 Humble 时，pytest 会按 entry
+        point 自动加载 launch_testing 插件 → import launch.logging →
+        logging.setLoggerClass(LaunchLogger)，而 LaunchLogger.__init__ 对每个
+        **新建**的 logger 强制 propagate=False。datatools.transform.registry
+        的模块级 _logger 恰好创建于 pytest 启动（插件已加载）之后，于是永远
+        到不了 root：caplog 收到 0 条，而去重告警本身其实正常工作（消息仍从
+        LaunchLogger 自己的 handler 打到 stderr —— 见失败时的 Captured stderr
+        里只有一行）。没装 ROS2 的机器（CI）上它是普通 Logger、propagate 本来就
+        为 True，这个开关是 no-op；退出时必还原，不影响同会话其它用例。
+        """
+        lg = logging.getLogger("datatools.transform.registry")
+        saved = lg.propagate
+        lg.propagate = True
+        try:
+            yield
+        finally:
+            lg.propagate = saved
 
     bad = RawMessage(
         topic="/nope", schema_name="no_such_pkg/msg/Nope",
@@ -640,7 +664,7 @@ def test_registry_warns_once_per_topic(caplog):
     reg = ConverterRegistry()
     reg.register_standard_types()
 
-    with caplog.at_level(logging.WARNING, logger="datatools.transform.registry"):
+    with root_capturable(), caplog.at_level(logging.WARNING, logger="datatools.transform.registry"):
         for _ in range(20):
             assert reg.convert(bad) is None
 
@@ -654,7 +678,7 @@ def test_registry_warns_once_per_topic(caplog):
         timestamp_ns=1, log_time_ns=1, data=b"\x00" * 8,
         message_encoding="cdr", schema_definition=b"",
     )
-    with caplog.at_level(logging.WARNING, logger="datatools.transform.registry"):
+    with root_capturable(), caplog.at_level(logging.WARNING, logger="datatools.transform.registry"):
         assert reg.convert(other) is None
     warns2 = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warns2) == 1, "换 topic 后应重新告警"
@@ -662,7 +686,7 @@ def test_registry_warns_once_per_topic(caplog):
     # clear_warned() 之后应该恢复告警能力（换数据源重新打开的场景）
     caplog.clear()
     reg.clear_warned()
-    with caplog.at_level(logging.WARNING, logger="datatools.transform.registry"):
+    with root_capturable(), caplog.at_level(logging.WARNING, logger="datatools.transform.registry"):
         assert reg.convert(bad) is None
     warns3 = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warns3) == 1, "clear_warned() 后应恢复告警"
