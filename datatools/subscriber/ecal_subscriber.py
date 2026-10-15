@@ -28,13 +28,16 @@ eCAL Python 通用（非 String）订阅 API 形如：
 from __future__ import annotations
 
 from datatools.lpp_log import get_logger
-import sys
 import threading
 from typing import Callable, Dict, List, Optional
 
 from datatools.subscriber.base import SubBackend, SubConfig, SubscriptionHandle
 from datatools.subscriber.ack_client import AckClient, make_ack_client
 from datatools.backend import frame_format as ff
+# eCAL initialize 的 v5/v6 签名分派只有一份实现（发布端同一个），订阅端不要
+# 另抄 —— 2026-10-16 实测: 装的是 eCAL 6.1.0 绑定时，旧写法
+# `initialize(sys.argv, process_name)` 直接 TypeError，桥根本起不来。
+from datatools.backend.ecal_backend import _initialize_ecal, _ecal_major_version
 from datatools.platform_compat import describe_platform, require_platform
 
 _logger = get_logger(__name__)
@@ -108,11 +111,15 @@ class EcalSubBackend(SubBackend):
                 "(注意 eCAL 仅限 Linux/Windows，macOS 不支持共享内存 IPC)"
             )
         self._ecal = ecal
-        ecal.initialize(sys.argv, self._config.ecal_process_name)
-        try:
-            ecal.mon_initialize()
-        except Exception:
-            pass
+        # v5 签名 (argv, unit_name) / v6 签名 (unit_name[, components]) 由
+        # _initialize_ecal 按探测到的版本分派 + TypeError 兜底（与发布端同一份）。
+        _initialize_ecal(ecal, self._config.ecal_process_name)
+        # eCAL 6 起 mon_initialize/mon_finalize 已废弃为 no-op；旧版没有会抛。
+        if hasattr(ecal, "mon_initialize"):
+            try:
+                ecal.mon_initialize()
+            except Exception:
+                pass
         # R5：eCAL 链路的 ack 通道在数据通道（eCAL）之外，走独立 ZMQ DEALER。
         # 发布端地址 = ecal_ack_bind_addr（默认 tcp://*:5556），见
         # backend/backpressure.py::DEFAULT_ACK_ADDR 与 ecal_backend._start_backpressure。
@@ -124,8 +131,9 @@ class EcalSubBackend(SubBackend):
         self._started = True
         self._running = True
         _logger.info(
-            "[ecal-sub] eCAL sub started (process=%s, %s)",
+            "[ecal-sub] eCAL sub started (process=%s, eCAL v%d, %s)",
             self._config.ecal_process_name,
+            _ecal_major_version(self._ecal),
             describe_platform(),
         )
 
@@ -142,7 +150,8 @@ class EcalSubBackend(SubBackend):
         self._subs.clear()
         if self._ecal is not None:
             try:
-                self._ecal.mon_finalize()
+                if hasattr(self._ecal, "mon_finalize"):
+                    self._ecal.mon_finalize()
                 self._ecal.finalize()
             except Exception:
                 pass
