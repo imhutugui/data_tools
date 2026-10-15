@@ -185,6 +185,10 @@ bool is_message_type(std::string_view type) {
     return !scalar_set(t) && !time_type_set(t);
 }
 
+bool is_time_type(std::string_view type) {
+    return time_type_set(std::string(type));
+}
+
 std::string normalize_ref(std::string_view base, std::string_view cur_pkg) {
     std::string b(base);
     if (scalar_set(b) || time_type_set(b)) return b;
@@ -245,6 +249,30 @@ std::string proto_full_name(std::string_view canonical_type) {
     std::string type = s.substr(s2 + 1);
     if (pkg.empty() || kind.empty() || type.empty()) return "";
     return pkg + "." + kind + ".pb." + type;
+}
+
+std::string canonical_type(std::string_view proto_full_name_str) {
+    std::string s(proto_full_name_str);
+    // <pkg...>.<kind>.pb.<Type> → <pkg>/<kind>/<Type>（kind 必须是 msg）
+    size_t p = s.rfind(".pb.");
+    if (p == std::string::npos) return "";
+    std::string pkg = s.substr(0, p);
+    std::string type = s.substr(p + 4);
+    if (pkg.empty() || type.empty()) return "";
+    for (char& c : pkg) {
+        if (c == '.') c = '/';
+    }
+    if (pkg.size() < 4 || pkg.compare(pkg.size() - 4, 4, "/msg") != 0) return "";
+    return pkg + "/" + type;
+}
+
+std::pair<int, int> scalar_layout(std::string_view t) {
+    if (t == "bool" || t == "byte" || t == "char" ||
+        t == "int8" || t == "uint8")  return {1, 1};
+    if (t == "int16" || t == "uint16") return {2, 2};
+    if (t == "int32" || t == "uint32" || t == "float32") return {4, 4};
+    if (t == "int64" || t == "uint64" || t == "float64") return {8, 8};
+    return {1, 1};  // 未知 → 保守 1 字节
 }
 
 // ------------------------------------------------------------------
@@ -355,9 +383,14 @@ MsgFileIndex& MsgFileIndex::instance() {
             // 从 cwd 向上找 proto/interfaces/msg_from_ros2
             std::error_code ec;
             fs::path p = fs::current_path(ec);
+            // 每层用**独立**的 error_code：is_directory() 对"候选不存在"会把 ec
+            // 置成 ENOENT，若与循环条件共用同一个 ec，第一次落空就 break，
+            // 从子目录（如 datatools_cpp/）运行时永远走不到仓库根 —— 实测
+            // test_generic / test_proto_to_cdr 的类型解析全挂就是这个原因。
             while (!ec && !p.empty()) {
                 fs::path cand = p / "proto" / "interfaces" / "msg_from_ros2";
-                if (fs::is_directory(cand, ec)) {
+                std::error_code dec;
+                if (fs::is_directory(cand, dec)) {
                     root = cand.string();
                     break;
                 }

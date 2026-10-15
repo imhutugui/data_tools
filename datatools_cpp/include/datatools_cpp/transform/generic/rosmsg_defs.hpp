@@ -54,6 +54,9 @@ DATATOOLS_CPP_API bool is_scalar_type(std::string_view type);
 /// 是否消息类型（非标量、非 time/duration、非常量），对齐 Python is_message。
 DATATOOLS_CPP_API bool is_message_type(std::string_view type);
 
+/// 是否 ROS1 的 time/duration 原语（ROS2 用 builtin_interfaces/msg/Time，不是原语）。
+DATATOOLS_CPP_API bool is_time_type(std::string_view type);
+
 /// 一条消息的完整字段描述。
 struct MessageType {
     std::string full_name;   // "sensor_msgs/msg/Imu"
@@ -87,6 +90,15 @@ DATATOOLS_CPP_API std::string normalize_schema_name(std::string_view schema_name
 ///   sensor_msgs/msg/Imu → sensor_msgs.msg.pb.Imu（package + .pb + message）。
 /// 非法（非三段式）返回空串。
 DATATOOLS_CPP_API std::string proto_full_name(std::string_view canonical_type);
+
+/// proto full name → ROS2 规范类型名（proto_full_name() 的逆运算）：
+///   "sensor_msgs.msg.pb.Imu" → "sensor_msgs/msg/Imu"。
+/// 非法（无 .pb. 段 / 末段不是 msg / 类型名为空）返回空串。
+DATATOOLS_CPP_API std::string canonical_type(std::string_view proto_full_name_str);
+
+/// 标量基类型 → (对齐, 尺寸)（ROS2 / ROS1 同口径）。
+/// CDR 编解码两端共用这张表 —— 两处各写一份迟早漂移。
+DATATOOLS_CPP_API std::pair<int, int> scalar_layout(std::string_view type);
 
 /// 解析单条 .msg 文本 → MessageType（full_name 传入）。常量与字段分离存放。
 /// 要带两个陷阱：默认值第三列、`=` 不一定是常量。

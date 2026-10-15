@@ -9,17 +9,9 @@ namespace transform {
 
 namespace {
 
-// 标量基类型 → (对齐, 尺寸)，按 ROS2 / ROS1 布局。
-// ROS2 IDL: byte == octet == uint8；char == uint8（与 Python _PRIMITIVE_SIZES 同口径）。
-struct ScalarLayout { int align; int size; };
-ScalarLayout scalar_layout(std::string_view t) {
-    if (t == "bool" || t == "byte" || t == "char" ||
-        t == "int8" || t == "uint8")  return {1, 1};
-    if (t == "int16" || t == "uint16") return {2, 2};
-    if (t == "int32" || t == "uint32" || t == "float32") return {4, 4};
-    if (t == "int64" || t == "uint64" || t == "float64") return {8, 8};
-    return {1, 1};  // 未知 → 保守 1 字节
-}
+// 标量基类型 → (对齐, 尺寸)：rosmsg::scalar_layout，编解码两端共用一张表。
+int align_of(std::string_view base) { return rosmsg::scalar_layout(base).first; }
+int size_of(std::string_view base) { return rosmsg::scalar_layout(base).second; }
 
 bool is_time_type(std::string_view t) {
     return t == "time" || t == "duration";
@@ -74,9 +66,9 @@ private:
 
     // 读一个标量基类型到 number（调用前需已对齐）。
     void read_scalar(std::string_view base, double& out) {
-        auto L = scalar_layout(base);
-        if (!need(static_cast<size_t>(L.size))) return;
-        switch (L.size) {
+        int sz = size_of(base);
+        if (!need(static_cast<size_t>(sz))) return;
+        switch (sz) {
             case 1: out = (base == "int8") ? static_cast<double>(rd_i8())
                                            : static_cast<double>(rd_u8()); break;
             case 2: out = (base == "int16") ? static_cast<double>(rd_i16())
@@ -94,23 +86,11 @@ private:
         }
     }
 
-    // 结构对齐：取成员最大对齐（time/duration 视作 4；标量取其对齐；string 取 4）。
-    int struct_align(const rosmsg::MessageType& mt, const std::string& pkg) {
-        int a = 1;
-        for (const auto& f : mt.fields) {
-            if (f.is_constant) continue;
-            if (is_time_type(f.base)) { if (a < 4) a = 4; continue; }
-            if (f.base == "string") { if (a < 4) a = 4; continue; }
-            if (rosmsg::is_scalar_type(f.base)) {
-                int sa = scalar_layout(f.base).align;
-                if (a < sa) a = sa;
-            } else {
-                const rosmsg::MessageType* sub = lookup(f.base, pkg);
-                if (sub) { int sa = struct_align(*sub, pkg); if (a < sa) a = sa; }
-            }
-        }
-        return a;
-    }
+    // ⚠️ 不做“结构级对齐”：CDR（Fast-CDR / mcap_ros2 / rosbags 三处实测一致）里
+    // 嵌套消息是**透明**的 —— 每个标量/字符串按自身对齐，相对**流起点**计算 padding，
+    // 嵌套入口不额外对齐到“成员最大对齐”。曾经在这里 align_to(struct_align(...))
+    // 会把 NavSatStatus 这类“首成员 1 字节、次成员 2 字节”的结构在奇数偏移处
+    // 多垫 1 字节，读出的字段全部错位（rosbags 参考夹具见 test_proto_to_cdr.cpp）。
 
     const rosmsg::MessageType* lookup(std::string_view base,
                                       const std::string& pkg) {
@@ -165,17 +145,15 @@ private:
             return;
         }
         if (rosmsg::is_scalar_type(f.base)) {
-            int al = scalar_layout(f.base).align;
-            align_to(al);
+            align_to(align_of(f.base));
             double v = 0;
             read_scalar(f.base, v);
             push(path, v);
             return;
         }
-        // 嵌套消息（含 builtin_interfaces/Time 等）
+        // 嵌套消息（含 builtin_interfaces/Time 等）——透明递归，入口不对齐
         const rosmsg::MessageType* sub = lookup(f.base, cur_pkg);
         if (!sub) { ok_ = false; return; }
-        align_to(struct_align(*sub, cur_pkg));
         decode_message(*sub, path);
     }
 
