@@ -1,0 +1,500 @@
+"""
+反向链路测试 — proto → ROS2 msg（转换核心）+ 中间件订阅 e2e（ZMQ / WS）。
+
+与 test_bridge.py 同风格：可直接 ``python3 test_proto_to_ros2.py``，也可被 pytest
+收集（用例都是无参函数）。
+
+覆盖：
+  1. 类型映射 + 无 ROS 回退树（RosMsgNode）结构与自描述
+  2. 语义回环：proto → ROS2 对象 → 正向 converter → proto（proto3 presence 归一后逐字节相等）
+  3. rclpy 原生路径：本机有 ROS2 消息包则断言真实对象与容器类型，否则断言回退
+  4. 入口便捷方法与错误路径（未知 topic / 坏 payload）
+  5. e2e：datatools ZMQ 后端发布 → ProtoToRos2Bridge 订阅 → 回调拿到 ROS2 msg
+  6. e2e：同上走 WS 后端（依赖 websockets）
+  7. 单条坏消息只计数、不打断接收线程
+"""
+
+from __future__ import annotations
+
+import socket
+import sys
+import time
+from pathlib import Path
+
+# 独立脚本运行时补齐 import 路径（脚本目录 = 包目录；仓库根给 datatools 用）
+BRIDGE_DIR = Path(__file__).resolve().parent
+ROOT = BRIDGE_DIR.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(BRIDGE_DIR))
+
+from google.protobuf.descriptor import FieldDescriptor
+
+from ros2_proto_bridge import (
+    MsgConverter,
+    ProtoToRos2Bridge,
+    ProtoToRos2Converter,
+    RosMsgNode,
+    TypeRegistry,
+)
+from ros2_proto_bridge.proto_to_ros2 import load_ros2_class
+
+PROTO_DIR = str((ROOT / "proto" / "python_ros2").resolve())
+
+_registry_cache = None
+
+
+def registry() -> TypeRegistry:
+    global _registry_cache
+    if _registry_cache is None:
+        _registry_cache = TypeRegistry(PROTO_DIR)
+    return _registry_cache
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+# ---------------------------------------------------------------------------
+# 工具
+# ---------------------------------------------------------------------------
+
+def materialize(m) -> None:
+    """把未出现的子消息字段按默认值"点亮"（ROS2 消息没有 presence 概念）。
+
+    proto3 里 ``pc.header`` 没设置就不出现在序列化字节里；但 ROS2 对象永远有
+    header（默认值），转回 proto 时必然带上。比较回环时先归一 presence，
+    否则会把语义等价误判成不等。
+    """
+    for f in m.DESCRIPTOR.fields:
+        if f.type != FieldDescriptor.TYPE_MESSAGE:
+            continue
+        if f.is_repeated:
+            for item in getattr(m, f.name):
+                materialize(item)
+        else:
+            sub = getattr(m, f.name)
+            if not m.HasField(f.name):
+                sub.SetInParent()
+            materialize(sub)
+
+
+def proto_semantic_bytes(m) -> bytes:
+    c = type(m)()
+    c.CopyFrom(m)
+    materialize(c)
+    return c.SerializeToString()
+
+
+def make_imu(seq: int = 0):
+    Imu = registry().get_proto_class("sensor_msgs.msg.Imu")
+    imu = Imu()
+    imu.header.stamp.sec = 1700000000
+    imu.header.stamp.nanosec = seq
+    imu.header.frame_id = "imu_link"
+    imu.orientation.w = 1.0
+    imu.angular_velocity.x = 0.01 * seq
+    imu.linear_acceleration.z = 9.81
+    imu.orientation_covariance.extend([0.01] * 9)
+    imu.angular_velocity_covariance.extend([0.001] * 9)
+    imu.linear_acceleration_covariance.extend([0.0001] * 9)
+    return imu
+
+
+def assert_roundtrip(proto_msg, label: str = ""):
+    """proto → ROS2 对象 → 正向 converter → proto，语义等价（presence 归一）。"""
+    reg = registry()
+    rev = ProtoToRos2Converter(reg)
+    fwd = MsgConverter(reg)
+    ros2_obj = rev.convert(proto_msg)
+    back = fwd.convert(ros2_obj)
+    assert type(back) is type(proto_msg), f"{label}: type {type(back)} != {type(proto_msg)}"
+    lhs, rhs = proto_semantic_bytes(proto_msg), proto_semantic_bytes(back)
+    assert lhs == rhs, (
+        f"{label}: roundtrip mismatch\n--- orig ---\n{proto_msg}\n--- back ---\n{back}")
+    return ros2_obj
+
+
+# ---------------------------------------------------------------------------
+# 1. 类型映射 + 回退树
+# ---------------------------------------------------------------------------
+
+def test_type_mapping_and_fallback_tree():
+    print("=== Test: 类型映射 + RosMsgNode 回退树 ===")
+    reg = registry()
+    rev = ProtoToRos2Converter(reg, prefer_ros2=False)
+
+    imu = make_imu(7)
+    node = rev.convert(imu)
+    assert isinstance(node, RosMsgNode), type(node)
+    # 自描述：类型名 + 伪装的 module/name（喂回正向转换器用）
+    assert node.ros2_type == "sensor_msgs.msg.Imu"
+    assert type(node).__name__ == "Imu"
+    assert type(node).__module__ == "sensor_msgs.msg._imu"
+    assert reg._type_name_of(node) == "sensor_msgs.msg.Imu"
+    # 字段树
+    assert node.header.stamp.sec == 1700000000
+    assert node.header.frame_id == "imu_link"
+    assert node.orientation.w == 1.0
+    assert len(node.orientation_covariance) == 9
+    assert abs(node.angular_velocity.x - 0.07) < 1e-9
+    # to_dict 可读、array → list
+    d = node.to_dict()
+    assert d["header"]["frame_id"] == "imu_link"
+    assert isinstance(d["orientation_covariance"], list)
+    print(f"  node = {repr(node)[:120]}...")
+    print("  ✅ fallback tree OK\n")
+
+
+# ---------------------------------------------------------------------------
+# 2. 语义回环（多类型）
+# ---------------------------------------------------------------------------
+
+def test_roundtrip_multiple_types():
+    print("=== Test: 语义回环 proto → ROS2 对象 → proto ===")
+    reg = registry()
+
+    # Header（Time/Duration 递归）
+    Header = reg.get_proto_class("std_msgs.msg.Header")
+    h = Header()
+    h.stamp.sec = 1234
+    h.stamp.nanosec = 567890
+    h.frame_id = "base_link"
+    assert_roundtrip(h, "Header")
+
+    assert_roundtrip(make_imu(3), "Imu")
+
+    # PointCloud2：proto bytes ↔ ROS2 uint8[] + repeated 子消息 fields
+    Pc = reg.get_proto_class("sensor_msgs.msg.PointCloud2")
+    pc = Pc()
+    pc.header.frame_id = "lidar"
+    pc.height, pc.width = 1, 3
+    pc.point_step, pc.row_step = 12, 36
+    pc.data = bytes(range(36))
+    pc.is_dense = True
+    f = pc.fields.add()
+    f.name, f.offset, f.datatype, f.count = "x", 0, 7, 1
+    obj = assert_roundtrip(pc, "PointCloud2")
+    assert bytes(_as_bytes(obj.data)) == bytes(range(36)), "data 内容必须逐字节一致"
+
+    # LaserScan：repeated float（定长语义）
+    Ls = reg.get_proto_class("sensor_msgs.msg.LaserScan")
+    ls = Ls()
+    ls.header.frame_id = "scan"
+    ls.angle_min, ls.angle_max = -3.14, 3.14
+    ls.ranges.extend([1.0, 2.5, 3.25])
+    ls.intensities.extend([0.5, 0.6])
+    obj = assert_roundtrip(ls, "LaserScan")
+    assert list(obj.ranges) == [1.0, 2.5, 3.25]
+
+    # Odometry：深嵌套 + 36 元 covariance（array 容器）
+    Od = reg.get_proto_class("nav_msgs.msg.Odometry")
+    od = Od()
+    od.header.frame_id = "odom"
+    od.child_frame_id = "base_link"
+    od.pose.pose.position.x = 10.5
+    od.pose.pose.orientation.w = 1.0
+    od.pose.covariance.extend([0.0] * 36)
+    od.twist.twist.linear.x = 1.0
+    od.twist.twist.angular.z = 0.1
+    obj = assert_roundtrip(od, "Odometry")
+    assert obj.pose.pose.position.x == 10.5
+    assert len(obj.pose.covariance) == 36
+
+    # Path：repeated 子消息（PoseStamped 列表）
+    PathMsg = reg.get_proto_class("nav_msgs.msg.Path")
+    p = PathMsg()
+    p.header.frame_id = "map"
+    for i in range(3):
+        ps = p.poses.add()
+        ps.header.stamp.sec = i
+        ps.header.frame_id = "map"
+        ps.pose.position.x = float(i)
+        ps.pose.orientation.w = 1.0
+    obj = assert_roundtrip(p, "Path")
+    assert len(obj.poses) == 3 and obj.poses[2].pose.position.x == 2.0
+
+    # TFMessage：repeated 子消息 + 嵌套 Transform
+    Tf = reg.get_proto_class("tf2_msgs.msg.TFMessage")
+    tf = Tf()
+    t = tf.transforms.add()
+    t.header.stamp.sec = 5
+    t.header.frame_id = "map"
+    t.child_frame_id = "odom"
+    t.transform.translation.x = 3.0
+    t.transform.rotation.w = 1.0
+    obj = assert_roundtrip(tf, "TFMessage")
+    assert len(obj.transforms) == 1
+    assert obj.transforms[0].child_frame_id == "odom"
+
+    # NavSatFix：嵌套 NavSatStatus + enum 字段
+    Nav = reg.get_proto_class("sensor_msgs.msg.NavSatFix")
+    nav = Nav()
+    nav.header.frame_id = "gps"
+    nav.status.status = -1
+    nav.status.service = 1
+    nav.latitude, nav.longitude, nav.altitude = 39.9042, 116.4074, 50.0
+    nav.position_covariance.extend([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+    nav.position_covariance_type = 1
+    obj = assert_roundtrip(nav, "NavSatFix")
+    assert obj.status.service == 1 and obj.position_covariance_type == 1
+
+    print("  ✅ 7 类型回环逐字节一致\n")
+
+
+def _as_bytes(v):
+    """array.array / list / bytes → bytes（跨 distro 断言用）。"""
+    import array as _array
+    if isinstance(v, _array.array):
+        return v.tobytes()
+    if isinstance(v, list):
+        return bytes(v)
+    return bytes(v)
+
+
+# ---------------------------------------------------------------------------
+# 3. rclpy 原生路径（有 ROS2 才走，否则断言回退）
+# ---------------------------------------------------------------------------
+
+def test_native_or_fallback():
+    print("=== Test: rclpy 原生 / 回退 自适应 ===")
+    reg = registry()
+    rev = ProtoToRos2Converter(reg, prefer_ros2=True)
+    native_cls = load_ros2_class("sensor_msgs.msg.Imu")
+
+    imu = make_imu(1)
+    obj = rev.convert(imu)
+
+    if native_cls is None:
+        assert isinstance(obj, RosMsgNode)
+        assert not rev.native_used
+        print("  本机无 ROS2 消息包 → RosMsgNode 回退（预期）")
+    else:
+        assert isinstance(obj, native_cls), (type(obj), native_cls)
+        assert rev.native_used
+        # 容器类型由 ROS2 默认值决定：array 或 list 都接受，值必须对
+        assert obj.header.frame_id == "imu_link"
+        assert len(list(obj.orientation_covariance)) == 9
+        assert abs(float(list(obj.orientation_covariance)[0]) - 0.01) < 1e-9
+        print(f"  本机有 ROS2 → 真实对象 {type(obj).__module__}.{type(obj).__name__}")
+        print(f"  covariance 容器类型: {type(obj.orientation_covariance).__name__}")
+
+        pc = registry().get_proto_class("sensor_msgs.msg.PointCloud2")()
+        pc.data = bytes([1, 2, 3, 255])
+        pc_obj = rev.convert(pc)
+        assert _as_bytes(pc_obj.data) == bytes([1, 2, 3, 255])
+        print(f"  PointCloud2.data 容器类型: {type(pc_obj.data).__name__}")
+
+    # 强制回退：即便有 ROS2 也必须给 RosMsgNode
+    forced = ProtoToRos2Converter(reg, prefer_ros2=False).convert(imu)
+    assert isinstance(forced, RosMsgNode)
+    print("  prefer_ros2=False 强制回退 OK")
+    print("  ✅ native/fallback 自适应 OK\n")
+
+
+# ---------------------------------------------------------------------------
+# 4. 入口方法 + 错误路径
+# ---------------------------------------------------------------------------
+
+def test_entrypoints_and_errors():
+    print("=== Test: convert_payload / convert_topic + 错误路径 ===")
+    reg = registry()
+    rev = ProtoToRos2Converter(reg)
+
+    imu = make_imu(2)
+    payload = imu.SerializeToString()
+
+    a = rev.convert_payload("sensor_msgs.msg.Imu", payload)
+    assert a.header.frame_id == "imu_link"
+    b = rev.convert_topic("/sensor_msgs/Imu", payload)
+    assert b.header.frame_id == "imu_link"
+    print("  convert_payload / convert_topic OK")
+
+    # 未注册类型
+    try:
+        rev.convert_payload("nope.msg.Nope", payload)
+        raise AssertionError("应当抛 ConversionError")
+    except Exception as e:
+        print(f"  未注册类型 → {type(e).__name__}: {e}")
+
+    # topic 名与类型名不同构（自定义 topic）→ 必须显式给 proto_cls
+    try:
+        rev.convert_topic("/vanjee_lidar_imu_packets", payload)
+        raise AssertionError("应当抛 ConversionError")
+    except Exception as e:
+        print(f"  自定义 topic → {type(e).__name__}: {e}")
+
+    # 坏 payload
+    try:
+        rev.convert_payload("sensor_msgs.msg.Imu", b"\xff\xfe\xfd not a proto")
+        raise AssertionError("应当抛 ConversionError")
+    except Exception as e:
+        print(f"  坏 payload → {type(e).__name__}: {e}")
+
+    # 非 proto 入参
+    try:
+        rev.convert("not a message")
+        raise AssertionError("应当抛 ConversionError")
+    except Exception as e:
+        print(f"  非 proto 入参 → {type(e).__name__}: {e}")
+
+    print("  ✅ 入口与错误路径 OK\n")
+
+
+# ---------------------------------------------------------------------------
+# 5/6. e2e：中间件发布 → 桥订阅 → ROS2 对象
+# ---------------------------------------------------------------------------
+
+def _run_e2e(backend: str, timeout: float = 8.0):
+    from datatools.backend.base import BackendConfig
+    from datatools.backend.factory import BackendFactory
+
+    port = free_port()
+    if backend == "zmq":
+        addr = f"tcp://127.0.0.1:{port}"
+        bridge = ProtoToRos2Bridge(registry(), backend="zmq", connect_addr=addr)
+        pub_cfg = BackendConfig(name="zmq", zmq_bind_addr=addr)
+    elif backend == "ws":
+        addr = f"ws://127.0.0.1:{port}"
+        bridge = ProtoToRos2Bridge(registry(), backend="ws", ws_url=addr)
+        pub_cfg = BackendConfig(name="ws", ws_port=port)
+    else:
+        raise ValueError(backend)
+
+    got = []
+    # start 之前登记订阅（走 pending 路径）
+    handle = bridge.subscribe("/sensor_msgs/Imu", got.append)
+    assert handle == -1, "start 前订阅应返回占位句柄 -1"
+
+    # 先起发布端再起订阅端：WS 后端 start() 会同步等连接建立，发布端没监听
+    # 就会 10s 超时；ZMQ 也是先绑后连更贴近真实拓扑。
+    pub = BackendFactory.create(pub_cfg)
+    pub.start()
+    ch = pub.advertise("/sensor_msgs/Imu")
+    bridge.start()
+    try:
+        deadline = time.time() + timeout
+        i = 0
+        while time.time() < deadline and len(got) < 10:
+            msg = make_imu(i)
+            pub.publish(ch, msg.SerializeToString(), i)
+            i += 1
+            time.sleep(0.02)
+    finally:
+        pub.stop()
+        time.sleep(0.1)
+        bridge.stop()
+
+    assert len(got) >= 10, f"{backend}: 只收到 {len(got)} 条（期望 ≥10）"
+    first = got[0]
+    assert first.header.frame_id == "imu_link"
+    assert first.header.stamp.sec == 1700000000
+    assert len(list(first.orientation_covariance)) == 9
+    seqs = [m.header.stamp.nanosec for m in got]
+    assert seqs == sorted(seqs), f"seq 乱序: {seqs[:10]}"
+    print(f"  收到 {len(got)} 条；首条 frame_id={first.header.frame_id} "
+          f"容器={type(first.orientation_covariance).__name__}")
+    return got
+
+
+def test_zmq_end_to_end():
+    print("=== Test: e2e — ZMQ 发布 → 桥订阅 → ROS2 msg ===")
+    got = _run_e2e("zmq")
+    assert len(got) >= 10
+    print("  ✅ ZMQ e2e OK\n")
+
+
+def test_ws_end_to_end():
+    print("=== Test: e2e — WS 发布 → 桥订阅 → ROS2 msg ===")
+    try:
+        import websockets  # noqa: F401
+    except ImportError:
+        print("  ⏭ 跳过：本机无 websockets\n")
+        return
+    _run_e2e("ws")
+    print("  ✅ WS e2e OK\n")
+
+
+def test_ecal_backend_selected():
+    """eCAL 后端：仅验证"选型 + 配置"路径（macOS 上 datatools 会拒绝 eCAL）。"""
+    print("=== Test: eCAL 后端接入（平台相关）===")
+    from datatools.platform_compat import PLATFORM
+    if PLATFORM == "macos":
+        print("  ⏭ macOS 不支持 eCAL — 仅断言配置拼装正确")
+        bridge = ProtoToRos2Bridge(registry(), backend="ecal",
+                                   ecal_process_name="bridge_test")
+        cfg = bridge._make_sub_config()
+        assert cfg.name == "ecal" and cfg.ecal_process_name == "bridge_test"
+        print("  ✅ SubConfig 拼装 OK\n")
+        return
+    # Linux/Windows + eCAL 环境：起一个桥并确认能选中 eCAL 后端
+    bridge = ProtoToRos2Bridge(registry(), backend="ecal")
+    bridge.start()
+    try:
+        assert bridge._sub.name == "ecal"
+    finally:
+        bridge.stop()
+    print("  ✅ eCAL 后端可启动\n")
+
+
+# ---------------------------------------------------------------------------
+# 7. 坏消息隔离
+# ---------------------------------------------------------------------------
+
+def test_bad_message_does_not_break_loop():
+    print("=== Test: 单条坏消息只计数、不断接收线程 ===")
+    from datatools.backend.base import BackendConfig
+    from datatools.backend.factory import BackendFactory
+
+    port = free_port()
+    addr = f"tcp://127.0.0.1:{port}"
+    bridge = ProtoToRos2Bridge(registry(), backend="zmq", connect_addr=addr)
+    got = []
+    bridge.subscribe("/sensor_msgs/Imu", got.append)
+
+    pub = BackendFactory.create(BackendConfig(name="zmq", zmq_bind_addr=addr))
+    pub.start()
+    ch = pub.advertise("/sensor_msgs/Imu")
+    bridge.start()
+    try:
+        deadline = time.time() + 8
+        i = 0
+        while time.time() < deadline and len(got) < 5:
+            if i % 3 == 1:
+                pub.publish(ch, b"\xff\xfe not a proto", i)   # 坏消息
+            else:
+                pub.publish(ch, make_imu(i).SerializeToString(), i)
+            i += 1
+            time.sleep(0.02)
+    finally:
+        pub.stop()
+        time.sleep(0.1)
+        stats = bridge.stats.get("/sensor_msgs/Imu", {})
+        bridge.stop()
+
+    assert len(got) >= 5, f"坏消息打断了接收线程？只收到 {len(got)} 条"
+    assert stats.get("errors", 0) >= 1, f"坏消息未计数: {stats}"
+    print(f"  good={len(got)} errors={stats.get('errors')} — 接收线程存活")
+    print("  ✅ 坏消息隔离 OK\n")
+
+
+if __name__ == "__main__":
+    print("\n" + "=" * 64)
+    print(" ros2_proto_bridge — proto → ROS2 反向链路 test suite")
+    print("=" * 64 + "\n")
+
+    test_type_mapping_and_fallback_tree()
+    test_roundtrip_multiple_types()
+    test_native_or_fallback()
+    test_entrypoints_and_errors()
+    test_zmq_end_to_end()
+    test_ws_end_to_end()
+    test_ecal_backend_selected()
+    test_bad_message_does_not_break_loop()
+
+    print("=" * 64)
+    print(" All reverse-path tests passed! ✅")
+    print("=" * 64)

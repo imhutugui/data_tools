@@ -89,18 +89,21 @@ class TypeRegistry:
 
             # descriptor.full_name → e.g. "sensor_msgs.msg.pb.Imu"
             full = attr.DESCRIPTOR.full_name
-            ros2_name = self._proto_full_to_ros2(full)
+            ros2_name = self.proto_full_to_ros2(full)
             self._ros2_name_to_proto[ros2_name] = attr
             self._proto_fullname_to_class[full] = attr
 
     @staticmethod
-    def _proto_full_to_ros2(proto_full_name: str) -> str:
+    def proto_full_to_ros2(proto_full_name: str) -> str:
         """
         "sensor_msgs.msg.pb.Imu"  →  "sensor_msgs.msg.Imu"
         "fast_lio.msg.pb.Pose6D"  →  "fast_lio.msg.Pose6D"
 
         The ".pb" segment sits between the category (msg/srv/action) and the
         message name; we simply remove it.
+
+        公开给反向转换器（proto_to_ros2）用：从 proto 描述符 full_name 推出
+        对应 ROS2 类型名。
         """
         parts = proto_full_name.rsplit('.', 1)  # ["sensor_msgs.msg.pb", "Imu"]
         if len(parts) != 2:

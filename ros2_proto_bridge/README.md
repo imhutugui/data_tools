@@ -115,6 +115,36 @@ proto = conv.convert(fake, "sensor_msgs.msg.Imu")
 pub.publish_raw(b"/sensor_msgs/Imu", proto.SerializeToString())
 ```
 
+### 反向链路：订阅中间件 proto → 还原 ROS2 msg
+
+正向是 `ROS2 msg → proto → 中间件发布`；反向把订阅到的 **proto 字节** 还原成原始
+ROS2 格式消息（rclpy 可用时是真 `rclpy` msg 对象，无 ROS 时是字段树 `RosMsgNode`），
+可直接回调消费或再发布回 ROS2 topic：
+
+```python
+from ros2_proto_bridge import ProtoToRos2Bridge
+
+bridge = ProtoToRos2Bridge(
+    proto_python_dir="/path/to/proto/python_ros2",
+    msg_root="/path/to/proto/interfaces/msg_from_ros2",  # .msg 索引
+    sub_backend="zmq",        # datatools 订阅后端: zmq / ecal / ws
+    sub_endpoint="tcp://192.168.1.100:5555",
+)
+
+def on_imu(ros2_msg, meta):
+    print(ros2_msg.linear_acceleration.x)
+
+bridge.subscribe("/sensor_msgs/Imu", "sensor_msgs/msg/Imu", on_imu)
+bridge.start()
+```
+
+- 转换核心 `ProtoToRos2Converter`（`proto_to_ros2.py`）：字段名逐层匹配 + 全量
+  类型映射，proto3 未置零值也会填出（与 ROS2 常量存在语义对齐）；无 rclpy 时
+  回退到自描述 `RosMsgNode` 树。
+- C++ 侧对称实现见 `datatools_cpp/include/datatools_cpp/transform/generic/proto_to_cdr.hpp`
+  （proto → ROS2 CDR 线格式，用于写 rosbag2 / 直接喂 ROS2 消费端），与
+  rosbags/Fast-CDR 真值逐字节比对（`tests/test_proto_to_cdr.cpp`）。
+
 ## ZMQ 消息格式
 
 每帧消息由两个 ZMQ frame 组成：
@@ -145,6 +175,7 @@ Topic 映射规则：`sensor_msgs.msg.Imu` → `/sensor_msgs/Imu`
 ## 运行测试
 
 ```bash
-python3 test_bridge.py      # 转换逻辑 + 序列化测试
-python3 test_zmq.py         # ZMQ 收发集成测试
+python3 test_bridge.py           # 转换逻辑 + 序列化测试
+python3 test_zmq.py              # ZMQ 收发集成测试
+python3 test_proto_to_ros2.py    # 反向链路：转换往返 + ZMQ/WS 端到端
 ```

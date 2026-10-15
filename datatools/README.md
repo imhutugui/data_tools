@@ -34,6 +34,13 @@ ROS1 数据的解析是**编码感知**的（`message_encoding="ros1"`）——�
 （`builtin_interfaces`, `std_msgs`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`），
 不再使用自定义消息格式。生成代码位于 `datatools/proto/ros2_std/`。
 
+**反向链路**（订阅侧 proto → 原始 ROS2 格式）：上述链路是 `bag → proto → 中间件
+发布`；反向把订阅到的 proto 字节还原成 ROS2 msg（Python 用
+`ros2_proto_bridge.ProtoToRos2Bridge`，多后端 ZMQ/eCAL/WS；C++ 用
+`datatools_cpp/transform/generic/proto_to_cdr` 编码为 ROS2 CDR 线格式，供写
+rosbag2 / 直接喂 ROS2 消费端），详见 `ros2_proto_bridge/README.md` 与
+`datatools_cpp/CPP_DESIGN.md`（v0.17）。
+
 ## 快速开始
 
 ```bash

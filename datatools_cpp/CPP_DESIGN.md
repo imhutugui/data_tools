@@ -4,6 +4,40 @@
 > **日期**: 2026-09-20
 > **前置条件**: Python 端（datatools）已支持 ZMQ/eCAL/WS 三后端发布 + ZMQ/eCAL/WS 三后端订阅
 >
+> ### v0.17 变更（proto → ROS2 CDR 编码器：反向链路补齐 + 对齐规则修正）
+>
+> 正向链路是 `ROS2 CDR → FieldValues → proto`（decode_to_fields +
+> fill_message）；本次补齐反向 **proto → ROS2 CDR**，让订阅到的 proto
+> 消息能还原成原始 ROS2 线格式（写 rosbag2 / 呂 ROS2 消费端）：
+>
+> - **新模块 `transform/generic/proto_to_cdr.{hpp,cpp}`**：
+>   `encode_to_cdr(msg, tree, out, err)`（显式类型树）+
+>   `proto_to_cdr(msg, out, inline_def, err)`（由 proto full name 反推
+>   canonical → resolve_type 的一条龙）。失败语义对齐 fill_message：
+>   任一字段对不上 → false 且 out 不写，不产出半截字节。
+> - **对齐规则修正（影响既有 cdr_reader）**：真值夹具（rosbags/Fast-CDR
+>   兼容）证实是**逐标量对齐**（model B）：嵌套消息入口**不做**结构级对齐，
+>   padding 相对流起点算。判别用例 NavSatFix（frame_id 2 字符 →
+>   NavSatStatus.int8 落在 body 偏移 15）按旧规则会多垫 1 字节读错。
+>   `cdr_reader.cpp` 已改；`rosmsg_defs` 补 `struct_align/scalar_layout`
+>   辅助（含 uint8 族 = 1 的特例）。
+> - **uint8[] bytes 形态**：rosidl → proto 惯例里变长 `uint8[] data` 可能映射
+>   成非 repeated 的 `bytes`（如 PointCloud2），编码器按 blob.size() 补 u32
+>   count，与 repeated uint8[] 等价。
+> - **测试 `tests/test_proto_to_cdr.cpp`**（xmake target
+>   `datatools_cpp_proto_to_cdr_test`，tests+source 开关下）：rosbags 真值
+>   夹具 9 类消息（Header/NavSatFix/Imu/Odometry/PointCloud2/LaserScan/
+>   Path/TFMessage/JointState）encode 逐字节 + decode 回归 + CDR→proto→CDR
+>   闭环 + 失败路径，共 137 checks 全 PASS；夹具由
+>   `tests/gen_proto_to_cdr_refs.py` 从 rosbags ROS2_Humble 语料生成（勿手改），
+>   内嵌 .msg 定义兜底，缺本地语料的机器也能跑。
+> - **踩坑1：MsgFileIndex 向上查找 bug**：`is_directory(cand, ec)` 对不存在的
+>   候选会置 ec → 循环条件 `!ec` 第一次落空就 break，从子目录运行时永远走不到
+>   仓库根（test_generic/registry 的解析失败都是它）。已改每层独立 error_code。
+> - **踩坑2：测试用例 proto full name 包名写错**（Odometry/Path 是 nav_msgs、
+>   TFMessage 是 tf2_msgs），new_message_by_name 按名查 gencode 直接 nullptr。
+> - 新增 gencode：`proto/ros2_std` 补 NavSatFix/NavSatStatus/JointState 三个 proto。
+>
 > ### v0.16 变更（D-1 inspect：C++ 容器话题探查，slam_common 脱离 Python 依赖）
 >
 > slam_common 的 `playback_manager` 目前 spawn Python `datatools list --json`

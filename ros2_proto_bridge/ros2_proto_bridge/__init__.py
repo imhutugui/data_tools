@@ -54,6 +54,8 @@ from .registry import TypeRegistry
 from .converter import MsgConverter, ConversionError
 from .publisher import ZmqPublisher, BridgeNode, ros2_type_to_zmq_topic
 from .subscriber import ZmqSubscriber
+from .proto_to_ros2 import ProtoToRos2Converter, RosMsgNode
+from .receive_bridge import ProtoToRos2Bridge
 
 __version__ = "0.1.0"
 __all__ = [
@@ -64,4 +66,8 @@ __all__ = [
     "BridgeNode",
     "ZmqSubscriber",
     "ros2_type_to_zmq_topic",
+    # 反向：订阅中间件 proto → ROS2 msg
+    "ProtoToRos2Converter",
+    "RosMsgNode",
+    "ProtoToRos2Bridge",
 ]

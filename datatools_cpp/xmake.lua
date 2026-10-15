@@ -695,6 +695,12 @@ if has_config("tests") and has_config("source") then
     datatools_add_target("datatools_cpp_registry_test", "binary", "tests/test_registry.cpp", nil, true)
 end
 
+-- proto → ROS2 CDR 编码器自检: 与 rosbags/Fast-CDR 真值夹具逐字节比对（含
+-- NavSatStatus 奇数偏移判别用例），同时回归 cdr_reader 的对齐规则。
+if has_config("tests") and has_config("source") then
+    datatools_add_target("datatools_cpp_proto_to_cdr_test", "binary", "tests/test_proto_to_cdr.cpp", nil, true)
+end
+
 -- R7 期 2: slam service 单测（同进程 server+client roundtrip，eCAL 专用）。
 -- 场景对齐 tools/_r7_verify.py（期 1 Python 验收）。
 if has_config("tests") and has_config("ecal") then
