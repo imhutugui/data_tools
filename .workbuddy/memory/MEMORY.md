@@ -85,6 +85,10 @@
 - 本机装 ROS2 Humble 时 pytest 会加载 launch_testing 插件 → `LaunchLogger` 对新建 logger 强制 `propagate=False`，caplog 收不到记录；用例需临时打开 propagate 再还原。
 - 回放节流（play.cpp）默认 speed=1.0 实时，Windows 已加 `timeBeginPeriod(1)`。验证 `datatools/tests/verify_replay_rate.py`。
 - 资料库网页有登录墙，**不要用 WebFetch**，用 library skill。
+- **出网走 Clash 代理 `http://127.0.0.1:7890`**（不是 7897）：git push 时环境自带
+  的 `http_proxy=127.0.0.1:65208` 对 github CONNECT 返回 502，必须显式
+  `git -c http.proxy=http://127.0.0.1:7890 -c https.proxy=http://127.0.0.1:7890 push`；
+  不加就是 `schannel: server closed abruptly`。
 - 写 md 一律用 Edit/Write：**bash `python -c` 写含反引号的中文 md 会被命令替换静默吞掉内联代码**，且 `\ufffd` 自检查不出。
 
 ## 环境事实（本机 macOS）
