@@ -303,8 +303,10 @@ class ProtoToRos2Converter:
                          self._bytes_candidates(cur, value))
             return
 
-        # 标量 / 枚举：proto3 的 python 类型与 ROS2 一致，直接给
-        self._assign(target, field, ros2_type, [_scalar(value, field)])
+        # 标量 / 枚举：proto3 的 python 类型与 ROS2 一致，直接给；例外见
+        # _scalar_candidates（ROS2 `byte` 标量在 rclpy 里是 1B bytes）
+        self._assign(target, field, ros2_type,
+                     self._scalar_candidates(value, field, cur))
 
     def _fill_repeated(self, target: Any, proto_msg: Message, field, ros2_type: str) -> None:
         cur = getattr(target, field.name, _MISSING)
@@ -326,28 +328,119 @@ class ProtoToRos2Converter:
             return
 
         if field.type == FieldDescriptor.TYPE_BYTES:
-            # repeated bytes（少见）：每个元素是 bytes
-            values: Any = [bytes(v) for v in seq]
+            # repeated bytes = wstring 数组/序列（生成器约定，见 _bytes_candidates）
+            # —— 目标要素是 str：首选 UTF-32LE 解码形态，原始 bytes 作兑底
+            raws = [bytes(v) for v in seq]
+            value_sets: List[List[Any]] = []
+            decoded: List[Any] = []
+            for r in raws:
+                try:
+                    decoded.append(r.decode("utf-32-le"))
+                except UnicodeDecodeError:
+                    break
+            else:
+                value_sets.append(decoded)
+            value_sets.append(raws)
         else:
-            values = [_scalar(v, field) for v in seq]
+            value_sets = [[_scalar(v, field) for v in seq]]
 
-        self._assign(target, field, ros2_type,
-                     self._list_candidates(cur, values))
+        cands: List[Any] = []
+        for vs in value_sets:
+            cands += self._list_candidates(cur, vs)
+        self._assign(target, field, ros2_type, _dedup(cands))
 
     # ---------------- 容器候选 ----------------
 
     @staticmethod
-    def _bytes_candidates(default: Any, raw: bytes) -> List[Any]:
-        """proto bytes（→ ROS2 ``uint8[]``）：按目标默认值类型给候选赋值形态。"""
+    def _scalar_candidates(value: Any, field, cur: Any) -> List[Any]:
+        """proto 标量 → 目标字段的候选赋值形态。
+
+        例外：ROS2 ``byte`` 标量在 rclpy 里是 1B bytes（proto 侧是 uint32，
+        如 ``std_msgs/Byte.data``、``DiagnosticStatus.level``）——按目标当前值
+        是 bytes 判定后首选 bytes 形态，整型作兑底。
+        """
         cands: List[Any] = []
-        if isinstance(default, _array.array):
-            cands.append(_array.array(default.typecode, raw))
-        elif isinstance(default, (bytes, bytearray)):
-            cands.append(bytes(raw))
+        if isinstance(cur, (bytes, bytearray)):
+            try:
+                cands.append(bytes([int(value) & 0xFF]))
+            except (TypeError, ValueError):
+                pass
+        cands.append(_scalar(value, field))
+        return _dedup(cands)
+
+    @staticmethod
+    def _bytes_candidates(default: Any, raw: bytes) -> List[Any]:
+        """proto ``bytes`` → ROS2 目标字段的候选赋值形态。
+
+        生成器把多种 ROS2 IDL 形态都落到 proto ``bytes``（2026-10-16 全类型
+        回环扫描核对的真值表，除 wstring 外都是 1 字节元素类型）：
+          - ``uint8[]/char[N]`` → 数值容器（array.array / numpy.ndarray）
+          - ``byte[]/byte[N]``  → list，要素是 bytes(1)（rclpy 固定要素形态）
+          - ``wstring``         → str，UTF-32LE（与 ROS2 CDR 宽字符编码一致）
+
+        按目标字段的当前值形态给首选候选；定长目标按其**默认值尾部**补零
+        （proto3 ``bytes`` 可缺省/偏短，rclpy 定长断言要求精确长度）。
+        """
+        raw = bytes(raw)
+        cands: List[Any] = []
+
+        if isinstance(default, str):                 # wstring
+            try:
+                cands.append(raw.decode("utf-32-le"))
+            except UnicodeDecodeError:
+                pass          # 非约定编码 → 由后续候选/ConversionError 暴露
+            cands.append(raw)
+            return _dedup(cands)
+
+        if default is None:
+            # 回退树（RosMsgNode 未访问字段返回 None）→ 直接存 proto 侧形态，
+            # 正向 _to_bytes(bytes) 原样读回
+            return [raw]
+
+        # 定长补齐：用目标默认值的尾部（变长目标默认容器长度为 0 → 不补）。
+        # **未补齐形态优先**、补齐形态作兑底：bounded/变长目标能收短值，
+        # 短值原样写入（值守恒）；定长目标拒绝短值，自然落到补齐候选 ——
+        # 与 _list_candidates 的候选顺序约定一致（2026-10-16）
+        try:
+            fixed = len(default) > 0 and len(raw) < len(default)
+        except TypeError:
+            fixed = False
+        if fixed:
+            tail = bytes(_py_byte(x) for x in list(default)[len(raw):])
+            padded = raw + tail
+        else:
+            padded = raw
+
+        if isinstance(default, (bytes, bytearray)):
+            forms: List[Any] = [padded] if padded == raw else [raw, padded]
         elif isinstance(default, list):
-            cands.append(list(raw))
-        # 通用兜底（默认值不可用时的合理顺序）
-        cands += [_array.array("B", raw), list(raw), bytes(raw)]
+            # byte[]/byte[N]：rclpy 要素是 bytes(1)；空默认值看不出要素类型，
+            # 整型列表作第二候选
+            forms = []
+            for vs in ([raw] if padded == raw else [raw, padded]):
+                forms.append([bytes([b]) for b in vs])
+                forms.append(list(vs))
+        else:
+            # 数值容器（array.array / numpy.ndarray / 其他）：list[int] 最通用
+            forms = []
+            # 有符号 1 字节容器（int8[]：array('b') / ndarray(int8)）：0..255 会
+            # 溢出/超范围断言 → 再给一个补码形态
+            bits = None
+            dtype = getattr(default, "dtype", None)
+            if dtype is not None and getattr(dtype, "kind", "") == "i":
+                bits = 8 * int(getattr(dtype, "itemsize", 1))
+            elif getattr(default, "typecode", None) in ("b", "h", "i", "l", "q"):
+                bits = 8 * int(getattr(default, "itemsize", 1))
+            for vs in ([raw] if padded == raw else [raw, padded]):
+                nums = list(vs)
+                forms.append(nums)
+                if bits is not None:
+                    forms.append([n - (1 << bits) if n >= (1 << (bits - 1)) else n
+                                  for n in nums])
+        # 通用兑底
+        for vs in ([raw] if padded == raw else [raw, padded]):
+            forms += [_array.array("B", vs), vs]
+        cands += forms
         return _dedup(cands)
 
     @staticmethod
@@ -376,7 +469,11 @@ class ProtoToRos2Converter:
         except TypeError:
             fixed = False
         if fixed:
-            padded = list(values) + list(default)[len(values):]
+            # 尾部用目标默认值补齐，且转成纯 Python 标量：rclpy 定长数值数组
+            # 的断言要求 ``isinstance(v, int)``，numpy 整型标量不是 int 子类，
+            # list(ndarray) 的元素会踩这个坑（2026-10-16 全类型扫描暴露）
+            tail = [_py_num(x) for x in list(default)[len(values):]]
+            padded = list(values) + tail
             if isinstance(default, _array.array):
                 cands.append(_array.array(default.typecode, padded))
             cands.append(padded)
@@ -409,6 +506,24 @@ def _is_msg_like(v: Any) -> bool:
     return isinstance(v, RosMsgNode) or (
         not isinstance(v, (str, bytes, bytearray, list, tuple, _array.array))
         and hasattr(type(v), "__module__"))
+
+
+def _py_num(v: Any) -> Any:
+    """numpy 标量 → 纯 Python 标量（numpy 整型不是 int 子类，rclpy 断言会拒）。"""
+    item = getattr(v, "item", None)
+    if callable(item):
+        try:
+            return item()
+        except Exception:
+            return v
+    return v
+
+
+def _py_byte(v: Any) -> int:
+    """定长补齐尾部元素 → 单字节 int（bytes(1) 要素 → 其字节值）。"""
+    if isinstance(v, (bytes, bytearray)):
+        return v[0] if len(v) == 1 else int.from_bytes(v, "little")
+    return int(v) & 0xFF
 
 
 def _scalar(value: Any, field) -> Any:

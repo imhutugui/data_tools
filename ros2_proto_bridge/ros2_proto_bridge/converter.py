@@ -30,6 +30,9 @@ class ConversionError(Exception):
 # ── scalar converters ──────────────────────────────────────────────
 
 def _to_int(v: Any) -> int:
+    # ROS2 `byte` 标量在 rclpy 里读回是 1B bytes（proto 侧是 uint32）
+    if isinstance(v, (bytes, bytearray)):
+        return v[0] if len(v) == 1 else int.from_bytes(v, "little")
     return int(v)
 
 
@@ -42,14 +45,30 @@ def _to_str(v: Any) -> str:
 
 
 def _to_bytes(v: Any) -> bytes:
+    """ROS2 值形态 → proto ``bytes``（与 proto_to_ros2._bytes_candidates 严格对称）。
+
+    proto ``bytes`` 承载多种 ROS2 IDL 形态（2026-10-16 全类型回环扫描核对的真值表）：
+      - ``uint8[]/char[N]`` → array.array / list[int] / numpy.ndarray
+      - ``int8[]``          → 有符号元素按补码取字节（-1 → 0xFF）
+      - ``byte[]/byte[N]``  → list[bytes(1)]（rclpy 对 byte 序列的固定要素形态）
+      - ``wstring``         → str，UTF-32LE 编码（与 ROS2 CDR 宽字符编码一致，
+        实测 rclpy 序列化 wstring 为 UTF-32LE 码点）
+    """
     if isinstance(v, bytes):
         return v
     if isinstance(v, bytearray):
         return bytes(v)
-    # ROS2 uses list[int] for sequences of uint8/byte
-    if isinstance(v, (list, tuple)):
+    if isinstance(v, str):                      # wstring
+        return v.encode("utf-32-le")
+    try:
+        items = list(v)                         # array.array / ndarray / list
+    except TypeError:
         return bytes(v)
-    return bytes(v)
+    if not items:
+        return b""
+    if isinstance(items[0], (bytes, bytearray)):   # byte[]：要素是 bytes(1)
+        return b"".join(bytes(i) for i in items)
+    return bytes(int(i) & 0xFF for i in items)    # 数值容器：按字节取值（补码）
 
 
 # Map cpp_type integer → converter function.
@@ -138,6 +157,10 @@ class MsgConverter:
             if sub is None:
                 return
             self._fill(sub, ros2_val)
+            # ROS2 对象永远有子消息（无 presence 概念），转回 proto 必然带上：
+            # proto3 读 singular message 字段不会置位，全默认值的空子消息若不
+            # 显式 SetInParent 就会在回环时丢 presence（2026-10-16 全类型扫描暴露）
+            sub.SetInParent()
         elif field.type == FieldDescriptor.TYPE_ENUM:
             setattr(proto_msg, field.name, int(ros2_val))
         elif field.type == FieldDescriptor.TYPE_BYTES:

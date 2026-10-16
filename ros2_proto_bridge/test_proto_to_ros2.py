@@ -7,6 +7,10 @@
 覆盖：
   1. 类型映射 + 无 ROS 回退树（RosMsgNode）结构与自描述
   2. 语义回环：proto → ROS2 对象 → 正向 converter → proto（proto3 presence 归一后逐字节相等）
+  2b. 边界字段回归：byte/char 标量、定长与 bounded byte 序列、int8 补码、
+      wstring（UTF-32LE）、空子消息 presence（2026-10-16 全类型扫描暴露的 11 类失败）
+  2c. 全类型回环扫描：registry 每个类型 ×（默认/非默认值）×（原生/回退）
+      proto 级 + 对象级双层守恒（常驻回归，2026-10-16 起）
   3. rclpy 原生路径：本机有 ROS2 消息包则断言真实对象与容器类型，否则断言回退
   4. 入口便捷方法与错误路径（未知 topic / 坏 payload）
   5. e2e：datatools ZMQ 后端发布 → ProtoToRos2Bridge 订阅 → 回调拿到 ROS2 msg
@@ -64,24 +68,61 @@ def free_port() -> int:
 # 工具
 # ---------------------------------------------------------------------------
 
+def _ros2_default_proto(P):
+    """该类型「ROS2 物化默认」的 proto：空 proto 过一遍反向+正向。
+
+    反向按 ROS2 定长约束补齐（定长数组/定长 bytes 补满默认值），变长字段
+    保持空（反向对短值不补齐）—— 与回环实际产物逐字节一致。缓存复用。
+    """
+    D = _ros2_default_cache.get(P)
+    if D is None:
+        reg = registry()
+        D = MsgConverter(reg).convert(ProtoToRos2Converter(reg).convert(P()))
+        _ros2_default_cache[P] = D
+    return D
+
+
+_ros2_default_cache = {}
+
+
 def materialize(m) -> None:
     """把未出现的子消息字段按默认值"点亮"（ROS2 消息没有 presence 概念）。
 
     proto3 里 ``pc.header`` 没设置就不出现在序列化字节里；但 ROS2 对象永远有
     header（默认值），转回 proto 时必然带上。比较回环时先归一 presence，
     否则会把语义等价误判成不等。
+
+    定长容器同理（2026-10-16 扩展）：ROS2 固定长度数组（covariance、byte[16]、
+    wstring[3]…）永远满长度且可能非零默认值，proto3 里可缺省 —— 用
+    :func:`_ros2_default_proto` 的尾部补齐（变长带默认值的字段不会被补，
+    因为反向对短值不补齐，物化默认就是空）。
     """
+    D = _ros2_default_proto(type(m))
     for f in m.DESCRIPTOR.fields:
         if f.type != FieldDescriptor.TYPE_MESSAGE:
             continue
         if f.is_repeated:
-            for item in getattr(m, f.name):
+            tgt, src = getattr(m, f.name), getattr(D, f.name)
+            for i in range(len(tgt), len(src)):      # 定长子消息数组
+                tgt.add().CopyFrom(src[i])
+            for item in tgt:
                 materialize(item)
         else:
-            sub = getattr(m, f.name)
             if not m.HasField(f.name):
-                sub.SetInParent()
-            materialize(sub)
+                getattr(m, f.name).CopyFrom(getattr(D, f.name))
+            materialize(getattr(m, f.name))
+    # 定长数值数组 / 定长 bytes：补到物化默认的长度（尾部用默认值）
+    for f in m.DESCRIPTOR.fields:
+        if f.type == FieldDescriptor.TYPE_MESSAGE:
+            continue
+        if f.is_repeated:
+            tgt, src = getattr(m, f.name), getattr(D, f.name)
+            for i in range(len(tgt), len(src)):
+                tgt.append(src[i])
+        elif f.type == FieldDescriptor.TYPE_BYTES:
+            dv, v = getattr(D, f.name), getattr(m, f.name)
+            if len(dv) > len(v):
+                setattr(m, f.name, bytes(v) + bytes(dv)[len(v):])
 
 
 def proto_semantic_bytes(m) -> bytes:
@@ -249,6 +290,288 @@ def test_roundtrip_multiple_types():
     assert obj.status.service == 1 and obj.position_covariance_type == 1
 
     print("  ✅ 7 类型回环逐字节一致\n")
+
+
+# ---------------------------------------------------------------------------
+# 2b. 边界字段回环（2026-10-16 全类型扫描暴露的形态，逐类回归）
+# ---------------------------------------------------------------------------
+
+
+def test_edge_field_roundtrip():
+    """byte / char / wstring / int8 / 定长 bytes / 空子消息 presence 的回环。
+
+    2026-10-16 之前这些形态在全类型扫描里失败（162 可原生类型中 11 个），
+    根因是正反两侧都缺对应值形态的适配 —— 见 converter._to_bytes 与
+    proto_to_ros2._bytes_candidates 的真值表注释。
+    """
+    print("=== Test: 边界字段回环（byte/wstring/int8/定长/空子消息） ===")
+    reg = registry()
+    rev = ProtoToRos2Converter(reg)
+    fwd = MsgConverter(reg)
+
+    # byte 标量：proto uint32 ↔ rclpy 1B bytes
+    b = reg.get_proto_class("std_msgs.msg.Byte")()
+    b.data = 0xAB
+    obj = assert_roundtrip(b, "Byte")
+    ncls = load_ros2_class("std_msgs.msg.Byte")
+    if ncls is not None and isinstance(obj, ncls):
+        assert obj.data == b"\xab", obj.data
+    print("  byte 标量（proto uint32 ↔ 1B bytes）OK")
+
+    # char 标量：两侧都是 int
+    c = reg.get_proto_class("std_msgs.msg.Char")()
+    c.data = 65
+    assert_roundtrip(c, "Char")
+    print("  char 标量 OK")
+
+    # 定长 byte[16]（UUID）：满输入逐字节回环；缺省输入反向按 ROS2 定长补齐
+    u = reg.get_proto_class("unique_identifier_msgs.msg.UUID")()
+    u.uuid = bytes(range(1, 17))
+    assert_roundtrip(u, "UUID(16B)")
+    back = fwd.convert(rev.convert(
+        reg.get_proto_class("unique_identifier_msgs.msg.UUID")()))
+    ncls = load_ros2_class("unique_identifier_msgs.msg.UUID")
+    if ncls is not None:
+        # 原生路径：rclpy 定长断言要求 16 字节 → 反向按默认值补零
+        assert bytes(back.uuid) == b"\x00" * 16, back.uuid
+    else:
+        # 回退树：无 ROS2 就没有定长约束知识 → 短值原样保留（同样无损）
+        assert bytes(back.uuid) == b"", back.uuid
+    print("  定长 byte[16] 满回环 + 缺省补齐 OK")
+
+    # 定长 byte[3] 满输入逐字节；bounded[<=3] 带默认值的短值守恒（不被误补齐）
+    a = reg.get_proto_class("test_msgs.msg.Arrays")()
+    a.byte_values = b"\x01\x02\x03"
+    assert_roundtrip(a, "Arrays.byte_values(3B)")
+    bp = reg.get_proto_class("test_msgs.msg.BoundedPlainSequences")()
+    bp.byte_values_default = b"\x05"
+    back = fwd.convert(rev.convert(bp))
+    assert bytes(back.byte_values_default) == b"\x05", back.byte_values_default
+    print("  定长补齐 / bounded 短值守恒 OK")
+
+    # int8 有符号：proto bytes 按补码取字节（-1 ↔ 0xFF），回环逐字节一致
+    a8 = reg.get_proto_class("test_msgs.msg.Arrays")()
+    a8.int8_values = b"\xff\x01\x80"
+    obj = assert_roundtrip(a8, "Arrays.int8_values")
+    ncls = load_ros2_class("test_msgs.msg.Arrays")
+    if ncls is not None and isinstance(obj, ncls):
+        assert obj.int8_values.tolist() == [-1, 1, -128], obj.int8_values
+    print("  int8 补码 OK")
+
+    # wstring：proto bytes ↔ str，UTF-32LE（与 ROS2 CDR 宽字符编码实测一致）
+    w = reg.get_proto_class("test_msgs.msg.WStrings")()
+    w.wstring_value = "哈喽, ROS 2!".encode("utf-32-le")
+    obj = assert_roundtrip(w, "WStrings(wstring)")
+    ncls = load_ros2_class("test_msgs.msg.WStrings")
+    if ncls is not None and isinstance(obj, ncls):
+        assert obj.wstring_value == "哈喽, ROS 2!", obj.wstring_value
+    w2 = reg.get_proto_class("test_msgs.msg.WStrings")()
+    w2.array_of_wstrings.extend(
+        [s.encode("utf-32-le") for s in ("a", "中", "\U0001F600")])
+    assert_roundtrip(w2, "WStrings(wstring[3])")
+    print("  wstring UTF-32LE（含非 ASCII / 定长数组）OK")
+
+    # 空子消息 presence：ROS2 永远有子消息 → 转回 proto 必带 presence
+    PI = reg.get_proto_class("geometry_msgs.msg.PolygonInstance")
+    back = fwd.convert(rev.convert(PI()))
+    assert back.HasField("polygon"), "空子消息 presence 丢失"
+    assert_roundtrip(PI(), "PolygonInstance")
+    print("  空子消息 presence OK")
+    print("  ✅ 边界字段回环 OK\n")
+
+
+# ---------------------------------------------------------------------------
+# 2c. 全类型回环扫描（常驻回归）
+# ---------------------------------------------------------------------------
+
+
+def _scan_fill(m, ros2_type: str) -> None:
+    """把每个字段填成合法非默认值：定长按 ROS2 默认长度取满；
+
+    ROS2 目标没有的字段（生成器给空消息加的占位字段）不写 —— 反向必然跳过。
+    """
+    cls = load_ros2_class(ros2_type)
+    d = cls() if cls is not None else None
+    have = set(d.get_fields_and_field_types()) if d is not None else None
+
+    def scalar(f):
+        if f.type == FieldDescriptor.TYPE_ENUM:
+            return f.enum_type.values[-1].number
+        if f.cpp_type == FieldDescriptor.CPPTYPE_BOOL:
+            return True
+        if f.cpp_type in (FieldDescriptor.CPPTYPE_FLOAT,
+                          FieldDescriptor.CPPTYPE_DOUBLE):
+            return 1.5
+        return 1
+
+    def rep_len(cur):
+        if cur is None:
+            return 1
+        try:
+            return len(cur) if len(cur) > 0 else 1
+        except TypeError:
+            return 1
+
+    for f in m.DESCRIPTOR.fields:
+        if have is not None and f.name not in have:
+            continue
+        cur = getattr(d, f.name, None) if d is not None else None
+        if f.is_repeated:
+            tgt = getattr(m, f.name)
+            if f.type == FieldDescriptor.TYPE_MESSAGE:
+                sub = TypeRegistry.proto_full_to_ros2(f.message_type.full_name)
+                _scan_fill(tgt.add(), sub)
+            elif f.type == FieldDescriptor.TYPE_STRING:
+                for _ in range(rep_len(cur)):
+                    tgt.append("a")
+            elif f.type == FieldDescriptor.TYPE_BYTES:
+                for _ in range(rep_len(cur)):      # repeated bytes = wstring 序列
+                    tgt.append("a".encode("utf-32-le"))
+            else:
+                for _ in range(rep_len(cur)):
+                    tgt.append(scalar(f))
+        elif f.type == FieldDescriptor.TYPE_MESSAGE:
+            sub = TypeRegistry.proto_full_to_ros2(f.message_type.full_name)
+            _scan_fill(getattr(m, f.name), sub)
+        elif f.type == FieldDescriptor.TYPE_BYTES:
+            # wstring（目标是 str）→ UTF-32LE；否则 byte/uint8 容器
+            setattr(m, f.name,
+                    "a".encode("utf-32-le") if isinstance(cur, str) else b"\x01")
+        elif f.type == FieldDescriptor.TYPE_STRING:
+            setattr(m, f.name, "a")
+        else:
+            setattr(m, f.name, scalar(f))
+
+
+def test_all_registered_types_roundtrip():
+    """全类型回环扫描：registry 内每个类型 ×（默认/非默认值）×（原生/回退）。
+
+    双层守恒断言：
+      A. proto 级 —— presence/定长归一（用该类型 ROS2 物化默认补齐）后逐字节
+         相等，抓正向丢值/错编码；
+      B. 对象级 —— proto → ROS2 → proto → ROS2 两次对象结构相等，抓反向丢值。
+
+    归一必须用 ROS2 物化默认：ROS2 无 presence 概念（子消息永远存在、定长
+    数组永远满长度），proto3 里这些可缺省 —— 不归一会把语义等价判成不等。
+    """
+    print("=== Test: 全类型回环扫描（每个类型 × 双形态 × 双路径） ===")
+    reg = registry()
+    fwd = MsgConverter(reg)
+
+    def run_pass(rev, native: bool):
+        dcache = {}
+
+        def d_of(P):
+            D = dcache.get(P)
+            if D is None:
+                D = fwd.convert(rev.convert(P()))
+                dcache[P] = D
+            return D
+
+        def walk(c, D):
+            for f in c.DESCRIPTOR.fields:
+                if f.is_repeated:
+                    tgt, src = getattr(c, f.name), getattr(D, f.name)
+                    if len(src) > len(tgt):
+                        if f.type == FieldDescriptor.TYPE_MESSAGE:
+                            for i in range(len(tgt), len(src)):
+                                tgt.add().CopyFrom(src[i])
+                        else:
+                            for i in range(len(tgt), len(src)):
+                                tgt.append(src[i])
+                    if f.type == FieldDescriptor.TYPE_MESSAGE:
+                        for item in tgt:
+                            walk(item, d_of(type(item)))
+                elif f.type == FieldDescriptor.TYPE_MESSAGE:
+                    if c.HasField(f.name):
+                        walk(getattr(c, f.name), getattr(D, f.name))
+                    else:
+                        getattr(c, f.name).CopyFrom(getattr(D, f.name))
+                elif f.type == FieldDescriptor.TYPE_BYTES:
+                    # 定长 byte[N]（proto 单个 bytes）：短于物化默认 → 补尾
+                    dv, v = getattr(D, f.name), getattr(c, f.name)
+                    if len(dv) > len(v):
+                        setattr(c, f.name, bytes(v) + bytes(dv)[len(v):])
+
+        def norm(m):
+            c = type(m)()
+            c.CopyFrom(m)
+            walk(c, d_of(type(m)))
+            return c
+
+        def pval(v):
+            """ROS2 值 → 纯 Python（array/ndarray/np 标量归一）。"""
+            if isinstance(v, (bytes, bytearray)):
+                return bytes(v)
+            if isinstance(v, str) or isinstance(v, bool):
+                return v
+            if hasattr(v, "tolist"):          # array.array / ndarray / np 标量
+                return v.tolist()
+            if hasattr(v, "item"):
+                try:
+                    return v.item()
+                except Exception:
+                    return v
+            if isinstance(v, (list, tuple)):
+                return [pval(x) for x in v]
+            if hasattr(v, "get_fields_and_field_types"):
+                return onorm(v)
+            return v
+
+        def onorm(o):
+            if isinstance(o, RosMsgNode):
+                return o.to_dict()
+            return {k: pval(getattr(o, k))
+                    for k in o.get_fields_and_field_types()}
+
+        def check(P, ros2_type, cls, mode):
+            p = P()
+            if mode == "filled":
+                _scan_fill(p, ros2_type)
+            obj1 = rev.convert(p)
+            if native:
+                assert type(obj1) is cls, f"obj1 {type(obj1)} != {cls}"
+            else:
+                assert isinstance(obj1, RosMsgNode), f"回退失败: {type(obj1)}"
+            back = fwd.convert(obj1)
+            assert type(back) is P, f"back {type(back)} != {P}"
+            n = norm(p)
+            assert n.SerializeToString() == back.SerializeToString(), (
+                f"proto 级不守恒\n--- norm(orig) ---\n{n}\n--- back ---\n{back}")
+            obj2 = rev.convert(back)
+            assert type(obj2) is type(obj1)
+            a, b = onorm(obj1), onorm(obj2)
+            if a != b:
+                diff = {k: (a.get(k), b.get(k))
+                        for k in set(a) | set(b) if a.get(k) != b.get(k)}
+                raise AssertionError(f"对象级不守恒: {diff}")
+
+        fails, checked = [], 0
+        for ros2_type in sorted(reg._ros2_name_to_proto):
+            cls = load_ros2_class(ros2_type)
+            if native and cls is None:
+                continue
+            P = reg.get_proto_class(ros2_type)
+            for mode in ("default", "filled"):
+                checked += 1
+                try:
+                    check(P, ros2_type, cls, mode)
+                except Exception as e:
+                    fails.append(f"{ros2_type}[{mode}]: {type(e).__name__}: {e}")
+        return fails, checked
+
+    f1, n1 = run_pass(ProtoToRos2Converter(reg), native=True)
+    f2, n2 = run_pass(ProtoToRos2Converter(reg, prefer_ros2=False), native=False)
+    assert not f1 and not f2, (
+        f"{len(f1) + len(f2)} 个失败:\n" + "\n".join((f1 + f2)[:8]))
+    print(f"  native {n1} + fallback {n2} 共 {n1 + n2} 项检查全部通过")
+    # ⚠️ native=0 不是"通过"，是本机没装 ROS2（load_ros2_class 全 None）→
+    # 原生路径一项都没跑到。必须显式标出来，否则这条扫描会长期假绿。
+    if n1 == 0:
+        print("  ⚠️ 原生路径 0 项：本机 import 不到 ROS2 消息包，"
+              "原生形态（array.array / numpy 容器 / 定长断言）未被覆盖 —— "
+              "要在装了 ROS2 的机器上跑才有意义")
+    print("  ✅ 全类型回环 OK\n")
 
 
 def _as_bytes(v):
@@ -536,6 +859,8 @@ if __name__ == "__main__":
 
     test_type_mapping_and_fallback_tree()
     test_roundtrip_multiple_types()
+    test_edge_field_roundtrip()
+    test_all_registered_types_roundtrip()
     test_native_or_fallback()
     test_entrypoints_and_errors()
     test_zmq_end_to_end()
