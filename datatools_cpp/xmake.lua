@@ -183,10 +183,15 @@ end
 
 if has_config("ecal") and not is_plat("linux") then
     -- eCAL 是本机预装（xrepo 包只做探测/链接，见 xmake-repo packages/e/ecal），
-    -- system = true 走包里的 on_fetch，直接返回 D:/Programs/eCAL（或 ECAL_DIR）。
+    -- system = true 走包里的 on_fetch。安装根取 ECAL_HOME（未设时包内回退 D:/Programs/eCAL）。
     -- Linux 走系统 deb（Ubuntu 22.04: ecal 6.1.1，头/库都在系统默认路径），
     -- 直接 add_syslinks，见 target 内 eCAL 分支；不引入 xrepo ecal 包。
-    add_requires("ecal", {system = true})
+    local ecal_opts = {system = true}
+    local ecal_home = os.getenv("ECAL_HOME")
+    if ecal_home and ecal_home ~= "" then
+        ecal_opts.configs = {installdir = ecal_home}
+    end
+    add_requires("ecal", ecal_opts)
 end
 
 if has_config("source") then
@@ -259,8 +264,8 @@ local function setup_protoc(target)
         -- is_plat 尚未就绪，is_host 才是可靠的（本机 host=windows）。
         -- 逐个尝试 .exe / 无后缀，避免 is_* 判错导致漏配。
         local pkg = target:pkg("ecal")
-        local ecal_dir = os.getenv("ECAL_DIR")
-        local root = (ecal_dir and ecal_dir ~= "") and ecal_dir
+        local ecal_home = os.getenv("ECAL_HOME")
+        local root = (ecal_home and ecal_home ~= "") and ecal_home
             or (pkg and pkg:installdir()) or nil
         if root then
             local names = is_host("windows") and {"protoc.exe", "protoc"}
@@ -276,7 +281,7 @@ local function setup_protoc(target)
                 print("eCAL protoc 未找到（%s/bin/protoc*），将回退到 PATH 查找", root)
             end
         else
-            print("无法定位 eCAL 安装根（ECAL_DIR 未设置且 ecal 包未提供 installdir），protoc 将回退 PATH")
+            print("无法定位 eCAL 安装根（ECAL_HOME 未设置且 ecal 包未提供 installdir），protoc 将回退 PATH")
         end
     else
         -- 非 eCAL Windows/macOS: protoc 直接取自已装好的 protobuf-cpp installdir，

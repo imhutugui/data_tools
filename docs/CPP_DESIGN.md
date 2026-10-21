@@ -273,7 +273,7 @@ public:
 
 `google/protobuf/runtime_version.h` 是 protobuf **3.12+** 才有的头；eCAL 3.11.4 的头**没有**它，
 而 3.12+ 的 protoc 生成的 `.pb.h` 会 `#include` 它 → `C1083`。
-因此 eCAL 模式下 `xmake.lua` 的 `on_load` 必须把 protoc 指向 `ECAL_DIR/bin/protoc.exe`
+因此 eCAL 模式下 `xmake.lua` 的 `on_load` 必须把 protoc 指向 `ECAL_HOME/bin/protoc.exe`
 （已修：按 `is_host("windows")` 选后缀、逐后缀尝试；protoc 是 **host 工具**，不能用 `is_plat`）。
 
 ### 4.3 链接 `/MD`
