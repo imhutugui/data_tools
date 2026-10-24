@@ -4,9 +4,9 @@
 -- 支持平台: Ubuntu / macOS / Windows
 --
 -- 常用命令:
---   xmake f -m release                 # 默认: ZMQ 后端 + 静态库 + 单元自检
+--   xmake f -m release                 # 默认: ZMQ 后端 + 动态库 + 单元自检
 --   xmake f -m release --ws=y --ecal=y # 三后端全开
---   xmake f -m release --shared=y      # 构建共享库（Windows 下即 DLL）
+--   xmake f -m release --shared=n      # 退回静态库（此时 gencode 靠 whole-archive）
 --   xmake build                        # 编译
 --   xmake e2e                          # 跑测试（Python 驱动，见 tests/run_tests.py）
 --
@@ -51,8 +51,8 @@ option("ws",      {default = false, showmenu = true,
                    description = "Enable WebSocket (Foxglove v1) backend via Boost.Beast"})
 option("tls",     {default = true,  showmenu = true,
                    description = "Enable wss:// (TLS) for WsSubscriber when --ws=y (needs OpenSSL)"})
-option("shared",  {default = false, showmenu = true,
-                   description = "Build datatools_cpp as a shared library instead of static"})
+option("shared",  {default = true,  showmenu = true,
+                   description = "Build datatools_cpp as a shared library (default); --shared=n falls back to static"})
 option("source",   {default = true,  showmenu = true,
                    description = "Enable data source layer (ROS1 bag / MCAP readers + converters)"})
 option("proto_autogen", {default = true, showmenu = true,
@@ -92,6 +92,26 @@ local _proto_opt = get_config("proto_src_dir")
 local PROTO_SRC_DIR = path.normalize(((_proto_opt and _proto_opt ~= "") and _proto_opt
     or path.join(os.scriptdir(), "../proto/ros2_std")))
 
+-- 跨盘符分支（2026-10-21，slam_common 以 includes() 把本文件拉进其构建图时实测）：
+-- 下方 PROTO_ROOT_FOR_RULE 的存在理由要求 proto 源文件可相对 projectdir 解析 ——
+-- xmake 的 target:autogenfile（core/project/target.lua:1646）算 obj 路径与
+-- protobuf.cpp rule 的 --cpp_out（rules/protobuf/proto.lua:126）必须同源。
+-- 同盘时 path.relative(proto, projectdir) 给出 "..\proto\ros2_std"，gsub 消毒
+-- 成 "__\proto\ros2_std"，两侧自洽；一旦 proto 与 projectdir 跨盘符（本仓 E:、
+-- slam_common C:），path.relative 原样返回绝对路径 → PROTO_ROOT_FOR_RULE 带盘符
+-- → path.join(build\.gens\...\rules\protobuf\, "E:\...")，mkdir 直接报
+--   cannot create directory: ...\protobuf\E:\source\projects\data_tools\proto\ros2_std
+-- 解法（描述期沙箱只读——os.mkdir/cp/exec/touch/io 均不可用，镜像拷贝走不通）：
+-- 跨盘时令 proto_autogendir = PROTO_SRC_DIR，命中 autogenfile 的 startswith
+-- 分支（target.lua:1651：relativedir = "gens/<源子路径>"，干净且不触发绝对路径
+-- 的 hash 化），proto_rootdir 传 "gens" 后 protoc 的 --cpp_out 与 compile 的
+-- 输入落在同一目录，-I 用绝对 PROTO_SRC_DIR（protoc 接受绝对 -I）。
+-- 代价：生成码落进源码树 proto/ros2_std/gens/（仓库 .gitignore 已忽略）。
+local _proto_rel = path.relative(PROTO_SRC_DIR, os.projectdir())
+local _proto_cross_drive = _proto_rel == nil
+    or _proto_rel:find(":", 1, true) ~= nil
+local PROTO_AUTOGENDIR = _proto_cross_drive and PROTO_SRC_DIR or nil
+
 -- 仓库自带的预生成代码（历史路径: <proto_root>/gen）
 local _prebuilt_opt = get_config("proto_prebuilt_dir")
 local PROTO_PREBUILT_DIR = (_prebuilt_opt and _prebuilt_opt ~= "") and _prebuilt_opt
@@ -101,10 +121,19 @@ local PROTO_PREBUILT_DIR = (_prebuilt_opt and _prebuilt_opt ~= "") and _prebuilt
 -- xmake 用「源文件目录」算生成路径，并在 core/project/target.lua:1684 做
 --     relativedir = relativedir:gsub("%.%.", "__")
 -- 把 .. 消毒成 __（防止生成路径越出 build 目录）；而 --cpp_out 用的是
--- proto.lua:115 的 path.join(rootdir, proto_rootdir) 纯字符串拼接，不做消毒。
+-- proto.lua:126 的 path.join(rootdir, proto_rootdir) 纯字符串拼接，不做消毒。
 -- 两者必须落到同一个目录，所以这里传的值也得是「同样消毒后」的形式。
+-- 跨盘时改用 proto_autogendir 方案（见上方 _proto_cross_drive 注释）：
+-- proto_rootdir = "gens"，protoc 的 -I 用绝对 PROTO_SRC_DIR。
 local PROTO_SRC_REL = path.relative(PROTO_SRC_DIR, os.projectdir()) or PROTO_SRC_DIR
-local PROTO_ROOT_FOR_RULE = PROTO_SRC_REL:gsub("%.%.", "__")
+local PROTO_ROOT_FOR_RULE, PROTO_I_FLAG
+if _proto_cross_drive then
+    PROTO_ROOT_FOR_RULE = "gens"
+    PROTO_I_FLAG = PROTO_SRC_DIR
+else
+    PROTO_ROOT_FOR_RULE = PROTO_SRC_REL:gsub("%.%.", "__")
+    PROTO_I_FLAG = PROTO_SRC_REL
+end
 
 -- 统一日志 lpp (Log++, ETHZ ASL, BSD-3, header-only) 位于仓库根 thirdparty/lpp，
 -- 与 standalone_odometry / tf2_zmq 共用同一份副本（单一事实来源）。
@@ -170,8 +199,26 @@ if not has_config("ecal") then
     -- GNU ld 单向扫描链不过（verify_linux 实测 19 个 undefined reference，
     -- 手动 -Wl,--start-group 重链可过，即 §8 缺陷 A）。系统 protobuf 是 .so，
     -- 无静态库序问题；protoc 与 runtime 同源，版本天然一致。Windows/macOS 维持 xrepo。
+    -- ⚠️ shared = true 是**动态库改造的硬前提**（2026-10-24），不是可选项：
+    --    protobuf 的描述符池 DescriptorPool::internal_generated_pool() 与
+    --    MessageFactory::generated_factory() 都是 libprotobuf 里的进程级单例。
+    --    静态 protobuf 下，每个 DLL / 可执行文件各自链进一份 → 进程里有 N 个
+    --    互不相通的池。后果之一：datatools_cpp.dll 里 new_message_by_name 造出的
+    --    Message 交给 .exe 侧代码用（GetReflection / DynamicMessageFactory）时，
+    --    两侧运行时对同一对象的内部状态理解不一致 → 实测 0xC0000005 崩在
+    --    fill 套件（generic_test）。改 .so/.dll 后全进程只有一份运行时，问题消失。
+    --    xmake-repo 的 protobuf-cpp 在 Windows 上会顺带定义 PROTOBUF_USE_DLLS，
+    --    头文件与生成码自动切到 dllimport，无需手工加宏。
     if not is_plat("linux") then
-        add_requires("protobuf-cpp", {system = false})
+        add_requires("protobuf-cpp", {system = false, configs = {shared = true}})
+        -- ⚠️ abseil **故意保持静态**：做成 DLL 后 protoc.exe 会依赖另一个包
+        --    bin 目录里的 absl_*.dll，而 xmake 调 protoc 时不带那个目录
+        --    （os.setenv 在 on_load 里不可用，见 setup_protoc 注释），
+        --    实测 protoc 直接 0xC0000135 起不来。静态链进 libprotobuf.dll /
+        --    protoc.exe 则万事大吉（Windows 默认搜索可执行文件所在目录）。
+        --    ⚠️ 必须**显式**写 shared = false：只删掉 add_requireconfs 是不够的，
+        --       xmake 会把上一次解析到的 abseil 变体留在配置里，protobuf 不会重编。
+        add_requireconfs("protobuf-cpp.abseil", {system = false, configs = {shared = false}})
     end
 end
 
@@ -250,12 +297,31 @@ end
 --   Linux      → 系统 /usr/bin/protoc
 --   非 eCAL WM → xrepo protobuf-cpp 的 protoc
 local function setup_protoc(target)
+    -- ⚠️ protoc.exe 在 protobuf 改成**共享库**后自带 DT_NEEDED
+    --    （libprotobuf.dll / libprotoc.dll / abseil 等），直接 runv 就是
+    --    0xC0000135 STATUS_DLL_NOT_FOUND（2026-10-24 实测）。
+    --    xmake 调 protoc 时不走包的 addenv("PATH")，必须自己把它的 bin
+    --    目录加进 PATH。放在取到路径之后统一处理，三条分支都覆盖。
+    --    ⚠️ os.setenv 在某些 xmake 作用域里不暴露（实测 on_load 里为 nil，
+    --       3.1.2），所以做能力探测：拿不到就跳过，靠"DLL 与 protoc 同目录"
+    --       这条 Windows 默认搜索规则兜底（abseil 因此保持静态链接，
+    --       否则 protoc 需要 abseil 的 DLL，而它在另一个包的 bin 里，够不着）。
+    local _set_protoc = function (p)
+        target:data_set("protobuf.protoc", p)
+        if os.setenv then
+            local dir = path.directory(p)
+            local old = os.getenv("PATH") or ""
+            if not old:find(dir, 1, true) then
+                os.setenv("PATH", dir .. (is_host("windows") and ";" or ":") .. old)
+            end
+        end
+    end
     if is_plat("linux") then
         if not os.isfile("/usr/include/google/protobuf/message.h") then
             raise("system protobuf not found: sudo apt install libprotobuf-dev protobuf-compiler")
         end
         if os.isfile("/usr/bin/protoc") then
-            target:data_set("protobuf.protoc", "/usr/bin/protoc")
+            _set_protoc("/usr/bin/protoc")
         end
     elseif has_config("ecal") then
         -- eCAL 自带 protoc（与 eCAL 的 protobuf 头/lib 同为 3.11.4）。
@@ -276,7 +342,7 @@ local function setup_protoc(target)
                 if os.isfile(p) then found = p; break end
             end
             if found then
-                target:data_set("protobuf.protoc", found)
+                _set_protoc(found)
             else
                 print("eCAL protoc 未找到（%s/bin/protoc*），将回退到 PATH 查找", root)
             end
@@ -291,7 +357,7 @@ local function setup_protoc(target)
             local protoc = path.join(pkg:installdir(), "bin",
                                      is_plat("windows") and "protoc.exe" or "protoc")
             if os.isfile(protoc) then
-                target:data_set("protobuf.protoc", protoc)
+                _set_protoc(protoc)
             else
                 print("protobuf-cpp 未提供 protoc（%s），将回退到 PATH 查找", protoc)
             end
@@ -300,27 +366,234 @@ local function setup_protoc(target)
 end
 
 -- ============================================================================
--- protobuf 生成代码（独立静态库）
+-- gencode 的 DLL 边界（Windows + 动态库专用 rule，2026-10-24）
 -- ----------------------------------------------------------------------------
--- 为什么独立成库 + 下游 whole_archive：通用转换器（proto_fill.cpp 的
--- convert_generic）通过 DescriptorPool::generated_pool()->FindMessageTypeByName()
--- 在运行时按字符串名查找任意类型，不做任何链接期符号引用。若 gencode 与后端/数据源
--- 混在同一个静态库里，MSVC/GNU ld 会按"未引用即丢弃"把没被符号引用的 .pb.obj 踢出
+-- protoc 生成的类**没有任何导出宏**，而消费方（datatools_cpp.dll 自己也算）
+-- 要正确拿到 vtable(`??_7...`) / typeinfo(`??_R0?AV...`) / `_class_data_`
+-- 必须带 __declspec(dllimport)：这些全是**数据**符号，MSVC 导入库只给
+-- `__imp_xxx`，不写 dllimport 就解析到导入地址表槽位本身 —— 于是构造对象、
+-- 虚调用（SerializeAsString → GetMetadata）、dynamic_cast 全读到垃圾指针 → AV。
+-- 影响面不止"消费方 dynamic_cast"：datatools_cpp.dll 的 fast path 直接
+-- `new PointCloud2()` 一样炸（vtable 同样要从 protos.dll 导入）。
+--
+-- protoc 唯一的注入点是 --cpp_out 的 `dllexport_decl=` 参数。xmake 内置
+-- protobuf.cpp rule 把 `--cpp_out=<dir>` 写死在 rules/protobuf/proto.lua:132，
+-- proto_flags 只能在后面追加；追加第二条会踩两个坑：
+--   * 同目录 → protoc 报 "Tried to write the same file twice"；
+--   * 挂第二条 rule 在 preparecmd 阶段重跑 → 实测**本 rule 的 hook 排在内置
+--     之前**，仍会被内置紧接着覆盖回去；
+--   * 挪到 buildcmd 阶段重跑 → 与并行编译抢 Imu.pb.h，Permission denied。
+-- 所以这里直接**自己实现这条 rule**（照抄内置 proto.lua 的三段逻辑，唯一把
+-- dllexport_decl 拼进 --cpp_out）。静态形态仍走内置 rule，行为一字不变。
+-- ============================================================================
+rule("datatools.proto_cpp")
+    add_deps("c++")
+    set_extensions(".proto")
+
+    -- 与 rules/protobuf/proto.lua:66-91 的 load() 等价：
+    -- 把生成目录挂进 includedirs（public 时传播给下游）+ 注册 objectfile。
+    after_load(function (target)
+        local sourcebatch = target:sourcebatches()["datatools.proto_cpp"]
+        for _, sourcefile_proto in ipairs(sourcebatch and sourcebatch.sourcefiles or {}) do
+            local fc = target:fileconfig(sourcefile_proto) or {}
+            local rootdir = (fc.proto_autogendir and fc.proto_autogendir ~= "")
+                and fc.proto_autogendir
+                or path.join(target:autogendir(), "rules", "protobuf")
+            local filename = path.basename(sourcefile_proto) .. ".pb.cc"
+            local sourcefile_cx = target:autogenfile(sourcefile_proto,
+                {rootdir = rootdir, filename = filename})
+            local sourcefile_dir = fc.proto_rootdir
+                and path.join(rootdir, fc.proto_rootdir)
+                or path.directory(sourcefile_cx)
+            target:add("includedirs", sourcefile_dir, {public = fc.proto_public})
+            table.insert(target:objectfiles(), target:objectfile(sourcefile_cx))
+        end
+    end)
+
+    -- 与 proto.lua:101-172 的 buildcmd_pfile() 等价，只多一个 dllexport_decl。
+    on_preparecmd_file(function (target, batchcmds, sourcefile_proto, opt)
+        local protoc = target:data("protobuf.protoc")
+        if not protoc then
+            raise("datatools.proto_cpp: protoc 未配置（setup_protoc 没跑到？）")
+        end
+        local fc = target:fileconfig(sourcefile_proto) or {}
+        local rootdir = (fc.proto_autogendir and fc.proto_autogendir ~= "")
+            and fc.proto_autogendir
+            or path.join(target:autogendir(), "rules", "protobuf")
+        local outdir = fc.proto_rootdir and path.join(rootdir, fc.proto_rootdir)
+            or rootdir
+        local args = {
+            path(sourcefile_proto),
+            "-I" .. (fc.proto_rootdir or path.directory(sourcefile_proto)),
+            "--cpp_out=" .. outdir
+        }
+        if target:data("datatools.proto_dllexport") then
+            args[3] = "--cpp_out=dllexport_decl=DATATOOLS_PROTOS_API:" .. outdir
+        end
+        if fc.proto_flags then table.join2(args, fc.proto_flags) end
+        batchcmds:mkdir(outdir)
+        batchcmds:show_progress(opt.progress,
+            "${color.build.object}compiling.proto.c++ %s", sourcefile_proto)
+        batchcmds:vrunv(protoc, args)
+
+        local filename = path.basename(sourcefile_proto) .. ".pb.cc"
+        local sourcefile_cx = target:autogenfile(sourcefile_proto,
+            {rootdir = rootdir, filename = filename})
+        batchcmds:add_depfiles(sourcefile_proto)
+        batchcmds:set_depcache(target:dependfile(sourcefile_cx))
+        batchcmds:set_depmtime(os.mtime(sourcefile_cx))
+    end)
+
+    -- 与 proto.lua:174-229 的 buildcmd_cxfile() 等价。
+    on_buildcmd_file(function (target, batchcmds, sourcefile_proto, opt)
+        local fc = target:fileconfig(sourcefile_proto) or {}
+        local rootdir = (fc.proto_autogendir and fc.proto_autogendir ~= "")
+            and fc.proto_autogendir
+            or path.join(target:autogendir(), "rules", "protobuf")
+        local filename = path.basename(sourcefile_proto) .. ".pb.cc"
+        local sourcefile_cx = target:autogenfile(sourcefile_proto,
+            {rootdir = rootdir, filename = filename})
+        local sourcefile_dir = fc.proto_rootdir
+            and path.join(rootdir, fc.proto_rootdir)
+            or path.directory(sourcefile_cx)
+        local objectfile = target:objectfile(sourcefile_cx)
+        batchcmds:show_progress(opt.progress,
+            "${color.build.object}compiling.proto.$(mode) %s", sourcefile_cx)
+        batchcmds:compile(sourcefile_cx, objectfile,
+            {configs = {includedirs = sourcefile_dir}})
+        batchcmds:add_depfiles(sourcefile_proto)
+        batchcmds:set_depcache(target:dependfile(objectfile))
+        batchcmds:set_depmtime(os.mtime(objectfile))
+    end)
+rule_end()
+
+-- ============================================================================
+-- protobuf 生成代码（独立库；动态库形态下即 libdatatools_protos）
+-- ----------------------------------------------------------------------------
+-- 为什么独立成库：通用转换器（proto_fill.cpp 的 convert_generic）通过
+-- DescriptorPool::generated_pool()->FindMessageTypeByName() 在运行时按字符串名
+-- 查找任意类型，不做任何链接期符号引用。若 gencode 与后端/数据源混在同一个
+-- **静态**库里，MSVC/GNU ld 会按"未引用即丢弃"把没被符号引用的 .pb.obj 踢出
 -- 最终镜像，其静态描述符注册不执行，FindMessageTypeByName 返回 null。
--- 把 gencode 单独成库、下游用 whole_archive 强制全量链入，所有描述符才都可用
--- （否则只有被手写转换器显式 #include 并引用符号的类型才会被链入）。
--- 注意：任何消费通用转换器的二进制都必须 whole_archive 本库——见 proto_fill.hpp。
+-- 独立成库后两种形态都能保证"全量可见"，但机制不同：
+--   * 静态（--shared=n）：下游必须用 whole_archive 强制全量链入
+--     （否则只有被手写转换器显式 #include 并引用符号的类型才会被链入），
+--     见 datatools_add_target —— 任何消费通用转换器的二进制都得这么做。
+--   * 动态（默认）：加载即全量可见，描述符注册天然完整，
+--     whole_archive 全都不需要 —— 而且**不能用**（会重复注册，见下）。
+-- 注意：--shared=n 时仍适用旧契约，见 proto_fill.hpp。
 target("datatools_protos")
-    set_kind("static")
+    -- 动态 / 静态由 --shared 决定（2026-10-24）。
+    --
+    -- 为什么现在可以做成 DLL（此前不行）：
+    --   protobuf 运行时已改为**共享库**（见依赖段注释）。描述符池
+    --   `DescriptorPool::internal_generated_pool()` 是 libprotobuf 里的进程级
+    --   单例 —— 全进程只有一份 libprotobuf.dll/.so，就只有一个池，
+    --   gencode 放在哪个模块里注册都是同一个池，动态库之间不会"各注册各的"。
+    --
+    -- 反过来，为什么**必须**做成 DLL 而不是继续静态 + whole-archive：
+    --   池唯一之后，同一批 .pb.cc 若在 DLL 与可执行文件里各链一份，
+    --   静态注册会执行两次 → 同一文件在池里重复 → protobuf 内部
+    --   GOOGLE_CHECK 失败直接中止进程（实测 0xC0000409，2026-10-24）。
+    --   所以动态库化之后，gencode 在进程里**只能有一份**，
+    --   消费方改为从 DLL 导入符号，whole-archive 全部取消。
+    set_kind(has_config("shared") and "shared" or "static")
+    -- 符号导出：**不挂** export_all（扫 .obj 生成 .def）。gencode 的导出交给
+    -- protoc 的 dllexport_decl（见下方三步走），原因：.def 方案对 protobuf 36.x
+    -- 的 inline setter 无解 —— 简单字段的 setter/mutable_ 生成在 .pb.h 里
+    -- （inline），.pb.cc 自己不调用就不会生成符号，.def 扫描扫不到；
+    -- 而消费方带 dllimport 又会强制引用 `__imp_set_height` 之类 → LNK2019
+    -- （22 个，2026-10-24 实测）。dllexport 类则会让 MSVC **无条件生成**全部
+    -- inline 成员（含从未调用的），导出链路完整。
+    -- 非 Windows 平台无宏注入（rule 只在 Windows 传 dllexport_decl），
+    -- ELF/Mach-O 默认全可见，行为不变。
+    if has_config("shared") then
+        -- 动态库之间不继承可执行文件的 RUNPATH，必须自带搜索路径，否则
+        -- datatools_cpp.so 找不到同目录的 libdatatools_protos.so。
+        add_rpathdirs(is_plat("macosx", "iphoneos") and "@loader_path" or "$ORIGIN")
+    end
+    -- Windows + 动态库：protobuf 运行时的 3 个 DLL 必须与产物同目录。
+    -- 链接器不搬运行时 DLL，缺了全部 exe 一律 0xC0000135 STATUS_DLL_NOT_FOUND
+    -- （2026-10-24 实测）。xmake 没有"自动复制运行时 DLL"的内置行为，这里
+    -- after_build 从 protobuf-cpp 包的 bin/ 拷到 targetdir —— 所有 target 共用
+    -- 一个输出目录，拷一次全链路（datatools_protos.dll / datatools_cpp.dll /
+    -- 各测试与示例 exe）都能直接跑，不必手工 cp 或配 PATH。
+    -- 只在 shared + Windows 做：静态形态 protobuf 静态链入、不依赖这些 DLL；
+    -- 非 Windows 靠上面的 rpathdirs($ORIGIN) 已解决。
+    -- ⚠️ abseil 保持静态链接（共享会让 protoc.exe 起不来，见顶部依赖注释），
+    --    所以这里只有 3 个；哪天 abseil 改共享，这个列表要跟着加。
+    if has_config("shared") and is_plat("windows") then
+        after_build(function (target)
+            local pkg = target:pkg("protobuf-cpp")
+            local bindir = pkg and path.join(pkg:installdir(), "bin")
+            if not bindir or not os.isdir(bindir) then
+                return
+            end
+            for _, dll in ipairs({"libprotobuf.dll", "libutf8_range.dll",
+                                  "libutf8_validity.dll"}) do
+                local src = path.join(bindir, dll)
+                if os.isfile(src) then
+                    os.cp(src, path.join(target:targetdir(), dll))
+                end
+            end
+        end)
+    end
+
+    -- ----------------------------------------------------------------
+    -- gencode 跨 DLL 边界（Windows，2026-10-24 实测，非常容易漏）
+    -- ----------------------------------------------------------------
+    -- protoc 生成的类**没有导出宏**，而消费方（datatools_cpp.dll 自己也算）
+    -- 要正确拿到 vtable(`??_7...`) / typeinfo(`??_R0?AV...`) / `_class_data_`
+    -- 必须带 __declspec(dllimport)：这些都是**数据**符号，MSVC 导入库只给
+    -- `__imp_xxx`，不写 dllimport 就解析到导入地址表槽位本身 —— 于是
+    -- 构造对象、虚调用（SerializeAsString → GetMetadata）、dynamic_cast
+    -- 全部读到垃圾指针 → AV（实测 0xC0000005 / 0xC0000409）。
+    --   注意影响面不止"消费方做 dynamic_cast"：datatools_cpp.dll 的 fast path
+    --   直接 `new PointCloud2()` 一样炸（vtable 也得从 protos.dll 导入）。
+    --
+    -- 三步走：
+    --   1) protoc 加 `--cpp_out=dllexport_decl=DATATOOLS_PROTOS_API:`
+    --      → 生成 `class DATATOOLS_PROTOS_API Imu final : ...`。
+    --      注入方式见 rule("datatools.proto_cpp")：内置 protobuf.cpp rule
+    --      插不进参数，只能自写一条 rule 复刻它的 buildcmd。
+    --   2) 本 target（构建 protos.dll）把该宏定义成 **__declspec(dllexport)**：
+    --      MSVC 对 dllexport 类会**无条件生成全部 inline 成员**（.pb.h 里的
+    --      setter/mutable_ 之类，哪怕 .pb.cc 自己从不调用），导出链路完整。
+    --      ⚠️ 这里不能置空 + 靠 export_all 的 .def 兜底：inline 成员在 .pb.cc
+    --      里未被调用就不生成符号，.def 扫不到，消费方 dllimport 引用
+    --      `__imp_set_height` 直接 LNK2019（22 个，2026-10-24 实测）。
+    --      也**不能再挂 export_all**：dllexport 与 .def 重复导出 → LNK4197。
+    --   3) 消费方定义成 `__declspec(dllimport)`：由 datatools_cpp 以 public
+    --      define 传播（见该 target 同款注释）。
+    -- ⚠️ 只在动态库形态下传 dllexport_decl：静态形态所有代码在同一模块，
+    --    生成的类不带宏，此时再定义宏反而编不过。
+    -- ----------------------------------------------------------------
+    if has_config("shared") and is_plat("windows") then
+        add_defines("DATATOOLS_PROTOS_API=__declspec(dllexport)")
+    end
 
     on_load(function (target)
         setup_protoc(target)
+        -- ⚠️ 同一 target 上写两个 on_load 后者会**覆盖**前者（setup_protoc 就没了），
+        --    所以标记只能塞进这一个。供自写 rule 判断是否拼 dllexport_decl
+        --    （rule 的 hook 里读不到 target 作用域外的 option）。
+        if has_config("shared") and is_plat("windows") then
+            target:data_set("datatools.proto_dllexport", true)
+        end
     end)
 
-    add_rules("protobuf.cpp")
+    -- 动态库 + Windows：换用自写 rule 以便给 protoc 传 dllexport_decl
+    -- （rule("datatools.proto_cpp") 的注释里有完整来龙去脉）。
+    -- 静态形态继续用内置 rule，行为一字不变。
+    local _proto_rules = (has_config("shared") and is_plat("windows"))
+        and {"datatools.proto_cpp"} or {"protobuf.cpp"}
+    add_rules(table.unpack(_proto_rules))
     add_files(path.join(PROTO_SRC_DIR, "**.proto"), {
         proto_rootdir = PROTO_ROOT_FOR_RULE,
-        proto_flags = {"-I" .. PROTO_SRC_REL},
+        -- 跨盘时指向 proto 源根本身（命中 autogenfile 的 startswith 分支）；
+        -- 同盘为 nil，rule 用默认 autogendir，行为与此前完全一致。
+        proto_autogendir = PROTO_AUTOGENDIR,
+        proto_flags = {"-I" .. PROTO_I_FLAG},
         -- public: 生成的 .pb.h 路径与 protobuf 运行时头都要传播给下游 target，
         -- 否则 datatools_cpp 的手写转换器 / tests 里 #include "sensor_msgs/msg/Imu.pb.h"
         -- 会 C1083。
@@ -336,7 +609,11 @@ target("datatools_protos")
     if has_config("ecal") then
         -- path.normalize: 独立构建时 ../proto 在 projectdir 外，未归一化的 ..
         -- 会让相对路径混乱（同 PROTO_SRC_DIR 处注释）。
-        local SLAM_PROTO_DIR = path.normalize(path.join(os.scriptdir(), "../proto"))
+        -- _ensure_local_proto: 跨盘符时（slam_common includes() 本文件）镜像进
+        -- projectdir/build/.proto_src/proto；否则 SLAM_PROTO_REL 带盘符，
+        -- proto_rootdir 拼出非法 build 路径（与 ros2_std 同款，2026-10-21 实测）。
+        local SLAM_PROTO_DIR = _ensure_local_proto(
+            path.normalize(path.join(os.scriptdir(), "../proto")), "proto")
         local SLAM_PROTO_REL = path.relative(SLAM_PROTO_DIR, os.projectdir())
         add_files(path.join(SLAM_PROTO_DIR, "slam_common/**/*.proto"), {
             proto_rootdir = SLAM_PROTO_REL:gsub("%.%.", "__"),
@@ -367,6 +644,20 @@ target("datatools_protos")
 
 target("datatools_cpp")
     set_kind(has_config("shared") and "shared" or "static")
+    -- 符号导出（2026-10-24）：Windows 下由 xmake 扫描本 target 的全部 .obj
+    -- 自动生成 export_all.def，链接器据此产出 .dll + 导入库 .lib —— 源码里
+    -- 不需要任何 __declspec(dllexport)，export_classes=true 连 C++ 类
+    -- （构造/析构/成员函数/vtable/RTTI）一起导出。
+    -- ⚠️ 该规则内部 assert(target:is_shared())，所以只能挂在动态库形态上；
+    --    非 Windows 平台规则内部直接 return（ELF/Mach-O 默认全可见）。
+    -- ⚠️ 与 /GL（全程序优化）互斥：/GL 产出的 .obj 不是完整 COFF，
+    --    dumpbin 读不出符号表。本项目 release 用 optimize=fastest（/O2），
+    --    不含 /GL；若以后改成 smallest（/O1 /GL）必须同时关掉本规则。
+    if has_config("shared") then
+        add_rules("utils.symbols.export_all", {export_classes = true})
+        -- 运行期定位同目录的 libdatatools_protos.so / libdatatools_cpp.so。
+        add_rpathdirs(is_plat("macosx", "iphoneos") and "@loader_path" or "$ORIGIN")
+    end
 
     on_load(function (target)
         -- 校验放在这里：xmake.lua 顶层沙箱没有 raise()/assert()。
@@ -470,6 +761,19 @@ target("datatools_cpp")
     -- 本库通过 add_deps 拿到生成的 .pb.h 头（public 传播），链接时只按引用拉取
     -- 被显式 #include 的类型；全量链入由消费通用转换器的 target 用 whole_archive 负责。
     add_deps("datatools_protos")
+    -- 消费方（含本库自己，fast path 直接 new PointCloud2）必须带 dllimport：
+    -- typeinfo / vtable 是数据符号，导入库只给 __imp_xxx，不声明就解析到
+    -- 导入地址表槽位 → 构造/虚调用/dynamic_cast 读到垃圾 → AV。
+    -- public 传播给所有下游（tests / examples / slam_common）。
+    -- 构建 protos.dll 时该宏为空（见 datatools_protos 里的注释）。
+    if has_config("shared") and is_plat("windows") then
+        add_defines("DATATOOLS_PROTOS_API=__declspec(dllimport)", {public = true})
+    end
+    -- gencode 现在是独立的动态库（protos 不再静态链进本库），全量可见、
+    -- gencode 现在是独立的动态库（protos 不再静态链进本库），全量可见、
+    -- 只注册一次；消费方从它的导入库取符号，无需 /WHOLEARCHIVE。
+    -- （--shared=n 时 protos 回到静态形态，whole-archive 由消费方负责，
+    --  见 datatools_add_target 里的同款处理。）
 
     -- ----------------------------------------------------------------
     -- 平台宏
@@ -599,6 +903,13 @@ target("datatools_cpp")
 -- 示例与测试
 -- ============================================================================
 
+-- datatools_protos 是否编成动态库（与 target 里的判据必须逐字一致）：
+-- 动态库形态下 gencode 在进程里只有一份（protos.dll/.so），消费方导入即可，
+-- 任何 whole-archive 都会让静态注册跑两遍 → protobuf 重复注册直接中止进程。
+local function _protos_is_shared()
+    return has_config("shared")
+end
+
 -- 示例/测试统一链接库 + 公共运行时依赖。
 -- whole_archive_protos: 消费通用转换器（按字符串名查任意 proto）的 target 必须
 -- 全量链入 datatools_protos，否则未被符号引用的 gencode 被链接器丢弃。
@@ -612,12 +923,29 @@ local function datatools_add_target(name, kind, files, extra_packages, whole_arc
         set_kind(kind)
         add_files(files)
         add_deps("datatools_cpp")
-        -- 额外依赖（如 source 测试自己需要压一个 lz4 chunk）
+        -- 运行期定位同目录的 libdatatools_cpp.so / libdatatools_protos.so。
+        -- Linux 默认不搜索可执行文件所在目录，缺这条就是
+        -- "libdatatools_cpp.so: cannot open shared object file"。
+        if has_config("shared") then
+            if not is_plat("windows") then
+                add_rpathdirs(is_plat("macosx", "iphoneos") and "@loader_path" or "$ORIGIN")
+            end
+            -- protos 是 datatools_cpp 的**非 public** 依赖，链接行不会自动带上；
+            -- 而 exe 直接 #include "sensor_msgs/msg/Imu.pb.h" 并构造消息，
+            -- 必须显式依赖一次才能拿到它的导入库（Linux 上是
+            -- "DSO missing from command line"）。
+            add_deps("datatools_protos")
+        end
+        -- 额外依赖（如 source 测试自己需要压一个 lz4 chunk）。
+        -- ⚠️ 库改成动态库后，库 target 上的**私有**包（lz4 / sqlite3 / zstd /
+        -- openssl）不再随 add_deps 传播给可执行文件 —— 静态库时代是靠链接行
+        -- 直接带过去的。凡是 exe 源码自己直接调这些库符号的，必须在这里显式声明。
         if extra_packages then
-            add_packages(extra_packages)
+            add_packages(table.unpack(table.wrap(extra_packages)))
         end
         -- 通用转换器需要全量 gencode（见 datatools_protos target 注释）。
-        if whole_archive_protos then
+        -- protos 已是动态库时（非 Windows + --shared）不需要、也不能 whole-archive。
+        if whole_archive_protos and not _protos_is_shared() then
             if is_plat("windows") then
                 add_ldflags("/WHOLEARCHIVE:datatools_protos.lib", {force = true})
             elseif is_plat("macosx", "iphoneos") then
@@ -681,7 +1009,10 @@ end
 
 -- 数据源层自检: datatools_cpp_source_test [builtin | bag <f> | mcap <f>]
 if has_config("tests") and has_config("source") then
-    datatools_add_target("datatools_cpp_source_test", "binary", "tests/test_source.cpp", "lz4")
+    -- sqlite3: test_source.cpp 自己调 sqlite3_* 造 db3 夹具；动态库化后库的
+    --          私有依赖不再传播到可执行文件，必须显式声明（见 helper 注释）。
+    datatools_add_target("datatools_cpp_source_test", "binary", "tests/test_source.cpp",
+                         {"lz4", "sqlite3"})
 end
 
 -- 通用转换器自检: rosmsg 类型解析 + 通用 CDR/ROS1 解码（Step 2/3）。
@@ -744,7 +1075,8 @@ if has_config("tests") and has_config("ws") then
     datatools_add_target("datatools_cpp_ws_subscriber_test", "binary", "tests/test_ws_subscriber.cpp")
 end
 
--- R5 背压·消费端 ack 客户端自检（协议对拍 + 非阻塞 + EOF 不回）。
+-- R5 背压·消费端 ack 客户端自检（协议对拍 + 非阻塞 + 每一条帧各回一条 ack；
+-- 2026-10-14 载荷级格式去掉 EOF 控制帧后不再有 EOF 特例，d1aa4ef）。
 -- 只在 zmq 配置下注册：AckClient 头文件对非 zmq 构建直接 #error。
 if has_config("tests") and has_config("zmq") then
     datatools_add_target("datatools_cpp_ack_test", "binary", "tests/test_ack_client.cpp")

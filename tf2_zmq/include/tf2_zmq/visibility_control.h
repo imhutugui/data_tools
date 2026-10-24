@@ -16,7 +16,12 @@
     #define TF2_ZMQ_EXPORT __attribute__ ((dllexport))
     #define TF2_ZMQ_IMPORT __attribute__ ((dllimport))
   #else
-    #define TF2_ZMQ_EXPORT __declspec(dllexport)
+    // 2026-10-24：导出改由 xmake 规则 utils.symbols.export_all 生成的 .def 负责
+    // （扫 .obj 自动导出，含 C++ 类）。这里若再写 dllexport，同一符号会被
+    // dllexport 与 .def 各导出一次 → 链接期刷屏 LNK4197。
+    // IMPORT 必须保留：MSVC 对数据符号（vtable / RTTI / 静态成员）只在声明了
+    // dllimport 时才去取导入地址表里的 __imp_ 版本，否则 LNK2001。
+    #define TF2_ZMQ_EXPORT
     #define TF2_ZMQ_IMPORT __declspec(dllimport)
   #endif
   #ifdef TF2_ZMQ_BUILDING_DLL

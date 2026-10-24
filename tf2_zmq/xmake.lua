@@ -27,8 +27,8 @@ end
 -- 选项
 -- ============================================================================
 
-option("shared",   {default = false, showmenu = true,
-                    description = "Build tf2_zmq as a shared library instead of static"})
+option("shared",   {default = true,  showmenu = true,
+                    description = "Build tf2_zmq as a shared library (default); --shared=n falls back to static"})
 option("examples", {default = true,  showmenu = true,
                     description = "Build the examples/ targets"})
 option("proto_autogen", {default = true, showmenu = true,
@@ -107,7 +107,12 @@ local TF2_PROTO_STEMS = {
 --   zeromq: libzmq3-dev（cppzmq 只是 zmq.hpp 头文件，系统包自带）。
 -- Linux 上不引入任何 xrepo 包。
 if not is_plat("linux") then
-    add_requires("protobuf-cpp", {system = false})
+    -- ⚠️ shared = true 与 datatools_cpp 同理由：进程里必须只有一份 protobuf
+    --    运行时（描述符池是 libprotobuf 的进程级单例，静态链 = 每个模块一份）。
+    --    详见 datatools_cpp/xmake.lua 依赖段注释。
+    add_requires("protobuf-cpp", {system = false, configs = {shared = true}})
+    -- abseil 保持静态，理由同 datatools_cpp（共享 abseil 会让 protoc.exe
+    -- 找不到另一个包 bin 目录里的 absl_*.dll）。
     add_requires("protoc",       {system = false})
     add_requires("zeromq",       {system = false})
     add_requires("cppzmq",       {system = false})
@@ -119,6 +124,16 @@ end
 
 target("tf2_zmq")
     set_kind(has_config("shared") and "shared" or "static")
+    -- 符号导出（2026-10-24）：Windows 下由 xmake 扫全部 .obj 自动生成
+    -- export_all.def → 链接器产出 .dll + 导入库，源码不需要 __declspec。
+    -- export_classes=true 连 C++ 类（vtable / RTTI / 成员函数）一起导出。
+    -- ⚠️ 规则内部 assert(is_shared())，只能挂在动态库形态上；非 Windows 平台
+    --    规则直接 return（ELF/Mach-O 默认全可见）。
+    if has_config("shared") then
+        add_rules("utils.symbols.export_all", {export_classes = true})
+        -- 运行期定位同目录的 libtf2_zmq.so / .dylib。
+        add_rpathdirs(is_plat("macosx", "iphoneos") and "@loader_path" or "$ORIGIN")
+    end
 
     -- 源码
     add_files("src/*.cpp")
@@ -187,6 +202,10 @@ target("tf2_zmq")
     -- ----------------------------------------------------------------
     -- 符号导出
     -- visibility_control.h 的三态设计：STATIC / BUILDING_DLL / 默认(import)
+    -- ⚠️ 2026-10-24：BUILDING_DLL 分支对应的 TF2_ZMQ_EXPORT 已在头文件里
+    --    置空（导出交给 utils.symbols.export_all 生成的 .def），这里只管开关。
+    --    消费方仍然走 dllimport —— MSVC 对数据符号（vtable/RTTI/静态成员）
+    --    只在声明 dllimport 时才取导入地址表，不声明会 LNK2001。
     -- ----------------------------------------------------------------
     if has_config("shared") then
         add_defines("TF2_ZMQ_BUILDING_DLL")             -- 库自身 → dllexport
@@ -236,6 +255,10 @@ if has_config("examples") then
             set_kind("binary")
             add_files("examples/" .. name .. ".cpp")
             add_deps("tf2_zmq")
+            -- 运行期定位同目录的 libtf2_zmq.so / .dylib（Linux 不搜 exe 所在目录）。
+            if has_config("shared") and not is_plat("windows") then
+                add_rpathdirs(is_plat("macosx", "iphoneos") and "@loader_path" or "$ORIGIN")
+            end
             -- protobuf/zmq 在 Linux 走系统库，链接由 tf2_zmq 的 syslinks 传播。
             if not is_plat("linux") then
                 add_packages("protobuf-cpp", "zeromq", "cppzmq")

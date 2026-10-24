@@ -9,6 +9,18 @@
 //   * 不支持的类型：convert 返回 false（两次），clear_warned 可调
 //
 // 退出码: 0 全部通过；1 有失败。
+//
+// ⚠️ 判定"产出的是哪个 proto 类型"一律走 **描述符全名**
+//    （`msg->GetDescriptor()->full_name()`），不要 dynamic_cast 到生成类
+//    （sensor_msgs::msg::pb::Imu 等），字段一律走 protobuf 反射读。
+//    原因（2026-10-24 动态库化后实测）：MSVC 的导入库对**数据**符号只有
+//    `__imp_xxx` —— 生成类的 vtable（`??_7...`）与 typeinfo（`??_R0?AV...`）
+//    都是数据。消费方不写 __declspec(dllimport) 就解析到导入地址表槽位本身，
+//    于是构造对象 / dynamic_cast / 虚调用拿到的是垃圾指针 → AV。
+//    而 protoc 生成的类没有导出宏可用（xmake 内置 protobuf.cpp rule 插不进
+//    --cpp_out=dllexport_decl=），详见 datatools_cpp/xmake.lua 里的"已知限制"。
+//    反射路径完全不接触生成类的 vtable/typeinfo，跨 DLL 安全。
+//    本文件因此**不再 include 任何 .pb.h**（只依赖 protobuf 运行时头）。
 
 #include <datatools_cpp/transform/generic.hpp>
 #include <datatools_cpp/transform/convert.hpp>
@@ -23,10 +35,6 @@
 
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/message.h>
-
-#include <sensor_msgs/msg/Imu.pb.h>
-#include <sensor_msgs/msg/PointCloud2.pb.h>
-#include <std_msgs/msg/Header.pb.h>
 
 namespace {
 
@@ -133,6 +141,47 @@ bool get_double(const google::protobuf::Message* m, const std::string& path,
     if (!fd) return false;
     *out = lm->GetReflection()->GetDouble(*lm, fd);
     return true;
+}
+
+// ---- 类型判定：按描述符全名，不做 dynamic_cast（理由见文件头注释）----
+bool is_type(const google::protobuf::Message* m, const std::string& full_name) {
+    return m != nullptr && m->GetDescriptor()->full_name() == full_name;
+}
+
+bool get_u32(const google::protobuf::Message* m, const std::string& path,
+             uint32_t* out) {
+    const google::protobuf::Message* lm = nullptr;
+    const auto* fd = resolve_leaf(m, path, lm);
+    if (!fd) return false;
+    *out = lm->GetReflection()->GetUInt32(*lm, fd);
+    return true;
+}
+
+bool get_i32(const google::protobuf::Message* m, const std::string& path,
+             int32_t* out) {
+    const google::protobuf::Message* lm = nullptr;
+    const auto* fd = resolve_leaf(m, path, lm);
+    if (!fd) return false;
+    *out = lm->GetReflection()->GetInt32(*lm, fd);
+    return true;
+}
+
+bool get_str(const google::protobuf::Message* m, const std::string& path,
+             std::string* out) {
+    const google::protobuf::Message* lm = nullptr;
+    const auto* fd = resolve_leaf(m, path, lm);
+    if (!fd || fd->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_STRING)
+        return false;
+    *out = lm->GetReflection()->GetString(*lm, fd);
+    return true;
+}
+
+/// repeated 字段长度；不是 repeated 或路径不存在 → -1。
+int repeated_size(const google::protobuf::Message* m, const std::string& path) {
+    const google::protobuf::Message* lm = nullptr;
+    const auto* fd = resolve_leaf(m, path, lm);
+    if (!fd || !fd->is_repeated()) return -1;
+    return lm->GetReflection()->FieldSize(*lm, fd);
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -247,18 +296,25 @@ int run_registry_tests() {
             make_raw("livox_ros_driver2/CustomMsg", "ros1", payload);
         std::unique_ptr<google::protobuf::Message> out;
         check(registry.convert(raw, out), "registry: ros1 CustomMsg 转换成功");
-        auto* pcl = dynamic_cast<sensor_msgs::msg::pb::PointCloud2*>(out.get());
-        check(pcl != nullptr, "registry: ros1 CustomMsg → PointCloud2");
-        if (pcl) {
-            check(pcl->width() == 2 && pcl->point_step() == 20 &&
-                      pcl->fields_size() == 5,
+        check(is_type(out.get(), "sensor_msgs.msg.pb.PointCloud2"),
+              "registry: ros1 CustomMsg → PointCloud2");
+        if (is_type(out.get(), "sensor_msgs.msg.pb.PointCloud2")) {
+            uint32_t width = 0, point_step = 0, nanosec = 0;
+            int32_t sec = 0;
+            check(get_u32(out.get(), "width", &width) && width == 2 &&
+                      get_u32(out.get(), "point_step", &point_step) &&
+                      point_step == 20 &&
+                      repeated_size(out.get(), "fields") == 5,
                   "registry: PointCloud2 宽度/步长/fields");
-            check(pcl->header().stamp().sec() == 1700000000 &&
-                      pcl->header().stamp().nanosec() == 500000,
+            check(get_i32(out.get(), "header.stamp.sec", &sec) &&
+                      sec == 1700000000 &&
+                      get_u32(out.get(), "header.stamp.nanosec", &nanosec) &&
+                      nanosec == 500000,
                   "registry: PointCloud2 header.stamp");
-            const std::string& blob = pcl->data();
+            std::string blob;
             float vals[3] = {0, 0, 0};
-            std::memcpy(vals, blob.data(), sizeof(vals));
+            if (get_str(out.get(), "data", &blob) && blob.size() >= sizeof(vals))
+                std::memcpy(vals, blob.data(), sizeof(vals));
             check(blob.size() == 40 && vals[0] == 1.0f && vals[1] == 2.0f &&
                       vals[2] == 3.0f,
                   "registry: PointCloud2 首点 xyz");
@@ -273,11 +329,14 @@ int run_registry_tests() {
         source::RawMessage raw = make_raw("sensor_msgs/Imu", "ros1", payload);
         std::unique_ptr<google::protobuf::Message> out;
         check(registry.convert(raw, out), "registry: ros1 Imu 转换成功");
-        auto* imu = dynamic_cast<sensor_msgs::msg::pb::Imu*>(out.get());
-        check(imu != nullptr, "registry: ros1 Imu → Imu proto");
-        if (imu) {
-            check(imu->angular_velocity().x() == 0.01 &&
-                      imu->linear_acceleration().z() == 1.0,
+        check(is_type(out.get(), "sensor_msgs.msg.pb.Imu"),
+              "registry: ros1 Imu → Imu proto");
+        if (is_type(out.get(), "sensor_msgs.msg.pb.Imu")) {
+            double avx = 0, laz = 0;
+            check(get_double(out.get(), "angular_velocity.x", &avx) &&
+                      avx == 0.01 &&
+                      get_double(out.get(), "linear_acceleration.z", &laz) &&
+                      laz == 1.0,
                   "registry: Imu fast path 数值");
         }
     }
@@ -290,10 +349,13 @@ int run_registry_tests() {
         source::RawMessage raw = make_raw("std_msgs/msg/Header", "cdr", payload);
         std::unique_ptr<google::protobuf::Message> out;
         check(registry.convert(raw, out), "registry: cdr Header 走兜底成功");
-        auto* hdr = dynamic_cast<std_msgs::msg::pb::Header*>(out.get());
-        check(hdr != nullptr, "registry: cdr Header → Header proto");
-        if (hdr) {
-            check(hdr->stamp().sec() == 1 && hdr->frame_id() == "abc",
+        check(is_type(out.get(), "std_msgs.msg.pb.Header"),
+              "registry: cdr Header → Header proto");
+        if (is_type(out.get(), "std_msgs.msg.pb.Header")) {
+            int32_t sec = 0;
+            std::string fid;
+            check(get_i32(out.get(), "stamp.sec", &sec) && sec == 1 &&
+                      get_str(out.get(), "frame_id", &fid) && fid == "abc",
                   "registry: Header 兜底字段值");
         }
     }
@@ -306,13 +368,13 @@ int run_registry_tests() {
         source::RawMessage raw = make_raw("sensor_msgs/msg/Imu", "cdr", payload);
         std::unique_ptr<google::protobuf::Message> out;
         check(registry.convert(raw, out), "registry: cdr Imu 走兜底成功");
-        auto* imu = dynamic_cast<sensor_msgs::msg::pb::Imu*>(out.get());
-        check(imu != nullptr, "registry: cdr Imu → Imu proto");
-        if (imu) {
+        check(is_type(out.get(), "sensor_msgs.msg.pb.Imu"),
+              "registry: cdr Imu → Imu proto");
+        if (is_type(out.get(), "sensor_msgs.msg.pb.Imu")) {
             double ox = 0, oz = 0;
-            check(get_double(imu, "orientation.x", &ox) && ox == 0.1,
+            check(get_double(out.get(), "orientation.x", &ox) && ox == 0.1,
                   "registry: cdr Imu 兜底含 orientation.x==0.1（fast path 不填）");
-            check(get_double(imu, "linear_acceleration.z", &oz) && oz == 1.0,
+            check(get_double(out.get(), "linear_acceleration.z", &oz) && oz == 1.0,
                   "registry: cdr Imu 兜底 linear_acceleration.z==1.0");
         }
     }
@@ -333,7 +395,7 @@ int run_registry_tests() {
         raw1.size = payload1.size();
         std::unique_ptr<google::protobuf::Message> out1;
         check(registry.convert(raw1, out1) &&
-                  dynamic_cast<sensor_msgs::msg::pb::Imu*>(out1.get()) != nullptr,
+                  is_type(out1.get(), "sensor_msgs.msg.pb.Imu"),
               "registry: 假 fast path 失败后 builtin 接手（ros1 Imu）");
 
         source::RawMessage raw2 =
@@ -343,7 +405,7 @@ int run_registry_tests() {
         raw2.size = payload2.size();
         std::unique_ptr<google::protobuf::Message> out2;
         check(registry.convert(raw2, out2) &&
-                  dynamic_cast<sensor_msgs::msg::pb::Imu*>(out2.get()) != nullptr,
+                  is_type(out2.get(), "sensor_msgs.msg.pb.Imu"),
               "registry: 假 fast path 失败后兜底接手（cdr Imu）");
     }
 

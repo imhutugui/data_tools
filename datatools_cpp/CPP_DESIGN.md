@@ -113,6 +113,18 @@
 >   已为 6 个公开类（`MessagePublisher` / `MessageConsumer` / `EcalPublisher` /
 >   `EcalConsumer` / `WsPublisher` / `WsSubscriber`）与 `ecal_runtime` 的 4 个自由函数加宏。
 >   静态库模式定义 `DATATOOLS_CPP_STATIC` 使宏展开为空，行为与迁移前一致。
+>
+>   > **2026-10-24 更新（库默认改为动态库）**：`datatools_cpp` 本体的导出改由
+>   > xmake 规则 `add_rules("utils.symbols.export_all", {export_classes = true})`
+>   > 负责 —— 链接前扫本库全部 `.obj` 自动生成 `export_all.def`，链接器据此产出
+>   > `.dll` + 导入库，源码里不再需要 `__declspec(dllexport)`。
+>   > 因此 `export.hpp` 的三态里**只剩静态库那一支有内容**：构建 DLL 与消费方
+>   > 两支都展开为空（写 dllexport 会与 .def 重复导出刷 LNK4197；写 dllimport
+>   > 会让"库内部从未实例化过的类"取不到 `__imp_` 而 LNK2019）。
+>   > 详见 `export.hpp` 文件头注释。
+>   > ⚠️ **例外：`datatools_protos`（gencode）不走 .def**，改用 protoc 的
+>   > `dllexport_decl` 注入 + 独立宏 `DATATOOLS_PROTOS_API`（protobuf 36.x 的
+>   > inline setter .def 扫不到，详见下方「动态库化」小节）。
 > - 🪟 **平台宏与系统库**：`WIN32_LEAN_AND_MEAN`（避免 `winsock.h` 与 `winsock2.h` 冲突）、
 >   `NOMINMAX`（避免 `windows.h` 的 min/max 宏破坏 `std::min/max`）、`_WIN32_WINNT=0x0601`；
 >   链接 `ws2_32` `mswsock`（Boost.Asio 需要）；MSVC 追加 `/utf-8`（源码含中文）
@@ -1063,7 +1075,7 @@ target("datatools_cpp")
 | Boost 查找 | CMake 4.x 移除 `FindBoost`，只能靠 Boost 自带 `BoostConfig.cmake` | `add_requires("boost")`，xrepo 保证版本与 config 可用 |
 | 依赖获取 | `apt` / `brew`，Windows 无对应物 | xrepo 三平台统一，Windows 走本地源码/预编译包 |
 | ZMQ 找不到 Config | Ubuntu 20.04 无 `ZMQConfig.cmake`，需手写 `find_path`/`find_library` | 不存在该问题，`zeromq` 包自带 `xmake.lua` |
-| 符号导出 | 无（Windows 上共享库链接必失败） | `export.hpp` + `DATATOOLS_CPP_API`，见 v0.14 变更说明 |
+| 符号导出 | 无（Windows 上共享库链接必失败） | v0.14：`export.hpp` + `DATATOOLS_CPP_API`；**2026-10-24 起本体改为 `utils.symbols.export_all`（`export_classes = true`）自动生成 .def；gencode（`datatools_protos`）为例外，走 protoc `dllexport_decl` + `DATATOOLS_PROTOS_API`**，见 v0.14 变更说明与「动态库化」小节 |
 | 平台宏 | 无 | Windows 分支统一 `add_defines("WIN32_LEAN_AND_MEAN","NOMINMAX","_WIN32_WINNT=0x0601")` + `add_syslinks("ws2_32","mswsock")` |
 
 **Windows 构建验证结果**（2026-09-20 本机实测，MSVC 14.51 / VS 2026，依赖全部走 xrepo）：
@@ -1080,6 +1092,74 @@ xmake build
 | tests（2 个 exe） | ✅ `datatools_cpp_unit_test` / `datatools_cpp_ws_subscriber_test` |
 | 运行时自检 | ✅ `[json-selftest] PASS (32 checks)`、`[proto-schema] 36/36 checks passed` |
 | 构建耗时 | 全量约 9 s（依赖已缓存）；冷构建含 proto 生成约 7 s |
+
+### 动态库化（2026-10-24，`--shared` 默认开；当日闭环，全测试转绿）
+
+库 target 全部改成 `set_kind("shared")`。符号导出按 target 分两路，**不能
+一刀切**（详见 xmake.lua 注释）：
+
+1. **`datatools_cpp` 本体：`add_rules("utils.symbols.export_all",
+   {export_classes = true})`** —— 链接前扫本库全部 `.obj` 自动生成
+   `export_all.def`，产出 `.dll` + 导入库，源码里不需要任何
+   `__declspec(dllexport)`。本库代码都是普通函数/类，.def 方案够用。
+2. **`datatools_protos`（gencode）：不能用 .def，改用 protoc 的
+   `dllexport_decl` 注入** —— protobuf 36.x 的简单字段 setter / `mutable_*`
+   生成在 `.pb.h` 里（inline），`.pb.cc` 自己不调用就不生成符号，.def 扫不到；
+   而消费方带 dllimport 会强制引用 `__imp_set_height` → **LNK2019 ×22**
+   （2026-10-24 实测）。dllexport 类则让 MSVC **无条件生成全部 inline 成员**
+   （含从未调用的），导出链路完整（实测 `?set_height@PointCloud2`、
+   `??_7` vtable、`_class_data_` 全部在导出表，共 1610 符号）。
+   - protoc 侧：自写 rule `datatools.proto_cpp`（复刻内置 `protobuf.cpp`
+     三段逻辑），唯一区别是拼 `--cpp_out=dllexport_decl=DATATOOLS_PROTOS_API:`。
+     内置 rule 把 `--cpp_out=<dir>` 写死，proto_flags 只能追加，追加第二条
+     同目录会报 "Tried to write the same file twice"。
+   - protos target 宏 = `__declspec(dllexport)`，消费方（`datatools_cpp`
+     以 public define 传播）= `__declspec(dllimport)`。
+   - ⚠️ protos 上**不能再挂 export_all**：dllexport 与 .def 重复导出 → LNK4197。
+   - ⚠️ 只在 shared + Windows 注入 dllexport_decl；静态形态所有代码同模块，
+     生成的类不带宏，此时定义宏反而编不过。
+
+连带硬约束：
+
+1. **protobuf 必须也是动态库**（`add_requires("protobuf-cpp", {configs={shared=true}})`）。
+   描述符池是 libprotobuf 的进程级单例，静态 protobuf 下每个 DLL/exe 各一份池；
+   且池唯一之后 gencode 若在多个模块里各链一份，重复注册会直接中止进程。
+   abseil **保持静态**：共享 abseil 会让 `protoc.exe` 找不到另一个包 bin 里的
+   `abseil_dll.dll`（xmake 调 protoc 时不带那个目录）。
+2. **`datatools_protos` 也改成动态库**，gencode 在进程里只有一份，
+   所有 `whole-archive` 全部取消（`--shared=n` 时才需要，靠
+   `_protos_is_shared()` 判据切换）。
+3. **`export.hpp` 的三态只剩静态那一支有内容**（见下）。
+4. **Windows 运行时 DLL 要自动搬**：`libprotobuf.dll` / `libutf8_range.dll` /
+   `libutf8_validity.dll` 链接器不复制，缺了全部 exe 一律
+   0xC0000135 STATUS_DLL_NOT_FOUND。`datatools_protos` 上挂 `after_build`
+   从 protobuf-cpp 包 `bin/` 拷到 targetdir（所有 target 共用一个输出目录，
+   拷一次全链路可跑）；非 Windows 靠 rpathdirs(`$ORIGIN`)。
+
+**2026-10-24 实测结论**：dynamic_cast / typeid 的 RTTI 数据导入坑（曾判"已知
+限制、回退 --shared=n"）已由上述 dllexport_decl 方案解决 ——
+`datatools_cpp_unit_test schema`（36/36）、`datatools_cpp_registry_test`（22
+checks，含 dynamic_cast）均转绿；9 套 C++ 测试（unit json/schema、logging、
+source、generic、crosscheck、registry、proto_to_cdr、ack）全过，C++ producer
+→ Python 裸 SUB 跨语言线格式字节级验证通过。
+
+**踩坑记录（构建期，极具迷惑性）**：
+
+- **`xmake f -c` 不清构建产物**：.objs/.gens 原样保留。自写 rule 复用了内置
+  rule 的同一 object 路径，depcache 命中 → 后加的 `add_defines` 不触发重编，
+  拿 10-01 的旧 .obj 链出新 DLL，导出表全空还以为"改动没生效"。
+  必须 `rm -rf build/.objs build/.gens` 再构建。
+- **`-P` 模式 build 目录跟随 cwd**：仓库根跑构建落在 `E:\work\data_tools\build\`
+  （陈旧旧战场），`datatools_cpp/` 下跑才落在 `datatools_cpp/build/`。
+- **Git Bash 的 `MSYSTEM=MINGW64` 泄漏进 cmd.exe** → xmake 误判
+  `mingw (x86_64)` → 包安装 "cannot get program for cc"；必须显式
+  `-p windows --host=windows`。
+- 陈旧导入库症状：新 `.dll`（08:17）配旧 `.lib`（06:46）→ 消费方 22 个
+  LNK2019，报错却指向"无法打开 .lib 以写入 .exp"。看到 DLL/.lib 时间戳不一致
+  先当构建产物不同步，别急着改代码。
+
+> ⚠️ 改 protobuf / abseil 的包配置后必须 `xmake f -c`（清配置重解析），
+> 否则 xmake 会继续用旧的包实例（实测 protoc 会拿到已删/不可用的那份）。
 
 **proto 代码生成**（v0.15 修正；跨项目共用 `.proto` 的标准写法）：
 
