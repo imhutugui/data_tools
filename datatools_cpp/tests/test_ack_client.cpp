@@ -10,7 +10,10 @@
 //   2. hello ack 是 start() 发出的第一条帧
 //   3. 对端没开 ack 通道时 ack() 不阻塞（跑在接收路径上，阻塞 = 自己制造死锁）
 //   4. stop() 之后 ack() 降级为 no-op、重复 stop 安全
-//   5. MessageConsumer 自动装配 ack，且 **EOF 控制帧不回 ack**
+//   5. MessageConsumer 自动装配 ack，且**每一条帧各回一条**（2026-10-14 起
+//      无 EOF 特例：载荷级格式去掉 EOF 控制帧后，少回一条会永久占住发布端
+//      在途额度，见 ack_client.hpp 协议第 4 条与 Python 侧
+//      test_ack_sent_after_callbacks_for_every_frame）
 //   6. ack_enabled=false 时明确不装配（对照：确认默认值确实生效）
 //
 // 退出码：0 全部通过；1 有失败
@@ -254,11 +257,11 @@ static void test_disabled_client() {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Part 3 — MessageConsumer 端到端：数据帧回 ack、EOF 不回
+// Part 3 — MessageConsumer 端到端：每一条帧各回一条 ack（2026-10-14 起无 EOF 特例）
 // ═══════════════════════════════════════════════════════════════
 
-static void test_consumer_acks_data_and_skips_eof() {
-    LOGF(I, "[6] MessageConsumer：数据帧回 ack，EOF 控制帧不回");
+static void test_consumer_acks_every_frame() {
+    LOGF(I, "[6] MessageConsumer：每一条帧（含 __eof topic 的普通帧）各回一条 ack");
     int data_port = 0, ack_port = 0;
     if (!pick_port_pair(&data_port, &ack_port)) {
         check(false, "取不到一对空闲端口");
@@ -317,8 +320,9 @@ static void test_consumer_acks_data_and_skips_eof() {
         pub.publish("/imu", payload, sizeof(payload),
                     static_cast<int64_t>(1000 + i));
     }
-    // EOF 控制帧（topic=__eof, schema_ver=0x00）—— 发布端 publish_eof 不经过
-    // acquire()，消费端也不应回 ack。
+    // topic=__eof 的普通帧：载荷级格式（d1aa4ef）下 EOF 控制帧已不存在，
+    // 这里发一条 __eof topic 的普通数据帧 —— 它同样占用发布端一格在途额度，
+    // 消费端也必须回 ack（少回一条额度就永久少一格）。
     pub.publish(datatools::EOF_TOPIC, nullptr, 0,
                 /*timestamp_ns=*/9999, datatools::SCHEMA_VERSION_EOF);
 
@@ -349,15 +353,17 @@ static void test_consumer_acks_data_and_skips_eof() {
           "应收到 " + std::to_string(kData) + " 条数据帧 ack，实际 " +
               std::to_string(data_acks));
 
-    // 给 EOF 的 ack（如果错误地发了）一个到货窗口
+    // 第 6 条帧（__eof topic）的 ack 也必须到：载荷级格式下没有 EOF 特例，
+    // 每一条帧各回一条（对齐 Python test_ack_sent_after_callbacks_for_every_frame，
+    // d1aa4ef）。正向判据给足到货窗口，避免把时序抖动误判成丢 ack。
     std::string extra;
-    const bool got_extra = recv_ack_frame(rx, &extra, 400);
-    check(!got_extra, "EOF 控制帧不应产生 ack（发布端 publish_eof 不 acquire）");
+    const bool got_extra = recv_ack_frame(rx, &extra, 2000);
+    check(got_extra, "__eof topic 的普通帧也必须回 ack（每一条帧各回一条）");
 
-    // 消费端应收到全部 kData+1 条（含 EOF）
+    // 消费端应收到全部 kData+1 条（含 __eof topic 帧）
     for (int i = 0; i < 50 && (int)got_topics.size() < kData + 1; ++i) msleep(20);
     check((int)got_topics.size() == kData + 1,
-          "消费端应收到 " + std::to_string(kData + 1) + " 条（含 EOF），实际 " +
+          "消费端应收到 " + std::to_string(kData + 1) + " 条（含 __eof topic 帧），实际 " +
               std::to_string(got_topics.size()));
     if (!got_topics.empty()) {
         check(got_topics.back() == datatools::EOF_TOPIC,
@@ -398,7 +404,7 @@ int main(int argc, char** argv) {
     test_ack_is_nonblocking_without_peer();
     test_stop_makes_ack_noop();
     test_disabled_client();
-    test_consumer_acks_data_and_skips_eof();
+    test_consumer_acks_every_frame();
     test_consumer_ack_disabled();
 
     LOGF(I, "------------------------------------------------------------");

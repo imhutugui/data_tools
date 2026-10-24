@@ -107,7 +107,8 @@ bool AckClient::start() {
     const bool ok = send_frame_locked(true);
     if (ok) {
         LOGF(I, "[ack-client] connected %s, hello ack sent "
-                "(ack data frames after processing; never ack EOF)",
+                "(ack every frame after processing; no EOF exception "
+                "since payload-level wire format, d1aa4ef)",
              ack_addr_.c_str());
     } else {
         LOGF(E, "[ack-client] hello ack send failed (%s) — publisher will "

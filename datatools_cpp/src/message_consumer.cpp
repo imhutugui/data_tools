@@ -32,7 +32,8 @@ struct MessageConsumer::Impl {
     std::vector<std::string> topics;
     MessageCallback callback;
 
-    // R5 背压：connect 发布端 ack 通道，数据帧处理完回一条（EOF 不回）
+    // R5 背压：connect 发布端 ack 通道，每一条帧处理完回一条（2026-10-14
+    // 载荷级格式起无 EOF 特例：EOF 控制帧的载体是已被去掉的 9 字节帧头）。
     bool ack_enabled = true;
     std::unique_ptr<AckClient> ack;
 

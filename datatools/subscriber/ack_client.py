@@ -29,9 +29,9 @@ datatools.subscriber.ack_client — R5 背压消费端 ack 客户端（协议另
 3. 此后**每处理完一条数据帧**回一条 ``pack_ack(seq)``（8B 大端）；
 4. ack 是计数令牌不是序号确认，``seq`` 发布端根本不校验，本地自增只为观测。
 
-**EOF 控制帧不回 ack** —— 发布端 ``publish_eof()`` 不经过 ``acquire()``
-（``zmq_backend.py`` / ``ecal_backend.py`` 均只在 ``publish()`` 里 acquire），
-回了会在途计数多减 1。
+**每一条帧都回 ack**（2026-10-14 起没有 EOF 特例）—— 载荷级格式把 EOF 控制帧
+整个拿掉了（它的载体是被去掉的 9 字节帧头）。少回一条会让发布端在途额度永久
+少一格，积够 ``max_inflight`` 就死锁；订阅表里查不到的 topic 同样占额度，也要回。
 
 用法::
 
@@ -180,7 +180,7 @@ class AckClient:
         if ok:
             _logger.info(
                 "[%s] ack 客户端已 connect %s 并发出 hello ack"
-                "（此后每处理完一条数据帧回一条；EOF 控制帧不回）",
+                "（此后每处理完一条帧回一条，含订阅表里查不到的 topic）",
                 self._owner, self._ack_addr)
         else:
             # 连不上 / 发不出去都不致命：发布端会走 ack_timeout fail-open，

@@ -1,10 +1,52 @@
 # data_tools 项目长期约定
 
+## C++ 库动态库化（2026-10-24，`--shared` 默认开；当日下午闭环）
+
+1. `datatools_cpp` / `datatools_protos` / `tf2_zmq` 默认 `set_kind("shared")`。
+   **`datatools_cpp` 本体** Windows 导出用 `add_rules("utils.symbols.export_all", {export_classes = true})`
+   （扫 .obj 生成 .def），源码里不写 `__declspec(dllexport)`。
+   **`datatools_protos`（gencode）是例外，不走 .def**，见第 6 条。
+2. **protobuf 必须共享**：`add_requires("protobuf-cpp", {configs={shared=true}})`；
+   描述符池是 libprotobuf 的进程级单例，静态 = 每个模块一份池。
+   **abseil 保持静态**（共享 abseil 会让 protoc.exe 起不来，0xC0000135）。
+3. **gencode 进程内只能一份**（protos 也 shared），池唯一后重复注册直接中止进程；
+   whole-archive 全部取消，`--shared=n` 才需要。
+4. `export.hpp` / `visibility_control.h` 三态里**只有静态那一支有内容**：
+   dllexport 与 .def 重复导出 → LNK4197；dllimport 会让"库内从未实例化的类"
+   （隐式 ctor/dtor，如 ConverterRegistry）LNK2019。
+5. shared target 加链接标志用 **`add_shflags`**（`add_ldflags` 被静默丢弃）。
+   库的**私有**包（lz4/sqlite3/openssl）不再传播给 exe，exe 自己要用得显式声明。
+6. **gencode 跨 DLL 边界（AV/LNK2019 已解）**：protos 用 protoc
+   `--cpp_out=dllexport_decl=DATATOOLS_PROTOS_API:`（自写 rule
+   `datatools.proto_cpp` 复刻内置 rule 才能注入；内置把 `--cpp_out` 写死），
+   protos 宏 = dllexport、消费方 = dllimport（public 传播）。
+   .def 方案对 protobuf 36.x 的 inline setter 无解（.pb.cc 不调用就不生成符号，
+   .def 扫不到；dllimport 强制 `__imp_set_height` → LNK2019 ×22）。
+   dllexport 让 MSVC 无条件生成全部 inline 成员，导出表 1610 符号。
+   protos 上**不能再挂 export_all**（LNK4197）。
+7. **Windows 运行时 DLL 不自动搬**：`datatools_protos` 挂 `after_build` 从
+   protobuf-cpp 包 bin/ 拷 libprotobuf.dll / libutf8_range.dll / libutf8_validity.dll
+   到 targetdir（shared+Windows），否则全部 exe 0xC0000135。
+8. 改包配置后必须 `xmake f -c`（**但它不清 .objs/.gens** —— 改宏/换 rule 后必须
+   `rm -rf build/.objs build/.gens`，否则 depcache 命中拿旧 .obj 链"新"DLL，
+   导出表全空极具迷惑性）。
+9. **build 目录跟随 cwd**：`-P` 模式仓库根构建落 `E:\work\data_tools\build\`
+   （陈旧旧战场），`datatools_cpp/` 下构建才落 `datatools_cpp/build/`。
+10. Git Bash 的 `MSYSTEM=MINGW64` 泄漏进 cmd.exe → xmake 误判 mingw →
+    "cannot get program for cc"；必须 `-p windows --host=windows`。
+11. 测试终态：`--shared=y` 默认 9 套 C++ 全绿（unit json/schema、logging、source、
+    generic、crosscheck、registry、proto_to_cdr、ack）+ Python test_ack_client 16 过；
+    C++ producer(DLL) → Python 裸 SUB 跨语言线格式字节级验证通过。
+12. **ros2_std 的 proto 字段号是 rosidl_adapter 生成的百万级大数**（如
+    Imu.header=242399333），不是 1-7；wire dump 解出奇怪字段号别当损坏。
+
 ## 背压（R5）与逐点时刻（R6.2）硬约定
 
 1. 背压语义 = 阻塞发布端不是丢弃。ZMQ/eCAL 共用 `datatools/backend/backpressure.py::AckBackpressure`，语义必须一致。
 2. 消费端 connect ack 通道后**先 `ff.pack_ack(0)` hello 再逐条回**（否则晚连上的消费端死锁）。`ack_timeout`(默认10s) 兜底 ERROR + fail-open。
-3. ack 是计数令牌不是序号确认（R3 帧 `[8B ts][1B ver][payload]` 无 seq 位），发布端按条数递减。
+3. ack 是计数令牌不是序号确认，发布端按条数递减。**每一条帧各回一条**
+   （2026-10-14 载荷级格式起无 EOF 特例：EOF 控制帧随帧头一起被去掉；少回一条
+   会让在途额度永久少一格，未订阅 topic 的帧也占额度、也要回）。
 4. eCAL 必须显式开背压 `--ecal-max-inflight`（v6.1.1 实测发 3000 条只活 2 条，发布端 0.008s 跑完不阻塞）；Python 绑定无 QOS 接口。
 5. R6.2 外推会丢点（越界 layer + line 锚点），返回数组比输入短，调用方必须用 `keep_mask` 同步裁剪其它列。**`max(t_off)` 必须 0.1s 量级；落在 1.0 附近 = 又写成归一化值。**
 6. 缺 line/ring 或 `time_mode=hw` 缺 time 字段 → 抛 `TimeExtrapError`，别静默返回全 0。判断有无 time 字段用 `parsed["has_time_field"]`（`len(time_offset)>0` 恒真，无字段时返回全 0 列表）。
@@ -12,11 +54,18 @@
 
 ⚠️ `test_backpressure.py` 负载下 flaky（慢消费端用例依赖真实墙钟，`ack_timeout` 被拖到降级）。**判回归先 `--ignore=datatools/tests/test_backpressure.py`。**
 
-## R3 统一帧格式（硬性）
+## 线格式（2026-10-14 d1aa4ef 起分两套，硬性）
 
-三后端（ZMQ / eCAL / WS-raw）统一 `[8B 大端 timestamp_ns][1B schema_ver][protobuf payload]`，入口 `datatools/backend/frame_format.py::pack_frame()`（`struct.pack(">qB", ts, ver)`），与 C++ `TS_PREFIX_SIZE`(8) 对齐。
-例外：Foxglove v1 走 `send_message(fid, ts, payload)` 原生字段。
-改线上格式时 **README 与 ARCHITECTURE 两份文档都要同步**（旧描述曾错留"ZMQ 未附加时间戳前缀"）。
+- **ZMQ / eCAL：载荷级裸 proto** —— `[topic frame][裸 proto payload]`，**无
+  `[8B ts][1B ver]` 帧头、无 EOF 控制帧**（时间戳在 proto 的 header.stamp 里；
+  流结束靠消费端空闲超时判定）。外部工具（eCAL Monitor / PlotJuggler）可直接按
+  schema 解。C++ 入口 `message_publisher.cpp::publish()`（frame[0]=topic、
+  frame[1]=裸字节），`publish_proto` **不得**再过 `pack_proto`（会叠加帧头）。
+- **WS-raw：仍保留 `[8B 大端 timestamp_ns][1B schema_ver][protobuf payload]`**
+  （Foxglove v1 走 `send_message(fid, ts, payload)` 原生字段，是第三种）。
+  入口 `datatools/backend/frame_format.py::pack_frame()`（`struct.pack(">qB", ts, ver)`）。
+- ⚠️ ros2_std 的 proto 字段号是 rosidl_adapter 生成的**百万级大数**，不是 1-7。
+- 改线上格式时 **README 与 ARCHITECTURE 两份文档都要同步**（旧描述曾错留"ZMQ 未附加时间戳前缀"）。
 
 ## 通用 ROS→Protobuf 转换（R8）详见 docs/GENERIC_ROS_CONVERTER.md
 
