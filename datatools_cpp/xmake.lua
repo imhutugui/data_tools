@@ -609,19 +609,40 @@ target("datatools_protos")
     if has_config("ecal") then
         -- path.normalize: 独立构建时 ../proto 在 projectdir 外，未归一化的 ..
         -- 会让相对路径混乱（同 PROTO_SRC_DIR 处注释）。
-        -- _ensure_local_proto: 跨盘符时（slam_common includes() 本文件）镜像进
-        -- projectdir/build/.proto_src/proto；否则 SLAM_PROTO_REL 带盘符，
-        -- proto_rootdir 拼出非法 build 路径（与 ros2_std 同款，2026-10-21 实测）。
-        local SLAM_PROTO_DIR = _ensure_local_proto(
-            path.normalize(path.join(os.scriptdir(), "../proto")), "proto")
-        local SLAM_PROTO_REL = path.relative(SLAM_PROTO_DIR, os.projectdir())
+        local SLAM_PROTO_DIR = path.normalize(path.join(os.scriptdir(), "../proto"))
+        -- 跨盘符处理：与上面 ros2_std 那段同一套做法（2026-10-21 实测）。
+        -- 原先这里调 `_ensure_local_proto()` 把 proto 镜进 build/.proto_src/ ——
+        -- 那个函数从来没存在过（描述期沙箱只读：os.mkdir/cp/exec/touch/io 全不
+        -- 可用，拷贝走不通），于是 `has_config("ecal")` 一为真就 raise
+        --   unknown interface: _ensure_local_proto()
+        -- 跨盘时改用 proto_autogendir = 源根 + proto_rootdir = "gens"：protoc 的
+        -- --cpp_out 与 compile 输入落在同一目录，-I 用绝对路径（protoc 接受）。
+        -- 代价：生成码落进源码树 proto/gens/（仓库 .gitignore 已忽略）。
+        local _slam_rel = path.relative(SLAM_PROTO_DIR, os.projectdir())
+        local _slam_cross = _slam_rel == nil
+            or _slam_rel:find(":", 1, true) ~= nil
         add_files(path.join(SLAM_PROTO_DIR, "slam_common/**/*.proto"), {
-            proto_rootdir = SLAM_PROTO_REL:gsub("%.%.", "__"),
-            proto_flags = {"-I" .. SLAM_PROTO_REL},
+            proto_rootdir = _slam_cross and "gens" or _slam_rel:gsub("%.%.", "__"),
+            -- 跨盘时指向 proto 源根本身（命中 autogenfile 的 startswith 分支）；
+            -- 同盘为 nil，rule 用默认 autogendir，行为与此前完全一致。
+            proto_autogendir = _slam_cross and SLAM_PROTO_DIR or nil,
+            proto_flags = {"-I" .. (_slam_cross and SLAM_PROTO_DIR or _slam_rel)},
             proto_public = true
         })
     end
 
+    -- ----------------------------------------------------------------
+    -- 反射入口（2026-10-26）：按 protobuf 全名取 FileDescriptorSet
+    -- ----------------------------------------------------------------
+    -- 必须编进**本 target**：`DescriptorPool::generated_pool()` 是**每模块
+    -- 一份**（eCAL 自带的 protobuf 是静态库，没有 .dll），而生成码正是在这里
+    -- 注册的。把这个 TU 放到调用方去编，eCAL 构建下查到的就是空池 ——
+    -- webots_bridge 的 13 条类型声明全变成"生成码里查不到"（2026-10-26 实测），
+    -- 完整推演见 include/datatools_cpp/proto/descriptor_set.hpp 顶部注释。
+    -- 静态形态（--shared=n）下本 target 是静态库，符号跟着调用方一起链进去，
+    -- 行为不变（那时池本来就是调用方那份）。
+    add_files(path.join(os.scriptdir(), "src/proto/descriptor_set.cpp"))
+    add_includedirs(path.join(os.scriptdir(), "include"))
     -- /bigobj: protobuf 生成代码的段数容易超默认上限（MSVC 报 C1128）。
     if is_plat("windows") then
         add_cxflags("/bigobj", {force = true})
