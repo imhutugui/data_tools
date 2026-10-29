@@ -165,61 +165,68 @@ local LPP_DIR = path.join(os.scriptdir(), "../thirdparty/lpp")
 -- 不会静默换成另一套（版本不同的）库。
 -- 本项目当前没有被 vcpkg 接管，加这个是为了**锁死**，避免以后某次 xrepo
 -- 解析失败时悄悄换源。
--- protobuf 运行时的选择：
---   默认（无 eCAL）→ xrepo 的 protobuf-cpp + protoc；
---   --ecal=y      → 必须用 eCAL 自带的那一份（eCAL 安装树内含 google/protobuf
---                    头文件 + libprotobuf.lib + protoc.exe，ecal 包已通过
---                    sysincludedirs/linkdirs/PATH 导出）。两套 protobuf 混链会出
---                    LNK2019/2001（pb.cc 用 A 版头文件编译、链到 B 版运行时，
---                    internal 符号全对不上），所以 eCAL 开启时不引入 xrepo 版。
-if not has_config("ecal") then
-    -- ⚠️ 这里**故意不** add_requires("protoc")。
-    --
-    -- 背景：protobuf-cpp 从 22.0 起依赖 abseil
-    --   （packages/p/protobuf-cpp/xmake.lua:108-112），装机上已成功装好
-    --   abseil 20260107.1（两个 installdir，被 protobuf-cpp 36.0 的两个实例复用）。
-    --   但 `protoc` 包是 set_kind("binary") 的**空壳包**（on_install 为空），
-    --   它靠 `add_deps("protobuf-cpp")` 拿 protoc 可执行文件 —— 这会另起
-    --   **第三个** protobuf-cpp 实例，连带要装第三个 abseil（实例名 abseil#1），
-    --   而该实例的 CMake configure 在本机失败：
-    --       CMake Error at CMakeLists.txt:26 (project): CMAKE_CXX_COMPILER not found
-    --   失败发生在 configure 阶段，是 `--ws=y` 套件**唯一的阻塞点**。
-    --   （此前误记为"websockets API 变更 / 沙箱无网"——实测与 Python 侧无关，
-    --    tarball 也是已缓存的，根因就是这个多余实例。）
-    --
-    -- 解法：protoc 直接从已装好的 protobuf-cpp 的 installdir/bin 取
-    --   （tools 配置默认 ON，36.0 的 installdir 里确实有 protoc.exe），
-    --   在库 target 的 on_load 里用 target:data_set("protobuf.protoc", <path>) 传给
-    --   内置 rule（rules/protobuf/proto.lua:34 优先读这个 data key）。
-    --   好处：不新增包实例、不需要网络、protoc 与 runtime 版本天然一致。
-    --
-    -- R9/Linux（2026-09-26）：Linux 上一律改用**系统 protobuf**（libprotobuf-dev +
-    -- protobuf-compiler，Ubuntu 22.04 = 3.12.4，正是 eCAL deb 构建所用版本），
-    -- 不引入 xrepo protobuf-cpp —— 22+ 版本拖着 abseil（60+ 相互引用的静态库），
-    -- GNU ld 单向扫描链不过（verify_linux 实测 19 个 undefined reference，
-    -- 手动 -Wl,--start-group 重链可过，即 §8 缺陷 A）。系统 protobuf 是 .so，
-    -- 无静态库序问题；protoc 与 runtime 同源，版本天然一致。Windows/macOS 维持 xrepo。
-    -- ⚠️ shared = true 是**动态库改造的硬前提**（2026-10-24），不是可选项：
-    --    protobuf 的描述符池 DescriptorPool::internal_generated_pool() 与
-    --    MessageFactory::generated_factory() 都是 libprotobuf 里的进程级单例。
-    --    静态 protobuf 下，每个 DLL / 可执行文件各自链进一份 → 进程里有 N 个
-    --    互不相通的池。后果之一：datatools_cpp.dll 里 new_message_by_name 造出的
-    --    Message 交给 .exe 侧代码用（GetReflection / DynamicMessageFactory）时，
-    --    两侧运行时对同一对象的内部状态理解不一致 → 实测 0xC0000005 崩在
-    --    fill 套件（generic_test）。改 .so/.dll 后全进程只有一份运行时，问题消失。
-    --    xmake-repo 的 protobuf-cpp 在 Windows 上会顺带定义 PROTOBUF_USE_DLLS，
-    --    头文件与生成码自动切到 dllimport，无需手工加宏。
-    if not is_plat("linux") then
-        add_requires("protobuf-cpp", {system = false, configs = {shared = true}})
-        -- ⚠️ abseil **故意保持静态**：做成 DLL 后 protoc.exe 会依赖另一个包
-        --    bin 目录里的 absl_*.dll，而 xmake 调 protoc 时不带那个目录
-        --    （os.setenv 在 on_load 里不可用，见 setup_protoc 注释），
-        --    实测 protoc 直接 0xC0000135 起不来。静态链进 libprotobuf.dll /
-        --    protoc.exe 则万事大吉（Windows 默认搜索可执行文件所在目录）。
-        --    ⚠️ 必须**显式**写 shared = false：只删掉 add_requireconfs 是不够的，
-        --       xmake 会把上一次解析到的 abseil 变体留在配置里，protobuf 不会重编。
-        add_requireconfs("protobuf-cpp.abseil", {system = false, configs = {shared = false}})
-    end
+-- protobuf 运行时（与 --ecal 无关，2026-10-29）：
+--   Windows/macOS → xrepo 的 protobuf-cpp（**共享库**）+ 它自带的 protoc；
+--   Linux         → 系统 protobuf（libprotobuf-dev + protobuf-compiler）。
+--
+-- 为什么 --ecal 不再改变这个选择：eCAL 走本仓的本地 xrepo 包
+--   （thirdparty/xrepo/packages/e/ecal，注册见根 xmake.lua），那个包只提供
+--   ecal_core/ecal_core_c 与一棵隔离的 ecal/ 头，**不带** eCAL 自带的静态
+--   protobuf（libprotobuf.lib，3.11.4）与 ecal_*_pb 静态库。本仓对 eCAL 只用
+--   字节接口（CPublisher/CSubscriber/CService*），一个 eCAL protobuf 类型都不
+--   跨边界 —— 于是全进程只有一份 protobuf 运行时、一个 DescriptorPool，
+--   --ecal 只决定传输后端。
+--
+-- 反例（历史，2026-10 之前的形态）：让 eCAL 模式改用 eCAL 自带的那一份。
+--   两个后果：① 两套 protobuf 混链必炸（LNK2019/2001）；② 静态 protobuf 下
+--   每个 .dll/.exe 各有一份描述符池，跨模块反射查不到类型
+--   （兜底方案见 src/proto/descriptor_set.cpp 顶部注释）。
+-- ⚠️ 这里**故意不** add_requires("protoc")。
+--
+-- 背景：protobuf-cpp 从 22.0 起依赖 abseil
+--   （packages/p/protobuf-cpp/xmake.lua:108-112），装机上已成功装好
+--   abseil 20260107.1（两个 installdir，被 protobuf-cpp 36.0 的两个实例复用）。
+--   但 `protoc` 包是 set_kind("binary") 的**空壳包**（on_install 为空），
+--   它靠 `add_deps("protobuf-cpp")` 拿 protoc 可执行文件 —— 这会另起
+--   **第三个** protobuf-cpp 实例，连带要装第三个 abseil（实例名 abseil#1），
+--   而该实例的 CMake configure 在本机失败：
+--       CMake Error at CMakeLists.txt:26 (project): CMAKE_CXX_COMPILER not found
+--   失败发生在 configure 阶段，是 `--ws=y` 套件**唯一的阻塞点**。
+--   （此前误记为"websockets API 变更 / 沙箱无网"——实测与 Python 侧无关，
+--    tarball 也是已缓存的，根因就是这个多余实例。）
+--
+-- 解法：protoc 直接从已装好的 protobuf-cpp 的 installdir/bin 取
+--   （tools 配置默认 ON，36.0 的 installdir 里确实有 protoc.exe），
+--   在库 target 的 on_load 里用 target:data_set("protobuf.protoc", <path>) 传给
+--   内置 rule（rules/protobuf/proto.lua:34 优先读这个 data key）。
+--   好处：不新增包实例、不需要网络、protoc 与 runtime 版本天然一致。
+--
+-- R9/Linux（2026-09-26）：Linux 上一律改用**系统 protobuf**（libprotobuf-dev +
+-- protobuf-compiler，Ubuntu 22.04 = 3.12.4，正是 eCAL deb 构建所用版本），
+-- 不引入 xrepo protobuf-cpp —— 22+ 版本拖着 abseil（60+ 相互引用的静态库），
+-- GNU ld 单向扫描链不过（verify_linux 实测 19 个 undefined reference，
+-- 手动 -Wl,--start-group 重链可过，即 §8 缺陷 A）。系统 protobuf 是 .so，
+-- 无静态库序问题；protoc 与 runtime 同源，版本天然一致。Windows/macOS 维持 xrepo。
+-- ⚠️ shared = true 是**动态库改造的硬前提**（2026-10-24），不是可选项：
+--    protobuf 的描述符池 DescriptorPool::internal_generated_pool() 与
+--    MessageFactory::generated_factory() 都是 libprotobuf 里的进程级单例。
+--    静态 protobuf 下，每个 DLL / 可执行文件各自链进一份 → 进程里有 N 个
+--    互不相通的池。后果之一：datatools_cpp.dll 里 new_message_by_name 造出的
+--    Message 交给 .exe 侧代码用（GetReflection / DynamicMessageFactory）时，
+--    两侧运行时对同一对象的内部状态理解不一致 → 实测 0xC0000005 崩在
+--    fill 套件（generic_test）。改 .so/.dll 后全进程只有一份运行时，问题消失。
+--    xmake-repo 的 protobuf-cpp 在 Windows 上会顺带定义 PROTOBUF_USE_DLLS，
+--    头文件与生成码自动切到 dllimport，无需手工加宏。
+if not is_plat("linux") then
+    add_requires("protobuf-cpp", {system = false, configs = {shared = true}})
+    -- ⚠️ abseil **故意保持静态**：做成 DLL 后 protoc.exe 会依赖另一个包
+    --    bin 目录里的 absl_*.dll，而 xmake 调 protoc 时不带那个目录
+    --    （os.setenv 在 on_load 里不可用，见 setup_protoc 注释），
+    --    实测 protoc 直接 0xC0000135 起不来。静态链进 libprotobuf.dll /
+    --    protoc.exe 则万事大吉（Windows 默认搜索可执行文件所在目录）。
+    --    ⚠️ 必须**显式**写 shared = false：只删掉 add_requireconfs 是不够的，
+    --       xmake 会把上一次解析到的 abseil 变体留在配置里，protobuf 不会重编。
+    add_requireconfs("protobuf-cpp.abseil", {system = false, configs = {shared = false}})
 end
 
 if has_config("zmq") then
@@ -229,16 +236,18 @@ if has_config("zmq") then
 end
 
 if has_config("ecal") and not is_plat("linux") then
-    -- eCAL 是本机预装（xrepo 包只做探测/链接，见 xmake-repo packages/e/ecal），
-    -- system = true 走包里的 on_fetch。安装根取 ECAL_HOME（未设时包内回退 D:/Programs/eCAL）。
+    -- eCAL 走本仓的本地 xrepo 包（thirdparty/xrepo/packages/e/ecal，注册见根 xmake.lua）：
+    -- 只安装 core（ecal_core / ecal_core_c）+ 一棵**隔离**的 ecal/ 头，不带 eCAL
+    -- 自带的静态 protobuf 与 ecal_*_pb 静态库 —— 全仓 protobuf 因此统一到
+    -- protobuf-cpp 的同一份动态库（见上方注释）。
+    -- 安装根是包的 config rootdir，默认 ECAL_HOME，再退 D:/Programs/eCAL。
     -- Linux 走系统 deb（Ubuntu 22.04: ecal 6.1.1，头/库都在系统默认路径），
-    -- 直接 add_syslinks，见 target 内 eCAL 分支；不引入 xrepo ecal 包。
-    local ecal_opts = {system = true}
-    local ecal_home = os.getenv("ECAL_HOME")
-    if ecal_home and ecal_home ~= "" then
-        ecal_opts.configs = {installdir = ecal_home}
-    end
-    add_requires("ecal", ecal_opts)
+    -- 直接 add_syslinks，见 target 内 eCAL 分支；不引入这个包。
+    -- ⚠️ {system = false} 是必须的（2026-10-29 实测）：默认 system = nil 会先走
+    --    find_package("xmake::ecal") 的系统探测，那条路径会把包已经绝对化的
+    --    includedirs 再拼一次 installdir → <installdir>\<installdir>\include，
+    --    编译直接 C1083。与文件其他 add_requires 同理：只认 xrepo 安装的那一份。
+    add_requires("ecal", {system = false})
 end
 
 if has_config("source") then
@@ -290,18 +299,17 @@ end
 -- 读不到才 find_tool —— rules/protobuf/proto.lua:34）。抽成 helper 供多个 target 复用。
 -- ----------------------------------------------------------------------------
 -- ⚠️ 关键约束: protoc 版本必须与链接的 protobuf 运行时**头文件**一致，
--- 否则生成的 gencode 与运行时头不匹配 → 编译失败。最典型的坑：protobuf
--- ≥3.12 的 protoc 生成的 .pb.h 会 `#include "google/protobuf/runtime_version.h"`，
--- 而 eCAL 自带的 3.11.4 头里**没有**该文件 → C1083。
---   eCAL 模式  → eCAL 自带 protoc（3.11.4，与 eCAL 的 protobuf 头/lib 同源）
---   Linux      → 系统 /usr/bin/protoc
---   非 eCAL WM → xrepo protobuf-cpp 的 protoc
+-- 否则生成的 gencode 与运行时头不匹配 → 编译失败（典型报错：
+-- "This file was generated by a different version of protoc"）。
+--   Linux         → 系统 /usr/bin/protoc（与 libprotobuf.so 同源）
+--   Windows/macOS → xrepo protobuf-cpp 自带的 protoc（与运行时同包同版本）
+-- 与 --ecal 无关（2026-10-29）：eCAL 不再提供 protobuf，也不再提供 protoc。
 local function setup_protoc(target)
     -- ⚠️ protoc.exe 在 protobuf 改成**共享库**后自带 DT_NEEDED
     --    （libprotobuf.dll / libprotoc.dll / abseil 等），直接 runv 就是
     --    0xC0000135 STATUS_DLL_NOT_FOUND（2026-10-24 实测）。
     --    xmake 调 protoc 时不走包的 addenv("PATH")，必须自己把它的 bin
-    --    目录加进 PATH。放在取到路径之后统一处理，三条分支都覆盖。
+    --    目录加进 PATH。放在取到路径之后统一处理，两条分支都覆盖。
     --    ⚠️ os.setenv 在某些 xmake 作用域里不暴露（实测 on_load 里为 nil，
     --       3.1.2），所以做能力探测：拿不到就跳过，靠"DLL 与 protoc 同目录"
     --       这条 Windows 默认搜索规则兜底（abseil 因此保持静态链接，
@@ -323,34 +331,8 @@ local function setup_protoc(target)
         if os.isfile("/usr/bin/protoc") then
             _set_protoc("/usr/bin/protoc")
         end
-    elseif has_config("ecal") then
-        -- eCAL 自带 protoc（与 eCAL 的 protobuf 头/lib 同为 3.11.4）。
-        -- 必须用它生成 gencode（见上方版本匹配约束）。
-        -- ⚠️ protoc 是构建期**host** 工具，按 host 系统选后缀；on_load 阶段
-        -- is_plat 尚未就绪，is_host 才是可靠的（本机 host=windows）。
-        -- 逐个尝试 .exe / 无后缀，避免 is_* 判错导致漏配。
-        local pkg = target:pkg("ecal")
-        local ecal_home = os.getenv("ECAL_HOME")
-        local root = (ecal_home and ecal_home ~= "") and ecal_home
-            or (pkg and pkg:installdir()) or nil
-        if root then
-            local names = is_host("windows") and {"protoc.exe", "protoc"}
-                                         or {"protoc", "protoc.exe"}
-            local found
-            for _, nm in ipairs(names) do
-                local p = path.join(root, "bin", nm)
-                if os.isfile(p) then found = p; break end
-            end
-            if found then
-                _set_protoc(found)
-            else
-                print("eCAL protoc 未找到（%s/bin/protoc*），将回退到 PATH 查找", root)
-            end
-        else
-            print("无法定位 eCAL 安装根（ECAL_HOME 未设置且 ecal 包未提供 installdir），protoc 将回退 PATH")
-        end
     else
-        -- 非 eCAL Windows/macOS: protoc 直接取自已装好的 protobuf-cpp installdir，
+        -- Windows/macOS: protoc 直接取自已装好的 protobuf-cpp installdir，
         -- 不引入 protoc 空壳包（背景见顶部依赖注释）。
         local pkg = target:pkg("protobuf-cpp")
         if pkg then
@@ -649,11 +631,9 @@ target("datatools_protos")
     end
 
     -- protobuf 运行时：gencode 引用 protobuf 符号，public 让下游一并链接。
-    -- eCAL 开启时 protobuf 头/lib 由 eCAL 包提供（与 datatools_cpp 同源，避免混链）；
-    -- 非 eCAL 走 xrepo 的 protobuf-cpp，Linux 走系统库。
-    if has_config("ecal") then
-        add_packages("ecal", {public = true})
-    elseif is_plat("linux") then
+    -- 与 --ecal 无关：Windows/macOS 走 xrepo 的 protobuf-cpp，Linux 走系统库
+    -- （eCAL 包不再提供 protobuf，见文件顶部注释）。
+    if is_plat("linux") then
         add_syslinks("protobuf")
     else
         add_packages("protobuf-cpp", {public = true})
@@ -762,20 +742,18 @@ target("datatools_cpp")
     -- public: 公开头 proto_utils.hpp / proto_schema.hpp 直接 include
     -- <google/protobuf/message.h> 等，下游必须能拿到 protobuf 的头文件路径。
     -- protoc 只是构建期工具，不需要 public。
-    -- eCAL 开启时 protobuf 头/lib/protoc 由 ecal 包提供（见顶部依赖注释）。
-    if not has_config("ecal") then
-        if is_plat("linux") then
-            -- Linux: 系统 libprotobuf.so（默认搜索路径）。链接挂在静态库的
-            -- syslinks 上，会随 add_deps 传播到最终可执行文件的链接行。
-            -- protoc 解析统一放在本 target 的 on_load 里（一个 target 只能有一个
-            -- on_load，不能在这里再挂一个）。
-            add_syslinks("protobuf")
-        else
-            add_packages("protobuf-cpp", {public = true})
-            -- 不再 add_packages("protoc")：protoc 是空壳 binary 包，会另起一个
-            -- protobuf-cpp + abseil 实例（abseil#1），而该实例的 CMake configure
-            -- 在本机必然失败（CMAKE_CXX_COMPILER not found）——详见顶部依赖注释。
-        end
+    -- 与 --ecal 无关（见文件顶部注释）：两种模式都走 protobuf-cpp / 系统 protobuf。
+    if is_plat("linux") then
+        -- Linux: 系统 libprotobuf.so（默认搜索路径）。链接挂在静态库的
+        -- syslinks 上，会随 add_deps 传播到最终可执行文件的链接行。
+        -- protoc 解析统一放在本 target 的 on_load 里（一个 target 只能有一个
+        -- on_load，不能在这里再挂一个）。
+        add_syslinks("protobuf")
+    else
+        add_packages("protobuf-cpp", {public = true})
+        -- 不再 add_packages("protoc")：protoc 是空壳 binary 包，会另起一个
+        -- protobuf-cpp + abseil 实例（abseil#1），而该实例的 CMake configure
+        -- 在本机必然失败（CMAKE_CXX_COMPILER not found）——详见顶部依赖注释。
     end
 
     -- gencode 已拆到独立的 datatools_protos 静态库（见上方该 target 注释）。
@@ -862,14 +840,25 @@ target("datatools_cpp")
         if is_plat("linux") then
             -- Linux: eCAL 6.1.1 deb，头/库都在系统默认路径（/usr/include、
             -- /usr/lib/x86_64-linux-gnu），无需 linkdirs。库名 = Windows 安装树同名
-            -- （lib 前缀 / .so 后缀由 ld 处理）。ecal_protobuf_base 是静态 .a，
-            -- 必须排在 protobuf 之前（GNU ld 单向扫描）—— syslinks 保持列出顺序。
-            -- eCAL 头文件会拉入 <google/protobuf/...>，系统 protobuf 一并链接。
-            add_syslinks("ecal_core", "ecal_core_c", "ecal_core_pb", "ecal_app_pb",
-                         "ecal_ecaltime_pb", "ecal_protobuf_base", "protobuf", "pthread")
+            -- （lib 前缀 / .so 后缀由 ld 处理）。
+            -- ⚠️ 只链 core（2026-10-29）：ecal_core_pb / ecal_app_pb /
+            -- ecal_ecaltime_pb / ecal_protobuf_base 不再上链接行 —— 本仓一个 eCAL
+            -- protobuf 类型都不用，带上去只是把 eCAL 的静态 protobuf 拖进来
+            -- （Linux 上这些 .a 会去啃系统 libprotobuf.so，既冗余又掩盖符号来源）。
+            add_syslinks("ecal_core", "ecal_core_c", "protobuf", "pthread")
         else
             -- public: DATATOOLS_CPP_HAS_ECAL 公开传播，下游头文件（proto_utils.hpp 等）
-            -- 会条件包含 <ecal/...> 和 eCAL 自带的 protobuf 头，必须一起传播。
+            -- 会条件包含 <ecal/...>，头文件路径必须一起传播；下游 target
+            -- （svar_ecal 的 messenger_ecal.cpp、webots_bridge 等）直接调 eCAL API，
+            -- 导入库也必须 public。
+            -- ecal 包（本仓 thirdparty/xrepo/packages/e/ecal）只带 core：
+            --   includedirs = <installdir>/include（只装 ecal/ 一棵，不带 google/）
+            --   links       = ecal_core / ecal_core_c（release 或 debug）
+            -- 所以链接行里不会再出现 ecal_*_pb / ecal_protobuf_base / libprotobuf。
+            -- 💡 eCAL 安装树的 include 根**不能**直接当 include 用：那里面还躺着它自带
+            -- 的 google/protobuf 3.11.4 头和 H5*.h，会盖住 protobuf-cpp 的头
+            -- （实测 convert.cpp 报 "PROTOBUF_VERSION was previously defined"）。
+            -- 包在 on_install 里就把这棵树隔离掉了，这里无需额外处理。
             add_packages("ecal", {public = true})
         end
         add_defines("DATATOOLS_CPP_HAS_ECAL=1", {public = true})
@@ -995,7 +984,7 @@ local function datatools_add_target(name, kind, files, extra_packages, whole_arc
         end
         -- 只声明运行时；protoc 由库 target 通过 data 传给内置 rule，这里不需要。
         -- Linux: protobuf 走系统库，链接从 datatools_cpp 的 syslinks 传播，无需包。
-        if not has_config("ecal") and not is_plat("linux") then
+        if not is_plat("linux") then
             add_packages("protobuf-cpp")
         end
         -- 与库保持一致地声明后端依赖（非 public）：这些 target 的源码本身可能

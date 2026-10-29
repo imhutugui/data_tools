@@ -153,8 +153,12 @@ struct SlamServiceServer::Impl {
 
         eCAL::SServiceMethodInformation info;
         info.method_name = method;
-        info.request_type.name = "proto:" + ReqT::descriptor()->full_name();
-        info.response_type.name = "proto:" + RespT::descriptor()->full_name();
+        // ⚠️ protobuf >= 22 的 Descriptor::full_name() 返回 string_view
+        // （3.11.4 返回 const std::string&），"proto:" + string_view 编不过。
+        info.request_type.name =
+            std::string("proto:") + std::string(ReqT::descriptor()->full_name());
+        info.response_type.name =
+            std::string("proto:") + std::string(RespT::descriptor()->full_name());
         info.request_type.encoding = "protobuf";
         info.response_type.encoding = "protobuf";
         server->SetMethodCallback(info, ecal_entry);
