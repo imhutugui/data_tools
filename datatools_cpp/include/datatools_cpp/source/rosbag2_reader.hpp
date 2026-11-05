@@ -77,6 +77,18 @@ public:
 
     /// 打开容器并加载 topics / 计数（SQL 级，瞬时完成）。
     void open();
+    /**
+     * 快路径（D-1 inspect 用）：db3 没有独立于数据的索引段——open() 本来就
+     * 是 SQL 聚合（topics/GROUP BY、MIN/MAX(timestamp)），不回读任何 data
+     * BLOB，等价于 index-only。恒返回 true；open() 失败时按原样抛
+     * Ros2BagError（调用方 catch 即可）。
+     */
+    bool open_index_only() {
+        if (!is_open()) {
+            open();
+        }
+        return true;
+    }
     void close();
     bool is_open() const { return db_ != nullptr; }
 

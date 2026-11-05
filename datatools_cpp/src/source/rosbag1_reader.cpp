@@ -251,6 +251,105 @@ std::optional<std::pair<int64_t, int64_t>> Ros1BagReader::time_range_ns() {
     return std::make_pair(first, last);
 }
 
+void Ros1BagReader::read_chunk_info(const std::map<std::string, std::string>& header,
+                                    std::streamoff data_off, uint32_t data_len) {
+    // CHUNK_INFO: header 有 chunk_pos/start_time/end_time/count，data 为 count
+    // 组 (conn_id u32, msg_count u32) —— count 是“连接数量”，不是 data 里的
+    // 条目长度。
+    std::vector<uint8_t> data(data_len);
+    file_.clear();
+    file_.seekg(data_off);
+    if (data_len > 0) {
+        file_.read(reinterpret_cast<char*>(data.data()), data_len);
+    }
+    const uint32_t count =
+        field_u32(header, "count", static_cast<uint32_t>(data.size() / 8));
+    std::vector<std::pair<uint32_t, uint32_t>> entries;
+    for (uint32_t i = 0; i < count && (i + 1) * 8 <= data.size(); ++i) {
+        entries.emplace_back(le_u32(data.data() + i * 8), le_u32(data.data() + i * 8 + 4));
+    }
+    chunk_infos_.emplace_back(0, std::move(entries));
+    // D-1: start/end time 落下来（secs+nsecs 组合，不是 uint64 ns）。
+    int64_t start_ns = 0, end_ns = 0;
+    const auto st = header.find("start_time");
+    if (st != header.end() && st->second.size() >= 8) {
+        start_ns = detail::bag_time_ns(reinterpret_cast<const uint8_t*>(st->second.data()));
+    }
+    const auto et = header.find("end_time");
+    if (et != header.end() && et->second.size() >= 8) {
+        end_ns = detail::bag_time_ns(reinterpret_cast<const uint8_t*>(et->second.data()));
+    }
+    chunk_times_.emplace_back(start_ns, end_ns);
+}
+
+bool Ros1BagReader::open_index_only() {
+    if (opened_) {
+        return true;
+    }
+    file_.open(path_, std::ios::binary);
+    if (!file_) {
+        return false;
+    }
+    std::string magic;
+    std::getline(file_, magic);
+    if (magic.compare(0, std::strlen(kBagMagic), kBagMagic) != 0) {
+        close();
+        return false;
+    }
+    // BAG_HEADER 必是第二条记录；index_pos 指向文件尾索引段。
+    BagRecord rec;
+    if (!next_record(file_, rec) || rec.op != kOpBagHeader) {
+        close();
+        return false;
+    }
+    const auto ip = rec.header.find("index_pos");
+    const uint64_t index_pos =
+        (ip != rec.header.end() && ip->second.size() >= 8)
+            ? le_u64(reinterpret_cast<const uint8_t*>(ip->second.data()))
+            : 0;
+    if (index_pos == 0) {
+        close();  // 未分块/未收尾：无索引（调用方退回 open()）
+        return false;
+    }
+    // 头部只扫到第一条 CHUNK/MSG_DATA 为止，抄一份 CONNECTION 登记表（真实
+    // 写法把 CONNECTION 放 bag 头部；测试夹具放在尾部索引段，两处都覆盖）。
+    // 然后**直接 seek 到 index_pos**：头部连接段之后与尾部索引段之间的所有
+    // data（CHUNK 载荷）一字节都不读。
+    file_.clear();
+    BagRecord hrec;
+    while (next_record(file_, hrec)) {
+        if (hrec.op == kOpChunk || hrec.op == kOpMsgData) {
+            break;
+        }
+        if (hrec.op == kOpConnection) {
+            read_connection(hrec.header, hrec.data_offset, hrec.data_len);
+        }
+        file_.seekg(hrec.data_offset + static_cast<std::streamoff>(hrec.data_len));
+        file_.clear();
+    }
+    file_.clear();
+    file_.seekg(static_cast<std::streamoff>(index_pos));
+    BagRecord irec;
+    while (next_record(file_, irec)) {
+        switch (irec.op) {
+            case kOpConnection:
+                read_connection(irec.header, irec.data_offset, irec.data_len);
+                break;
+            case kOpChunkInfo:
+                read_chunk_info(irec.header, irec.data_offset, irec.data_len);
+                break;
+            default:
+                break;  // INDEX_DATA 等：跳过
+        }
+        file_.seekg(irec.data_offset + static_cast<std::streamoff>(irec.data_len));
+        file_.clear();
+    }
+    file_.clear();
+    compute_counts();
+    opened_ = true;
+    return true;
+}
+
 void Ros1BagReader::scan() {
     file_.clear();
     file_.seekg(0);
@@ -275,39 +374,9 @@ void Ros1BagReader::scan() {
                 break;
             }
 
-            case kOpChunkInfo: {
-                // CHUNK_INFO: header 有 chunk_pos/start_time/end_time/count，
-                // data 为 count 组 (conn_id u32, msg_count u32) —— count 是
-                // “连接数量”，不是 data 里的条目长度。
-                std::vector<uint8_t> data(rec.data_len);
-                file_.seekg(rec.data_offset);
-                if (rec.data_len > 0) {
-                    file_.read(reinterpret_cast<char*>(data.data()), rec.data_len);
-                }
-                const uint32_t count = field_u32(rec.header, "count",
-                                                 static_cast<uint32_t>(data.size() / 8));
-                std::vector<std::pair<uint32_t, uint32_t>> entries;
-                for (uint32_t i = 0; i < count && (i + 1) * 8 <= data.size(); ++i) {
-                    entries.emplace_back(le_u32(data.data() + i * 8),
-                                         le_u32(data.data() + i * 8 + 4));
-                }
-                chunk_infos_.emplace_back(0, std::move(entries));
-                // D-1: start/end time 落下来（secs+nsecs 组合，不是 uint64 ns），
-                // 供 time_range_ns() 用——与 Python 端 _chunk_times 同源。
-                int64_t start_ns = 0, end_ns = 0;
-                const auto st = rec.header.find("start_time");
-                if (st != rec.header.end() && st->second.size() >= 8) {
-                    start_ns = detail::bag_time_ns(
-                        reinterpret_cast<const uint8_t*>(st->second.data()));
-                }
-                const auto et = rec.header.find("end_time");
-                if (et != rec.header.end() && et->second.size() >= 8) {
-                    end_ns = detail::bag_time_ns(
-                        reinterpret_cast<const uint8_t*>(et->second.data()));
-                }
-                chunk_times_.emplace_back(start_ns, end_ns);
+            case kOpChunkInfo:
+                read_chunk_info(rec.header, rec.data_offset, rec.data_len);
                 break;
-            }
 
             case kOpMsgData: {
                 // 未分块的 bag：消息直接位于顶层

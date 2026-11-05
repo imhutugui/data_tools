@@ -71,6 +71,18 @@ public:
 
     /// 打开容器并扫一遍记录（不解压分块内容，只记位置）。
     void open();
+    /**
+     * 只读 summary 段的快路径（D-1 inspect 用）：直接跳文件尾 Footer 的
+     * summary_start → summary 段（Schema/Channel/Statistics），**data 段一字节
+     * 都不碰**——data 段损坏/截断的收尾容器也能出 topic 表。
+     * @return true  Footer 存在且 summary_start!=0（discover()/time_range_ns()
+     *              已可用）；false 无 summary（未收尾/缺尾部 magic/summary_start
+     *              ==0）或 IO 读不动。返回 false 时本对象已复原为未打开状态，
+     *              调用方退回 open() 即可。
+     * 注意：true 后 for_each_message() 没有 data 段游标（segments_ 为空，返回
+     * 0 条）——index-only 只服务探查，不服务迭代。
+     */
+    bool open_index_only();
     void close();
     bool is_open() const { return file_.is_open(); }
 

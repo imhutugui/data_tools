@@ -86,6 +86,18 @@ public:
 
     /// 打开文件并完成第一遍扫描（收集连接/分块/计数）。
     void open();
+    /**
+     * 只读**头部连接 + 尾部索引**的快路径（D-1 inspect 用）：走 BAG_HEADER 的
+     * index_pos 直接跳文件尾索引段（CONNECTION + CHUNK_INFO），头部仅再扫到
+     * 第一条 CHUNK 为止抄一份 CONNECTION 登记表——**任何分块载荷都不读**，
+     * 数据段损坏（chunk data_len 谎报）也能出 topic 表与时间范围。
+     * @return true  index_pos!=0 且索引段可读（discover()/time_range_ns() 已
+     *              可用）；false 未分块/未收尾（index_pos==0）或 IO 读不动。
+     *              返回 false 时本对象已复原为未打开状态，调用方退回 open()。
+     * 注意：true 后 for_each_message() 没有 data 段游标（segments_ 为空，
+     * 返回 0 条）——index-only 只服务探查，不服务迭代。
+     */
+    bool open_index_only();
     void close();
     bool is_open() const { return file_.is_open(); }
 
@@ -122,6 +134,11 @@ private:
     void compute_counts();
     /// 从文件读 CONNECTION 记录的 data 后登记。
     void read_connection(const std::map<std::string, std::string>& header,
+                         std::streamoff data_off, uint32_t data_len);
+    /// CHUNK_INFO 记录：消息计数落入 chunk_infos_，start/end 时间（secs+nsecs
+    /// 组合）落入 chunk_times_，供 time_range_ns() 用 —— 与 Python 端
+    /// _chunk_times 同源。scan() 与 open_index_only() 共用。
+    void read_chunk_info(const std::map<std::string, std::string>& header,
                          std::streamoff data_off, uint32_t data_len);
     /// 由已解析的 header/data 字段登记连接（chunk 内记录走这条路径）。
     void register_connection(const std::map<std::string, std::string>& header,

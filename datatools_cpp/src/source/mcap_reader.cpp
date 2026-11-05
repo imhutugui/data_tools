@@ -96,6 +96,83 @@ void McapReader::open() {
     opened_ = true;
 }
 
+bool McapReader::open_index_only() {
+    if (opened_) {
+        return true;
+    }
+    file_.open(path_, std::ios::binary);
+    if (!file_) {
+        return false;
+    }
+    char magic[8] = {0};
+    if (!file_.read(magic, sizeof(magic)) ||
+        std::memcmp(magic, kMcapMagic, sizeof(magic)) != 0) {
+        close();
+        return false;
+    }
+    // 文件尾布局：...  summary 段 | Footer 记录 (头 1+8 + 内容 20) | 尾部
+    // magic 8B。Footer 内容 = summary_start(u64) + summary_offset_start(u64) +
+    // summary_crc(u32)。
+    file_.seekg(0, std::ios::end);
+    const std::streamoff fsize = static_cast<std::streamoff>(file_.tellg());
+    constexpr std::streamoff kTailLen = 9 + 20 + 8;
+    if (fsize < kTailLen) {
+        close();
+        return false;
+    }
+    char tail[8] = {0};
+    file_.seekg(fsize - static_cast<std::streamoff>(sizeof(tail)));
+    if (!file_.read(tail, sizeof(tail)) ||
+        std::memcmp(tail, kMcapMagic, sizeof(tail)) != 0) {
+        close();  // 未收尾（缺尾部 magic）：视为无索引
+        return false;
+    }
+    uint8_t fb[9 + 20];
+    file_.seekg(fsize - kTailLen);
+    if (!file_.read(reinterpret_cast<char*>(fb), sizeof(fb))) {
+        close();
+        return false;
+    }
+    if (fb[0] != kOpFooter) {
+        close();
+        return false;
+    }
+    const uint64_t summary_start = le_u64(fb + 1 + 8);
+    if (summary_start == 0) {
+        close();  // 缺 summary 段
+        return false;
+    }
+    // 跳到 summary 段，只解析 Schema/Channel/Statistics；SummaryOffset 等
+    // 其它记录一律跳过，遇 Footer 停。
+    file_.clear();
+    file_.seekg(static_cast<std::streamoff>(summary_start));
+    while (true) {
+        uint8_t op = 0;
+        uint8_t len_buf[8];
+        if (!file_.read(reinterpret_cast<char*>(&op), 1)) {
+            break;
+        }
+        if (!file_.read(reinterpret_cast<char*>(len_buf), 8)) {
+            break;
+        }
+        if (op == kOpFooter) {
+            break;
+        }
+        const uint64_t length = le_u64(len_buf);
+        const std::streamoff content_off = static_cast<std::streamoff>(file_.tellg());
+        if (op == kOpSchema || op == kOpChannel || op == kOpStatistics) {
+            if (!handle_record(file_, op, length, content_off)) {
+                break;
+            }
+        }
+        file_.seekg(content_off + static_cast<std::streamoff>(length));
+        file_.clear();
+    }
+    file_.clear();
+    opened_ = true;
+    return true;
+}
+
 void McapReader::close() {
     if (file_.is_open()) {
         file_.close();
