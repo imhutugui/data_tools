@@ -102,10 +102,14 @@ local PROTO_SRC_DIR = path.normalize(((_proto_opt and _proto_opt ~= "") and _pro
 -- → path.join(build\.gens\...\rules\protobuf\, "E:\...")，mkdir 直接报
 --   cannot create directory: ...\protobuf\E:\source\projects\data_tools\proto\ros2_std
 -- 解法（描述期沙箱只读——os.mkdir/cp/exec/touch/io 均不可用，镜像拷贝走不通）：
--- 跨盘时令 proto_autogendir = PROTO_SRC_DIR，命中 autogenfile 的 startswith
--- 分支（target.lua:1651：relativedir = "gens/<源子路径>"，干净且不触发绝对路径
--- 的 hash 化），proto_rootdir 传 "gens" 后 protoc 的 --cpp_out 与 compile 的
--- 输入落在同一目录，-I 用绝对 PROTO_SRC_DIR（protoc 接受绝对 -I）。
+-- 跨盘时令 proto_autogendir = PROTO_SRC_DIR、proto_rootdir 传 "gens"，让
+-- protoc 的 --cpp_out 落在 <proto_src_dir>/gens/<包路径>/，-I 用绝对
+-- PROTO_SRC_DIR（protoc 接受绝对 -I）。
+-- ⚠ 旧注释以为这样能「命中 autogenfile 的 startswith 分支」——实测证伪
+-- （2026-11-07）：startswith 比的是 target 的 build/.gens，源码树 .proto
+-- 永不命中，编译输入仍被 hash 化成 <proto_src_dir>/<hash>/<base>.pb.cc，
+-- 表现为 C1083。正式修法见本文件 _proto_gencode_path()：自写 rule 按 -I
+-- 根显式拼包相对路径，与 protoc 的 --cpp_out 同源。
 -- 代价：生成码落进源码树 proto/ros2_std/gens/（仓库 .gitignore 已忽略）。
 local _proto_rel = path.relative(PROTO_SRC_DIR, os.projectdir())
 local _proto_cross_drive = _proto_rel == nil
@@ -368,6 +372,39 @@ end
 -- 所以这里直接**自己实现这条 rule**（照抄内置 proto.lua 的三段逻辑，唯一把
 -- dllexport_decl 拼进 --cpp_out）。静态形态仍走内置 rule，行为一字不变。
 -- ============================================================================
+-- ── 生成码落点：绕开 target:autogenfile() 的 hash 分支（2026-11-07）──────
+-- xmake 的 core/project/target.lua:1646 里 autogenfile() 判
+--     origindir:startswith(autogendir)
+-- 其中 autogendir 是 **target 的 build/.gens**。源码树里的 .proto 永不命中，
+-- 于是 origindir（绝对源目录）被 hash.strhash128() 化，编译输入落在
+--     <proto_src_dir>/<hash(源目录)>/<basename>.pb.cc      (扁平)
+-- 而 protoc 的 --cpp_out=<proto_src_dir>/gens 按 -I 根的包相对路径写：
+--     <proto_src_dir>/gens/<包路径>/<basename>.pb.cc        (带目录)
+-- 两侧不同源 ⇒ C1083。proto_autogendir 只参与最后 rootdir 拼接，改它、
+-- xmake f -c、清 .objs 都不能让 startswith 命中（slam_common 侧实测）。
+--
+-- 修法：自写 rule 不再委托 autogenfile()，直接按 -I 根算包相对路径，与
+-- protoc 的 --cpp_out 同源。仅在显式给了 proto_src_root（跨盘分支）时生效；
+-- 同盘沿用内置口径，行为一字不变。
+local function _proto_gencode_path(target, sourcefile_proto, fc, rootdir)
+    local outdir = (fc.proto_rootdir and fc.proto_rootdir ~= "")
+        and path.join(rootdir, fc.proto_rootdir) or rootdir
+    local filename = path.basename(sourcefile_proto) .. ".pb.cc"
+    local root = fc.proto_src_root
+    if root and root ~= "" then
+        local rel = path.relative(sourcefile_proto, root)
+        if rel and not path.is_absolute(rel) and not rel:startswith("..") then
+            local subdir = path.directory(rel)
+            if subdir and subdir ~= "." and subdir ~= "" then
+                return path.join(outdir, subdir, filename), outdir
+            end
+            return path.join(outdir, filename), outdir
+        end
+    end
+    return target:autogenfile(sourcefile_proto,
+        {rootdir = rootdir, filename = filename}), outdir
+end
+
 rule("datatools.proto_cpp")
     add_deps("c++")
     set_extensions(".proto")
@@ -381,11 +418,10 @@ rule("datatools.proto_cpp")
             local rootdir = (fc.proto_autogendir and fc.proto_autogendir ~= "")
                 and fc.proto_autogendir
                 or path.join(target:autogendir(), "rules", "protobuf")
-            local filename = path.basename(sourcefile_proto) .. ".pb.cc"
-            local sourcefile_cx = target:autogenfile(sourcefile_proto,
-                {rootdir = rootdir, filename = filename})
+            local sourcefile_cx, outdir = _proto_gencode_path(
+                target, sourcefile_proto, fc, rootdir)
             local sourcefile_dir = fc.proto_rootdir
-                and path.join(rootdir, fc.proto_rootdir)
+                and outdir
                 or path.directory(sourcefile_cx)
             target:add("includedirs", sourcefile_dir, {public = fc.proto_public})
             table.insert(target:objectfiles(), target:objectfile(sourcefile_cx))
@@ -418,9 +454,8 @@ rule("datatools.proto_cpp")
             "${color.build.object}compiling.proto.c++ %s", sourcefile_proto)
         batchcmds:vrunv(protoc, args)
 
-        local filename = path.basename(sourcefile_proto) .. ".pb.cc"
-        local sourcefile_cx = target:autogenfile(sourcefile_proto,
-            {rootdir = rootdir, filename = filename})
+        local sourcefile_cx = _proto_gencode_path(
+            target, sourcefile_proto, fc, rootdir)
         batchcmds:add_depfiles(sourcefile_proto)
         batchcmds:set_depcache(target:dependfile(sourcefile_cx))
         batchcmds:set_depmtime(os.mtime(sourcefile_cx))
@@ -432,11 +467,10 @@ rule("datatools.proto_cpp")
         local rootdir = (fc.proto_autogendir and fc.proto_autogendir ~= "")
             and fc.proto_autogendir
             or path.join(target:autogendir(), "rules", "protobuf")
-        local filename = path.basename(sourcefile_proto) .. ".pb.cc"
-        local sourcefile_cx = target:autogenfile(sourcefile_proto,
-            {rootdir = rootdir, filename = filename})
+        local sourcefile_cx, outdir = _proto_gencode_path(
+            target, sourcefile_proto, fc, rootdir)
         local sourcefile_dir = fc.proto_rootdir
-            and path.join(rootdir, fc.proto_rootdir)
+            and outdir
             or path.directory(sourcefile_cx)
         local objectfile = target:objectfile(sourcefile_cx)
         batchcmds:show_progress(opt.progress,
@@ -572,9 +606,11 @@ target("datatools_protos")
     add_rules(table.unpack(_proto_rules))
     add_files(path.join(PROTO_SRC_DIR, "**.proto"), {
         proto_rootdir = PROTO_ROOT_FOR_RULE,
-        -- 跨盘时指向 proto 源根本身（命中 autogenfile 的 startswith 分支）；
+        -- 跨盘时指向 proto 源根；生成码落点由 _proto_gencode_path() 解析；
         -- 同盘为 nil，rule 用默认 autogendir，行为与此前完全一致。
         proto_autogendir = PROTO_AUTOGENDIR,
+        -- 跨盘时给自写 rule 一个稳定的 -I 根，用于按包相对路径定位生成码。
+        proto_src_root = _proto_cross_drive and PROTO_I_FLAG or nil,
         proto_flags = {"-I" .. PROTO_I_FLAG},
         -- public: 生成的 .pb.h 路径与 protobuf 运行时头都要传播给下游 target，
         -- 否则 datatools_cpp 的手写转换器 / tests 里 #include "sensor_msgs/msg/Imu.pb.h"
@@ -605,9 +641,10 @@ target("datatools_protos")
             or _slam_rel:find(":", 1, true) ~= nil
         add_files(path.join(SLAM_PROTO_DIR, "slam_common/**/*.proto"), {
             proto_rootdir = _slam_cross and "gens" or _slam_rel:gsub("%.%.", "__"),
-            -- 跨盘时指向 proto 源根本身（命中 autogenfile 的 startswith 分支）；
+            -- 跨盘时指向 proto 源根；生成码落点由 _proto_gencode_path() 解析；
             -- 同盘为 nil，rule 用默认 autogendir，行为与此前完全一致。
             proto_autogendir = _slam_cross and SLAM_PROTO_DIR or nil,
+            proto_src_root = _slam_cross and SLAM_PROTO_DIR or nil,
             proto_flags = {"-I" .. (_slam_cross and SLAM_PROTO_DIR or _slam_rel)},
             proto_public = true
         })
