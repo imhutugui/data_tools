@@ -113,7 +113,26 @@ bool ConverterRegistry::convert(const source::RawMessage& in,
     }
 
     // 通用兜底。
-    if (convert_generic(in, out)) return true;
+    if (convert_generic(in, out)) {
+        // ROS2/CDR 的 livox CustomMsg 落通用兜底时产出的是**原类型** proto
+        // （db3 没有 inline schema，只能靠本地 .msg 索引解析），而下游绑定
+        // 声明的是 PointCloud2。不做这一步，整条 topic 都过不了 decodeFromProto，
+        // 表现是"打开成功但等首个主帧超时"——与 Python registry 里
+        // LivoxCustomMsgConverter 排在 GenericRosConverter 之前的语义对齐。
+        // 先按描述符筛，别给每条 Imu 都白造一个 PointCloud2（10 kHz 下是浪费）。
+        if (out != nullptr && out->GetDescriptor() != nullptr &&
+            out->GetDescriptor()->full_name() ==
+                "livox_ros_driver2.msg.pb.CustomMsg") {
+            auto pcl = std::make_unique<sensor_msgs::msg::pb::PointCloud2>();
+            if (custom_msg_proto_to_pointcloud2(*out, *pcl)) {
+                out = std::move(pcl);
+            } else {
+                // 是 CustomMsg 但没有有效点（全零/NaN）：与 Python 一样不产出消息。
+                out.reset();
+            }
+        }
+        if (out) return true;
+    }
 
     // 全部失败：按 schema|topic 去重 WARN（同一 topic 成千上万条只报一次）。
     std::string key(in.schema_name);

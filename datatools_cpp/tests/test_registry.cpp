@@ -2,6 +2,8 @@
 //
 // 覆盖：
 //   * ros1 Livox CustomMsg → 内置 fast path → PointCloud2 proto
+//   * cdr  Livox CustomMsg → 通用兜底产出原类型 → registry 转 PointCloud2 proto
+//                            （db3 / ros2 mcap 直读的主帧路径）
 //   * ros1 Imu             → 内置 fast path → Imu proto
 //   * cdr Header           → 无人认领 → 通用兜底 → Header proto
 //   * cdr Imu              → fast path 不认领（仅 ros1）→ 通用兜底（含 orientation）
@@ -275,6 +277,41 @@ Bytes make_cdr_imu() {
 // 用例
 // ═══════════════════════════════════════════════════════════
 
+/// cdr livox_ros_driver2/msg/CustomMsg：3 点，其中 (0,0,0) 应被过滤。
+/// 对齐按 payload 起点算：封装头 4B → Header(4+4+4+12)=24B → timebase 8B
+/// → point_num 4B → lidar_id+rsvd 4B → count 4B → 每点 20B（19B+1B pad）。
+Bytes make_cdr_custommsg() {
+    Bytes b;
+    b.insert(b.end(), {0x00, 0x01, 0x00, 0x00});  // 封装头
+    put_u32(b, 1700000000u);                      // stamp.sec
+    put_u32(b, 500000u);                          // stamp.nanosec
+    const std::string frame = "livox_frame";
+    put_u32(b, static_cast<uint32_t>(frame.size() + 1));
+    b.insert(b.end(), frame.begin(), frame.end());
+    b.push_back(0);
+    put_u64(b, 1700000000500000ULL);              // timebase
+    put_u32(b, 3);                                // point_num
+    b.push_back(0);                               // lidar_id
+    b.insert(b.end(), {0, 0, 0});                 // rsvd[3]
+    put_u32(b, 3);                                // points count
+    const float xyz[3][3] = {{1.f, 2.f, 3.f}, {4.f, 5.f, 6.f}, {0.f, 0.f, 0.f}};
+    const uint32_t off[3] = {0, 100, 200};
+    const uint8_t refl[3] = {10, 20, 30};
+    for (int i = 0; i < 3; ++i) {
+        put_u32(b, off[i]);
+        for (float v : xyz[i]) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            put_u32(b, bits);
+        }
+        b.push_back(refl[i]);
+        b.push_back(0);                           // tag
+        b.push_back(static_cast<uint8_t>(i));     // line
+        b.push_back(0);                           // CDR 4 字节对齐 pad
+    }
+    return b;
+}
+
 /// 假 fast path：认领一切含 "Imu" 的类型但恒失败（验证"命中不等于成功"）。
 bool fake_can(std::string_view schema_name, std::string_view) {
     return schema_name.find("Imu") != std::string_view::npos;
@@ -318,6 +355,42 @@ int run_registry_tests() {
             check(blob.size() == 40 && vals[0] == 1.0f && vals[1] == 2.0f &&
                       vals[2] == 3.0f,
                   "registry: PointCloud2 首点 xyz");
+        }
+    }
+
+    // --- 1b. cdr Livox CustomMsg → 通用兜底产出原类型 → registry 转 PointCloud2 ---
+    {
+        ConverterRegistry registry;
+        registry.register_builtin_fast_paths();
+        Bytes payload = make_cdr_custommsg();
+        source::RawMessage raw =
+            make_raw("livox_ros_driver2/msg/CustomMsg", "cdr", payload);
+        std::unique_ptr<google::protobuf::Message> out;
+        check(registry.convert(raw, out), "registry: cdr CustomMsg 转换成功");
+        check(is_type(out.get(), "sensor_msgs.msg.pb.PointCloud2"),
+              "registry: cdr CustomMsg → PointCloud2（非原类型）");
+        if (is_type(out.get(), "sensor_msgs.msg.pb.PointCloud2")) {
+            uint32_t width = 0, point_step = 0, nanosec = 0;
+            int32_t sec = 0;
+            check(get_u32(out.get(), "width", &width) && width == 2 &&
+                      get_u32(out.get(), "point_step", &point_step) &&
+                      point_step == 20 &&
+                      repeated_size(out.get(), "fields") == 5,
+                  "registry: cdr CustomMsg 过滤 (0,0,0) 后宽度/步长/fields");
+            check(get_i32(out.get(), "header.stamp.sec", &sec) &&
+                      sec == 1700000000 &&
+                      get_u32(out.get(), "header.stamp.nanosec", &nanosec) &&
+                      nanosec == 500000,
+                  "registry: cdr CustomMsg PointCloud2 header.stamp");
+            std::string blob;
+            float vals[10] = {0};
+            if (get_str(out.get(), "data", &blob) && blob.size() >= sizeof(vals))
+                std::memcpy(vals, blob.data(), sizeof(vals));
+            // 每点 20B = x/y/z/intensity/time：点 0 在 vals[0..4]，点 1 在 vals[5..9]。
+            check(blob.size() == 40 && vals[0] == 1.0f && vals[1] == 2.0f &&
+                      vals[2] == 3.0f && vals[5] == 4.0f && vals[6] == 5.0f &&
+                      vals[7] == 6.0f,
+                  "registry: cdr CustomMsg PointCloud2 前两点 xyz");
         }
     }
 

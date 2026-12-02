@@ -30,6 +30,18 @@ namespace transform {
 DATATOOLS_CPP_API bool custom_msg_to_pointcloud2(const Ros1CustomMsg& msg,
                                                  sensor_msgs::msg::pb::PointCloud2& out);
 
+/// 通用 CDR 解码产出的 livox_ros_driver2.msg.pb.CustomMsg → PointCloud2。
+///
+/// db3 / ros2 mcap 的 CustomMsg 走通用兜底（convert_generic）会产出**原类型**
+/// proto，而下游传感器绑定声明的是 PointCloud2 —— 不转换就整条 topic 静默丢弃
+/// （表现为"等首个主帧超时"）。语义与 Python `LivoxCustomMsgConverter` 一致：
+/// 过滤 NaN / (0,0,0)，每点 20B 的 x/y/z/intensity/time。
+/// 返回 false = 该消息没有有效点（或不是 CustomMsg），out 不变。
+/// 用反射读字段，不 include 生成类，避免跨 DLL 的 typeinfo/vtable 坑。
+DATATOOLS_CPP_API bool custom_msg_proto_to_pointcloud2(
+    const google::protobuf::Message& msg,
+    sensor_msgs::msg::pb::PointCloud2& out);
+
 /// Imu → 标准 Imu proto。
 DATATOOLS_CPP_API void imu_to_proto(const Ros1Imu& msg, sensor_msgs::msg::pb::Imu& out);
 
