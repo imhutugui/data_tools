@@ -110,7 +110,15 @@ class GenericRosConverter(TopicConverter):
         ⚠️ 只表示"有能力"，不代表该 topic 的数据一定合法：坏数据仍在 convert()
         里被兜住并返回 None。
         """
-        return self._supported_tree(normalize_ref(schema_name)) is not None
+        canonical = normalize_ref(schema_name)
+        if not canonical:
+            return False
+        # 有对应 proto 类就认领。can_convert() 拿不到消息自带的 .msg 定义文本
+        # （只有 convert() 才有），所以这里不能靠本地 .msg 仓库的索引做判据：
+        # ROS1 bag / 带 ros2msg 的 MCAP 里，本地仓库没有的类型会被误判为
+        # "不支持"，整个 topic 被 registry 丢弃。能否真正解析留给 convert()
+        # 用消息自带的定义决定（失败返回 None，registry 继续尝试 / 计 skipped）。
+        return self._proto_class(canonical) is not None
 
     def convert(
         self,
@@ -224,16 +232,6 @@ class GenericRosConverter(TopicConverter):
             return False
         msg_names = {f.name for f in tree.fields(canonical) if not f.is_constant}
         return proto_names <= msg_names
-
-    def _supported_tree(self, canonical: str) -> Optional[tuple]:
-        """can_convert 用：只确认能力，不依赖单条消息带的文本。"""
-        proto_cls = self._proto_class(canonical)
-        if proto_cls is None:
-            return None
-        tree = self._tree(canonical, False, b"")
-        if tree is None:
-            return None
-        return (tree, proto_cls)
 
     # ------------------------------------------------------------------
     # ROS2: CDR → proto（一边读一边填，无中间 dict）
