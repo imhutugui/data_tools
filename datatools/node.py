@@ -331,7 +331,15 @@ class Node:
             backend_index: 发布到第几个后端（默认第 0 个）
         """
         backend = self._backends[backend_index % len(self._backends)]
-        channel_id = backend.advertise(topic)
+        # 带上真实 schema：eCAL 发布端据此通告类型，WS 端据此给 Foxglove 解码。
+        schema_desc = ""
+        try:
+            from datatools.transform.proto_fds import fds_b64_for
+
+            schema_desc = fds_b64_for(msg_type)
+        except Exception:  # noqa: BLE001  非 proto 类型/缺 gencode 时退回占位
+            pass
+        channel_id = backend.advertise(topic, schema_desc)
         pub = Publisher(backend, channel_id, topic, msg_type)
         self._publishers.append(pub)
         _logger.debug("[node] Created publisher for %s (backend=%s)", topic, backend.name)

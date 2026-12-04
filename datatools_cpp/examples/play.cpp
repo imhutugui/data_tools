@@ -29,6 +29,7 @@
 #endif
 #ifdef DATATOOLS_CPP_HAS_ECAL
 #include <datatools_cpp/ecal_publisher.hpp>
+#include <datatools_cpp/proto_schema.hpp>
 #endif
 #include <datatools_cpp/source/mcap_reader.hpp>
 #include <datatools_cpp/source/rosbag2_reader.hpp>
@@ -42,6 +43,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -199,6 +201,7 @@ int main(int argc, char* argv[]) {
 #endif
 #ifdef DATATOOLS_CPP_HAS_ECAL
     std::unique_ptr<EcalPublisher> ecal_pub;
+    std::map<std::string, std::string> advertised_schemas;
     if (backend == "ecal") {
         ecal_pub = std::make_unique<EcalPublisher>("datatools_cpp_play");
         send = [&ecal_pub](const std::string& t, const uint8_t* d, size_t n,
@@ -301,6 +304,20 @@ int main(int argc, char* argv[]) {
             return true;
         }
         ++stats.converted;
+
+#ifdef DATATOOLS_CPP_HAS_ECAL
+        // 上面的提前 advertise 用的是占位类型（当时还没有 payload 可解）。
+        // 首个成功转换的消息带着完整 descriptor，这里补发真实类型；EcalPublisher
+        // 发现 schema 变化会重建 CPublisher，早于它的订阅端靠周期注册自动跟上。
+        if (backend == "ecal" && ecal_pub) {
+            const std::string topic(raw.topic);
+            if (advertised_schemas.find(topic) == advertised_schemas.end()) {
+                const std::string schema = schema_base64(msg->GetDescriptor());
+                ecal_pub->advertise(topic, schema);
+                advertised_schemas[topic] = schema;
+            }
+        }
+#endif
 
         // ── 发布：publish() 把入参直接当线上载荷发（载荷级格式，无帧头），
         //    时间戳靠 msg 自己的 header.stamp；勿传 pack_proto 产物 —— 它仍带

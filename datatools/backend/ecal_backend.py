@@ -18,7 +18,8 @@ R5 背压（2026-09-29 补）：
 from __future__ import annotations
 
 from datatools.lpp_log import get_logger
-from typing import Dict, Optional
+import base64
+from typing import Dict, Optional, Tuple
 
 from datatools.backend.backpressure import AckBackpressure
 from datatools.backend.base import Backend, BackendConfig, ChannelId
@@ -76,6 +77,45 @@ def _initialize_ecal(ecal, process_name: str) -> None:
             "[ecal] initialize(argv, name) 被拒，按 eCAL 6 签名重试 "
             "initialize(unit_name)")
         ecal.initialize(process_name)
+
+
+def _type_name_from_schema_desc(schema_desc: str) -> Tuple[str, bytes]:
+    """从 base64(FileDescriptorSet) 取 ROS 风格类型名 + 原始 descriptor。
+
+    eCAL 的 ``SDataTypeInformation.name`` 要的是**类型名**，不是编码前缀。
+    以前这里固定传 "proto"，autoviz 的类型过滤永远匹配不上。FDS 里的本体
+    名形如 ``sensor_msgs.msg.pb.PointCloud2``，转成 ``sensor_msgs/msg/PointCloud2``
+    才能和 autoviz 的 ``NormalizeMessageType`` 对上。
+
+    解析失败返回空类型名和空 descriptor，调用方退回旧行为（占位类型），
+    不因为一个坏 schema 丢掉整个 topic。
+    """
+    if not schema_desc:
+        return "", b""
+    try:
+        from google.protobuf import descriptor_pb2
+
+        raw = base64.b64decode(schema_desc, validate=True)
+        fds = descriptor_pb2.FileDescriptorSet()
+        fds.ParseFromString(raw)
+        if not fds.file or not fds.file[-1].message_type:
+            return "", b""
+        file = fds.file[-1]  # 依赖在前，本体最后
+        full_name = ".".join(
+            p for p in (file.package, file.message_type[0].name) if p
+        )
+        parts = full_name.split(".")
+        # 形如 sensor_msgs.msg.pb.PointCloud2：msg 后面还有一层 pb，
+        # 类型是最后一段，不能把 pb 当类型名。
+        type_name = full_name
+        for i, part in enumerate(parts[:-1]):
+            if part in ("pb", "msg") and parts[i + 1] != "pb":
+                type_name = f"{parts[0]}/msg/{parts[i + 1]}"
+                break
+        return type_name, raw
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("[ecal] schema_desc 解析失败，按占位类型通告: %s", exc)
+        return "", b""
 
 
 class EcalBackend(Backend):
@@ -206,7 +246,18 @@ class EcalBackend(Backend):
         if self._ecal is None:
             raise RuntimeError("eCAL not started")
         ecal_topic = f"proto:{topic.lstrip('/')}"
-        pub = self._ecal.publisher(ecal_topic, "proto")
+        type_name, descriptor = _type_name_from_schema_desc(schema_desc)
+        if type_name:
+            # eCAL v6 Python: publisher(topic, type, encoding, descriptor)；
+            # v5 只有两参，TypeError 时退回（老版本没有类型过滤，仍能收）。
+            try:
+                pub = self._ecal.publisher(
+                    ecal_topic, type_name, "protobuf", descriptor
+                )
+            except TypeError:
+                pub = self._ecal.publisher(ecal_topic, type_name)
+        else:
+            pub = self._ecal.publisher(ecal_topic, "proto")
         self._counter += 1
         self._publishers[self._counter] = pub
         self._topics[self._counter] = topic

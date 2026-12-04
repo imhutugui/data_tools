@@ -2,7 +2,8 @@
 //
 // 对齐 Python datatools.backend.ecal_backend.EcalBackend：
 //   - topic 名映射: "/sensor_msgs/Imu" → eCAL topic "proto:sensor_msgs/Imu"
-//   - topic 类型名: "proto"
+//   - topic 类型名: advertise 带 schema_desc 时通告其中的真实 ROS 类型
+//                   （如 "sensor_msgs/msg/Imu"），否则退回占位符 "proto"
 //   - 单帧格式:     裸 protobuf payload（无 8B 时间戳前缀；时间戳在 header.stamp）
 //
 // 一个 EcalPublisher 实例可以发布多个 topic（按 topic 名自动创建 CPublisher）。
@@ -48,6 +49,10 @@ public:
     EcalPublisher& operator=(const EcalPublisher&) = delete;
 
     /// 显式注册 topic，返回 channel id（重复注册返回已存在的 id）。
+    ///
+    /// @param schema_desc base64(FileDescriptorSet)。可解析时用它填 eCAL 的
+    ///        datatype name（ROS 风格类型名）并附带原始 descriptor；解析失败
+    ///        则通告占位类型 "proto"，由消费端按载荷嗅探。
     int advertise(const std::string& topic, const std::string& schema_desc = "");
 
     /// 按 channel id 发布（payload 不含 8B 时间戳前缀，函数内部附加）。
