@@ -10,11 +10,17 @@ name = "datatools"
 version = "1.0.0"
 description = "Cross-platform data bridge: MCAP/rosbag2 -> Protobuf -> ZMQ/eCAL/WebSocket"
 requires-python = ">=3.9"
+# 包名按 PyPI 实名校验过 (T52): pip 的发行名与 import 名不一致的地方都写在这里 ——
+#   import zmq     -> pyzmq          (旧写作 zmq, PyPI 上不存在)
+#   import mcap_ros2 -> mcap-ros2-support (旧写作 mcap-ros2-pb3, PyPI 上不存在)
+#   numpy 是硬依赖 (transform/time_extrap.py、converters/pointcloud2.py 直接 import),
+#   此前没声明, 干净环境装完仍 ModuleNotFoundError。
 dependencies = [
     "mcap>=1.0",
-    "mcap-ros2-pb3>=0.5",
+    "mcap-ros2-support>=0.5",
     "protobuf>=4.0",
-    "zmq>=25.0",
+    "pyzmq>=25.0",
+    "numpy>=1.21",
     "click>=8.0",
     "pyyaml>=6.0",
 ]
