@@ -70,3 +70,12 @@ message GetCostmapResponse {
   bytes data = 5;              // 本片数据
   uint64 grid_stamp_ns = 6;    // 栅格内容版本戳（纳秒）；同一次分片拉取中必须一致
 }
+
+// SMW 服务声明：rpc 名与 src/comm/smw_rpc_service.cpp 的 method 字符串逐字一致。
+// 一元 rpc；长目标下发/取消/反馈将来可另建带 option (smw.action) 的 service。
+service NavigationService {
+  rpc SetNavGoal(SetNavGoalRequest) returns (SetNavGoalResponse);
+  rpc SetWaypoints(SetWaypointsRequest) returns (SetWaypointsResponse);
+  rpc CancelNav(CancelNavRequest) returns (CancelNavResponse);
+  rpc GetCostmap(GetCostmapRequest) returns (GetCostmapResponse);
+}

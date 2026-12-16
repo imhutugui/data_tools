@@ -73,3 +73,13 @@ message GetStatusResponse {
   uint32 goal_state = 3;     // 当前导航目标内部状态（0 = 无目标）
   uint64 last_pose_ns = 4;   // 最近一次位姿时间戳（纳秒；0 = 从未输出）
 }
+
+// SMW 服务声明：rpc 名与 src/comm/smw_rpc_service.cpp 的 method 字符串逐字一致。
+// 一元 rpc；protoc-gen-smw 不支持 streaming。
+service AdminService {
+  rpc SetParam(SetParamRequest) returns (SetParamResponse);
+  rpc GetParam(GetParamRequest) returns (GetParamResponse);
+  rpc SaveMap(SaveMapRequest) returns (SaveMapResponse);
+  rpc Optimize(OptimizeRequest) returns (OptimizeResponse);
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+}

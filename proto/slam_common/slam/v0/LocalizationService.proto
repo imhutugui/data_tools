@@ -52,3 +52,16 @@ message GetPoseResponse {
   repeated double covariance = 3 [packed = true]; // 6x6 行主序；空 = 未提供
   uint64 stamp_ns = 4;          // 位姿对应的传感器时间（纳秒；0 = 未知）
 }
+
+// ---------------------------------------------------------------------------
+// SMW 服务声明（protoc-gen-smw 生成 ServiceBase / Stub / ServiceTraits）。
+//
+// rpc 名与 src/comm/smw_rpc_service.cpp 的 12 个 method 字符串逐字一致 ——
+// 迁移期两边必须同名，否则外部客户端按老 method 名调用会拿到 NOT_INITIALIZED。
+// 一元 rpc：protoc-gen-smw 不支持 streaming。
+// ---------------------------------------------------------------------------
+service LocalizationService {
+  rpc SetInitialPose(SetInitialPoseRequest) returns (SetInitialPoseResponse);
+  rpc Relocalize(RelocalizeRequest) returns (RelocalizeResponse);
+  rpc GetPose(GetPoseRequest) returns (GetPoseResponse);
+}

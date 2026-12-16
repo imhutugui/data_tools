@@ -1,4 +1,9 @@
-"""slam_common 服务的 Python 客户端（R7，eCAL 原生 service）。
+"""slam_common 服务的 Python 客户端（R7）。
+
+2026-12-15 起服务面协议改为 smw 强类型 Service（pub/sub 主题
+`__svc/<proto 服务全名>/<Method>/{req,rep}` + 20B 小端头），不再使用 eCAL
+原生 service。本文件用 eCAL nanobind pub/sub 实现同一套线上协议，对外
+12 个方法签名与 `CallResult` 语义保持不变。
 
 每个方法对应 docs/R7_RPC_PLAN.md §1 服务清单里的一行。
 所有方法**失败也回包**：返回 Response proto（status 填了失败原因），
@@ -16,10 +21,12 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 from typing import Optional
 
 import datatools.proto_gen  # noqa: F401  (注入 sys.path)
+from datatools.service import _smw_wire as smw
 from datatools.proto_gen.slam_common.common.v0 import Geometry_pb2, Status_pb2
 from datatools.proto_gen.slam_common.slam.v0 import (
     AdminService_pb2,
@@ -76,6 +83,217 @@ def _make_stub(resp_cls, error_name: int, message: str, code: int = -1):
     return resp
 
 
+class _SmwServiceResponse:
+    """模拟 nanobind ServiceResponse 的最小对象（_call 只读这三个字段）。"""
+
+    __slots__ = ("response", "call_state", "ret_state")
+
+    def __init__(self, response: bytes, call_state: int, ret_state: int):
+        self.response = response
+        self.call_state = call_state   # 1 = EXECUTED（非 1 由 _call 当传输失败）
+        self.ret_state = ret_state
+
+
+class _SmwServiceTransport:
+    """smw service 协议客户端：eCAL pub/sub + PING/PONG 暖机 + call_id 匹配。"""
+
+    def __init__(self, service_name: str = "slam"):
+        self._nb = smw.ensure_ecal("datatools_service")
+        self._service_name = service_name or "slam"
+        self._lock = threading.RLock()
+        self._cv = threading.Condition(self._lock)
+        self._send_lock = threading.Lock()
+        self._client_id = smw.new_client_id()
+        self._next_call = 1
+        self._connected = False
+        self._pong_methods = set()
+        self._pubs = {}
+        self._subs = {}
+        self._cbs = {}
+        self._pending = set()
+        self._replies = {}
+
+    def _ensure_endpoints(self, method: str) -> None:
+        with self._lock:
+            if method in self._pubs:
+                return
+            try:
+                req_t = smw.req_topic(self._service_name, method)
+                rep_t = smw.rep_topic(self._service_name, method)
+            except KeyError as exc:
+                raise ValueError(str(exc)) from None
+            # C++ smw default wire=smw (non-raw): type name "smw/svc", encoding/descriptor empty.
+            # (If C++ uses wire=raw&compat=datatools, encoding must be "proto" and topics need proto: prefix.)
+            dt_req = self._nb.DataTypeInformation("smw/svc", "", b"")
+            dt_rep = self._nb.DataTypeInformation("smw/svc", "", b"")
+            pub = self._nb.Publisher(req_t, dt_req)
+            sub = self._nb.Subscriber(rep_t, dt_rep)
+            cb = lambda *args, _m=method: self._on_receive(_m, args)  # noqa: E731
+            sub.set_receive_callback(cb)
+            self._pubs[method] = pub
+            self._subs[method] = sub
+            self._cbs[method] = cb
+
+    def _on_receive(self, method: str, args) -> None:
+        try:
+            data = bytes(args[2].buffer) if len(args) >= 3 else bytes(args[-1])
+        except Exception:
+            return
+        frame = smw.unpack_smw1(data)
+        if frame is None:
+            return
+        _type_name, payload, _sender = frame
+        msg = smw.unpack(payload)
+        if msg is None:
+            return
+        kind, code, call_id, client_id, body = msg
+        if client_id != self._client_id:
+            return
+        with self._cv:
+            if kind == smw.KIND_PONG:
+                self._connected = True
+                self._pong_methods.add(method)
+                self._cv.notify_all()
+            elif kind == smw.KIND_REP:
+                key = (method, call_id)
+                if key in self._pending:
+                    self._replies[key] = (code, body)
+                    self._cv.notify_all()
+
+    def _send(self, method: str, frame: bytes) -> bool:
+        with self._lock:
+            pub = self._pubs.get(method)
+        if pub is None:
+            return False
+        try:
+            with self._send_lock:
+                return bool(pub.send(frame))
+        except Exception:
+            return False
+
+    def is_connected(self) -> bool:
+        with self._cv:
+            return self._connected
+
+    def _ensure_method_ready(self, method: str, deadline: float) -> bool:
+        """PING/PONG 握手该方法的 req/rep 端点，保证 eCAL 发现已完成。"""
+        try:
+            self._ensure_endpoints(method)
+        except Exception:
+            return False
+        while True:
+            with self._cv:
+                if method in self._pong_methods:
+                    return True
+                now = time.monotonic()
+                if now >= deadline:
+                    return False
+                probe = self._next_call
+                self._next_call += 1
+            frame = smw.pack_smw1(smw.pack(smw.KIND_PING, smw.CODE_OK, probe, self._client_id), sender_id=self._client_id)
+            self._send(method, frame)
+            with self._cv:
+                if method in self._pong_methods:
+                    return True
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return method in self._pong_methods
+                self._cv.wait(min(0.2, rem))
+
+    def wait_for_service(self, timeout_ms: int = 5000) -> bool:
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+        if not self._service_name or self._service_name == "slam":
+            methods = list(smw.METHOD_SERVICE)
+            for method in methods:
+                try:
+                    self._ensure_endpoints(method)
+                except Exception:
+                    return False
+        else:
+            methods = ["GetStatus"]
+            try:
+                self._ensure_endpoints("GetStatus")
+            except Exception:
+                return False
+        # 所有方法端点一起注册、一起发 PING：eCAL 发现按进程周期刷新，
+        # 逐个串行握手会被拖成 N 个刷新周期。收到任意 PONG 后再给 1s 宽限
+        # 等其余方法；对只实现了部分 service 的对端（如探针）也判在线。
+        first_pong_at = None
+        while True:
+            with self._cv:
+                missing = [m for m in methods if m not in self._pong_methods]
+                if not missing:
+                    return True
+                now = time.monotonic()
+                if now >= deadline:
+                    return first_pong_at is not None
+                if first_pong_at is None and len(missing) < len(methods):
+                    first_pong_at = now
+                if first_pong_at is not None and now - first_pong_at >= 1.0:
+                    return True
+                probes = []
+                for m in missing:
+                    probe = self._next_call
+                    self._next_call += 1
+                    probes.append((m, probe))
+            for m, probe in probes:
+                frame = smw.pack_smw1(smw.pack(smw.KIND_PING, smw.CODE_OK, probe,
+                                 self._client_id), sender_id=self._client_id)
+                self._send(m, frame)
+            with self._cv:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return first_pong_at is not None
+                self._cv.wait(min(0.15, rem))
+
+    def call_with_response(self, method: str, request: bytes,
+                           timeout_ms: int):
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+        if not self._ensure_method_ready(method, deadline):
+            return None
+        with self._cv:
+            if time.monotonic() >= deadline:
+                return None
+            cid = self._next_call
+            self._next_call += 1
+            pkey = (method, cid)
+            self._pending.add(pkey)
+        frame = smw.pack_smw1(smw.pack(smw.KIND_REQ, smw.CODE_OK, cid, self._client_id,
+                         bytes(request)), sender_id=self._client_id)
+        try:
+            # eCAL SHM: send once then wait (matches smw C++ ServiceClient default retry_ms=0).
+            # Do not spam same call_id (large GetCostmap would clog).
+            self._send(method, frame)
+            while True:
+                with self._cv:
+                    reply = self._replies.pop((method, cid), None)
+                    if reply is not None:
+                        code, body = reply
+                        if code == smw.CODE_OK:
+                            return [_SmwServiceResponse(body, 1, 0)]
+                        return [_SmwServiceResponse(body, 2, code)]
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return None
+                    self._cv.wait(rem)
+        finally:
+            with self._cv:
+                self._pending.discard(pkey)
+                self._replies.pop((method, cid), None)
+
+    def close(self) -> None:
+        with self._lock:
+            subs = list(self._subs.values())
+            self._subs.clear()
+            self._cbs.clear()
+            self._pubs.clear()
+        for sub in subs:
+            try:
+                sub.remove_receive_callback()
+            except Exception:
+                pass
+
+
 class SlamServiceClient:
     """slam 服务的同步客户端。线程安全级别：每方法独立调用，实例可复用。"""
 
@@ -84,13 +302,8 @@ class SlamServiceClient:
 
         self._nb = nb
         self._service_name = service_name
-        if not nb.is_initialized():
-            nb.initialize("datatools_service")
-        self._client = nb.ServiceClient(service_name)
-        # 双平台绑定差异防御：Windows pip ecal 的 call_with_response 是
-        #   (method, request, timeout_ms) -> list[ServiceResponse] | None；
-        # C++ 侧的 ServiceResponseVecT 出参形式不存在。
-        # CallState 枚举成员也是大写（EXECUTED/FAILED/NONE/TIMEOUTED）。
+        self._client = _SmwServiceTransport(service_name)
+        # CallState 枚举（nanobind），_call 用它判断响应是否真实执行。
         self._call_state_executed = getattr(nb, "CallState", None)
 
     # ------------------------------------------------------------------
@@ -105,6 +318,8 @@ class SlamServiceClient:
         Returns:
             True = 已连接；False = 超时仍未连接（server 不在线）。
         """
+        if hasattr(self._client, "wait_for_service"):
+            return bool(self._client.wait_for_service(timeout_ms))
         deadline = time.monotonic() + timeout_ms / 1000.0
         while time.monotonic() < deadline:
             try:

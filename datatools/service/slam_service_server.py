@@ -1,5 +1,9 @@
 """slam 服务的 Python 测试桩服务器（R7）。
 
+2026-12-15 起与 C++ 侧同步改为 smw 强类型 Service 协议（pub/sub 主题
+`__svc/<proto 服务全名>/<Method>/{req,rep}` + 20B 小端头）；用 eCAL
+nanobind pub/sub 实现。
+
 **只做测试用**——生产提供方是 C++ 侧（slam_runner 接线，期 3）。
 桩上每个 method 都可注入：
   - 一个响应 proto（每次调用深拷贝返回）；
@@ -10,9 +14,11 @@
 """
 from __future__ import annotations
 
+import threading
 from typing import Callable, Dict, Optional, Union
 
 import datatools.proto_gen  # noqa: F401  (注入 sys.path)
+from datatools.service import _smw_wire as smw
 from datatools.proto_gen.slam_common.common.v0 import Status_pb2
 from datatools.proto_gen.slam_common.slam.v0 import (
     AdminService_pb2,
@@ -62,16 +68,16 @@ class SlamServiceStubServer:
     """eCAL service 测试桩。with 语句可用（退出即 stop）。"""
 
     def __init__(self, service_name: str = SERVICE_NAME):
-        import ecal.nanobind_core as nb
-
-        self._nb = nb
+        self._nb = smw.ensure_ecal("datatools_service")
         self._service_name = service_name
-        if not nb.is_initialized():
-            nb.initialize("datatools_service")
+        self._lock = threading.RLock()
+        self._send_lock = threading.Lock()
         self._handlers: Dict[str, Union[bytes, Callable[[bytes], bytes]]] = {}
-        self._server = nb.ServiceServer(service_name)
         self._registered: set = set()
         self._calls: Dict[str, int] = {}  # method → 调用计数（测试断言用）
+        self._pubs: Dict[str, object] = {}
+        self._subs: Dict[str, object] = {}
+        self._cbs: Dict[str, object] = {}
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -81,12 +87,19 @@ class SlamServiceStubServer:
             self._register(method, req_cls, resp_cls)
 
     def stop(self) -> None:
-        for method in list(self._registered):
+        # 先在锁外摘掉回调：remove_receive_callback 会等在途回调，
+        # 若持锁调用，回调里再拿同一把锁就会死锁。
+        with self._lock:
+            subs = list(self._subs.values())
+            self._registered.clear()
+            self._subs.clear()
+            self._cbs.clear()
+            self._pubs.clear()
+        for sub in subs:
             try:
-                self._server.remove_method_callback(method)
+                sub.remove_receive_callback()
             except Exception:
                 pass
-        self._registered.clear()
 
     def __enter__(self):
         self.start()
@@ -100,51 +113,99 @@ class SlamServiceStubServer:
     # 注册
     # ------------------------------------------------------------------
     def _register(self, method: str, req_cls, resp_cls) -> None:
-        # ⚠️ eCAL 6 nanobind 绑定的 method 回调约定（实测逐签名验证）：
-        #   参数  (ServiceMethodInformation, request: bytes)
-        #   返回  (ret_state: int, response: bytes) 元组——
-        # 返回裸 bytes/str 会 "bad cast"（call_state=EXECUTED 但 ret=-1、
-        # response 空），必须返回元组。与 C++ 的出参形式不同。
-        def _dispatch(_info, request: bytes):
-            self._calls[method] = self._calls.get(method, 0) + 1
-            handler = self._handlers.get(method)
-            if handler is None:
-                resp = resp_cls()
-                resp.status.code = -1
-                resp.status.error_name = Status_pb2.ERROR_CODE_NOT_INITIALIZED
-                resp.status.message = f"stub: handler for {method} not set"
-                return (resp.status.code, resp.SerializeToString())
-            if callable(handler):
-                # 故障注入 handler 返回 bytes → 包成 (0, bytes)
-                out = handler(request)
-                if isinstance(out, tuple):
-                    return out
-                return (0, out)
-            return (0, handler)  # 预序列化响应
+        rep_t = smw.rep_topic(self._service_name, method)
+        req_t = smw.req_topic(self._service_name, method)
+        # C++ smw default wire=smw (non-raw): type name "smw/svc", encoding/descriptor empty.
+        dt_rep = self._nb.DataTypeInformation("smw/svc", "", b"")
+        dt_req = self._nb.DataTypeInformation("smw/svc", "", b"")
+        pub = self._nb.Publisher(rep_t, dt_rep)
+        sub = self._nb.Subscriber(req_t, dt_req)
 
-        info = self._nb.ServiceMethodInformation()
-        info.method_name = method
-        info.request_type.name = f"proto:{req_cls.DESCRIPTOR.full_name}"
-        info.response_type.name = f"proto:{resp_cls.DESCRIPTOR.full_name}"
-        self._server.set_method_callback(info, _dispatch)
-        self._registered.add(method)
+        def _on_receive(*args, _method=method, _resp_cls=resp_cls):
+            try:
+                data = bytes(args[2].buffer) if len(args) >= 3 else bytes(args[-1])
+            except Exception:
+                return
+            frame = smw.unpack_smw1(data)
+            if frame is None:
+                return
+            _type_name, payload, _sender = frame
+            msg = smw.unpack(payload)
+            if msg is None:
+                return
+            kind, _code, call_id, client_id, body = msg
+            if kind == smw.KIND_PING:
+                self._publish(_method, smw.pack_smw1(smw.pack(
+                    smw.KIND_PONG, smw.CODE_OK, call_id, client_id), sender_id=0))
+                return
+            if kind != smw.KIND_REQ:
+                return
+            with self._lock:
+                self._calls[_method] = self._calls.get(_method, 0) + 1
+                handler = self._handlers.get(_method)
+            try:
+                out = self._dispatch(_method, handler, body, _resp_cls)
+                rep = smw.pack_smw1(smw.pack(smw.KIND_REP, smw.CODE_OK,
+                                 call_id, client_id, out), sender_id=0)
+            except Exception as exc:  # matches smw: exception -> HANDLER_ERROR
+                rep = smw.pack_smw1(smw.pack(smw.KIND_REP, smw.CODE_FAIL,
+                                 call_id, client_id, str(exc).encode()), sender_id=0)
+            self._publish(_method, rep)
+
+        cb = lambda *args, _m=method: _on_receive(*args)  # noqa: E731
+        sub.set_receive_callback(cb)
+        with self._lock:
+            self._pubs[method] = pub
+            self._subs[method] = sub
+            self._cbs[method] = cb
+            self._registered.add(method)
+
+    def _dispatch(self, method: str, handler,
+                  request_bytes: bytes, resp_cls) -> bytes:
+        if handler is None:
+            resp = resp_cls()
+            resp.status.code = -1
+            resp.status.error_name = Status_pb2.ERROR_CODE_NOT_INITIALIZED
+            resp.status.message = f"stub: handler for {method} not set"
+            return resp.SerializeToString()
+        if callable(handler):
+            out = handler(request_bytes)
+            if isinstance(out, tuple):
+                out = out[1] if len(out) > 1 else b""
+            return bytes(out)
+        return bytes(handler)
+
+    def _publish(self, method: str, frame: bytes) -> None:
+        with self._lock:
+            pub = self._pubs.get(method)
+        if pub is None:
+            return
+        try:
+            with self._send_lock:
+                pub.send(frame)
+        except Exception:
+            pass
 
     def set_response(self, method: str, response_proto) -> None:
         """注入响应 proto（每次调用返回其序列化字节）。"""
-        self._handlers[method] = response_proto.SerializeToString()
+        with self._lock:
+            self._handlers[method] = response_proto.SerializeToString()
 
     def set_handler(self, method: str,
                     handler: Callable[[bytes], bytes]) -> None:
         """注入原始 handler（request bytes → response bytes），故障注入用。"""
-        self._handlers[method] = handler
+        with self._lock:
+            self._handlers[method] = handler
 
     def clear(self, method: str) -> None:
         """清除注入（回到 NOT_INITIALIZED 兜底）。"""
-        self._handlers.pop(method, None)
+        with self._lock:
+            self._handlers.pop(method, None)
 
     @property
     def calls(self) -> Dict[str, int]:
-        return dict(self._calls)
+        with self._lock:
+            return dict(self._calls)
 
     # ------------------------------------------------------------------
     # 便捷构造器：常用 mock 响应
