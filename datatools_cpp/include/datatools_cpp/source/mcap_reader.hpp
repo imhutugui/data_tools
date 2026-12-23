@@ -16,7 +16,7 @@
 //   0x0B Statistics  summary 段的统计（提供每 channel 消息数）
 //
 // 压缩：``none`` / ``lz4``（LZ4 Frame，与 Python mcap 一致）；``zstd`` 未链接
-// zstd 库，遇到会抛出明确错误（可用 tools/mcap_recompress.py 转存为 lz4/none）。
+// zstd 库，遇到会抛出明确错误（可用 datatools_cpp/tests/mcap_recompress.py 转存为 lz4/none）。
 
 #ifndef DATATOOLS_CPP_SOURCE_MCAP_READER_HPP
 #define DATATOOLS_CPP_SOURCE_MCAP_READER_HPP

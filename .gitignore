@@ -22,8 +22,6 @@ proto/interfaces/msg_from_ros2/test_interface_files/
 proto/interfaces/msg_from_ros2/unique_identifier_msgs/
 
 # ---- SLAM 运行结果 / 数据 ----
-standalone_odometry/result/
-standalone_odometry/logs/
 datatools_cpp/**/proto_gen/
 *.pcd
 *.mcap

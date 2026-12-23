@@ -79,48 +79,6 @@ def test_require_platform() -> None:
         check("未 blocked 时放行", False, str(e))
 
 
-def test_ecal_rejected_on_macos() -> None:
-    print("\n[3] eCAL 后端在 macOS 上被明确拒绝")
-    from datatools.backend.base import BackendConfig
-    from datatools.backend.factory import BackendFactory
-
-    try:
-        BackendFactory.create(BackendConfig(name="ecal"))
-        err = None
-        exc_type = None
-    except Exception as e:  # noqa: BLE001
-        err = str(e)
-        exc_type = type(e)
-
-    if IS_MACOS:
-        check("抛出 PlatformUnsupported", exc_type is PlatformUnsupported, f"实际={exc_type}")
-        check("不误导 pip install ecal5", err is not None and "pip install" not in err, f"msg={err}")
-        check("指向替代后端", err is not None and ("zmq" in err or "ws" in err), f"msg={err}")
-    else:
-        check("非 macOS 不因平台被拒", exc_type is not PlatformUnsupported, f"实际={exc_type}: {err}")
-        print(f"    NOTE 非 macOS 平台({PLATFORM})，eCAL 结果={exc_type.__name__ if exc_type else 'ok'}")
-
-
-def test_ecal_sub_rejected_on_macos() -> None:
-    print("\n[4] eCAL 订阅端在 macOS 上被明确拒绝")
-    from datatools.subscriber.base import SubConfig
-    from datatools.subscriber import create_sub_backend
-
-    try:
-        create_sub_backend(SubConfig(name="ecal"))
-        err = None
-        exc_type = None
-    except Exception as e:  # noqa: BLE001
-        err = str(e)
-        exc_type = type(e)
-
-    if IS_MACOS:
-        check("抛出 PlatformUnsupported", exc_type is PlatformUnsupported, f"实际={exc_type}")
-        check("不误导 pip install ecal5", err is not None and "pip install" not in err, f"msg={err}")
-    else:
-        check("非 macOS 不因平台被拒", exc_type is not PlatformUnsupported, f"实际={exc_type}: {err}")
-
-
 def test_ecal_version_probe() -> None:
     print("\n[5] eCAL 版本探测不崩")
     try:
@@ -140,8 +98,6 @@ def main() -> int:
 
     test_platform_constants()
     test_require_platform()
-    test_ecal_rejected_on_macos()
-    test_ecal_sub_rejected_on_macos()
     test_ecal_version_probe()
 
     print("\n" + "-" * 64)

@@ -13,13 +13,6 @@
 #ifdef DATATOOLS_CPP_HAS_ECAL
 #include "datatools_cpp/ecal_runtime.hpp"
 #include "datatools_cpp/ecal_publisher.hpp"
-#include "datatools_cpp/ecal_consumer.hpp"
 #endif  // DATATOOLS_CPP_HAS_ECAL
-
-#ifdef DATATOOLS_CPP_HAS_WS
-#include "datatools_cpp/json_lite.hpp"
-#include "datatools_cpp/ws_publisher.hpp"
-#include "datatools_cpp/ws_subscriber.hpp"
-#endif  // DATATOOLS_CPP_HAS_WS
 
 #endif  // DATATOOLS_CPP_HPP

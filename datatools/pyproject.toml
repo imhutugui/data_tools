@@ -1,5 +1,5 @@
-# datatools — 跨平台数据桥接工具
-# 从 MCAP / rosbag2 读取数据，以 Protobuf 格式发布到中间件（ZMQ / eCAL / WebSocket）
+# datatools — 跨平台数据解析库
+# 从 MCAP / rosbag2 / ROS1 bag 读取并转换为 Protobuf
 
 [build-system]
 requires = ["setuptools>=65"]
@@ -8,10 +8,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "datatools"
 version = "1.0.0"
-description = "Cross-platform data bridge: MCAP/rosbag2 -> Protobuf -> ZMQ/eCAL/WebSocket"
+description = "Cross-platform data parser: MCAP/rosbag2/ROS1 bag -> Protobuf"
 requires-python = ">=3.9"
 # 包名按 PyPI 实名校验过 (T52): pip 的发行名与 import 名不一致的地方都写在这里 ——
-#   import zmq     -> pyzmq          (旧写作 zmq, PyPI 上不存在)
 #   import mcap_ros2 -> mcap-ros2-support (旧写作 mcap-ros2-pb3, PyPI 上不存在)
 #   numpy 是硬依赖 (transform/time_extrap.py、converters/pointcloud2.py 直接 import),
 #   此前没声明, 干净环境装完仍 ModuleNotFoundError。
@@ -19,22 +18,7 @@ dependencies = [
     "mcap>=1.0",
     "mcap-ros2-support>=0.5",
     "protobuf>=4.0",
-    "pyzmq>=25.0",
     "numpy>=1.21",
-    "click>=8.0",
-    "pyyaml>=6.0",
-]
-
-[project.optional-dependencies]
-ecal = [
-    "ecal5>=5.0",
-]
-ws = [
-    "foxglove-websocket>=0.1",
-]
-all = [
-    "ecal5>=5.0",
-    "foxglove-websocket>=0.1",
 ]
 
 [project.scripts]

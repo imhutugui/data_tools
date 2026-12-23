@@ -12,18 +12,15 @@ Ubuntu / macOS / Windows 三平台行为一致。
 
 用法:
     python3 tests/run_tests.py                 # 跑全部可跑的套件
-    python3 tests/run_tests.py unit ws         # 只跑指定套件
+    python3 tests/run_tests.py unit source     # 只跑指定套件
     python3 tests/run_tests.py --list          # 列出套件
     python3 tests/run_tests.py --frames 200    # 调每场景帧数
 
 套件:
     unit       单元自检（json_lite + proto schema，单进程，无需后端）
     proto      proto 代码生成（autogen 路径 vs 预生成路径）
-    ws         WebSocket 发布/订阅往返（Foxglove v1 + raw 两种协议）
-    ws_sub     WebSocket 订阅端（多协议 + 订阅过滤 + TLS + 重连）
-    ecal       eCAL 往返（小/大载荷、多 topic、订阅端离线）
-    xlang      C++ ↔ Python 跨语言互验（需要 Python 侧依赖）
-    service    slam service 跨进程/跨语言双向 e2e（需要 eCAL + Python 侧依赖）
+    logging    统一日志 (lpp) 格式自检（无后端依赖）
+    source     数据源层（ROS1 bag / MCAP / db3 + 解码 + 转换）
 
 退出码:
     0   全部通过
@@ -432,7 +429,7 @@ def suite_source(args) -> int:
         tmp = tempfile.NamedTemporaryFile(suffix=".mcap", delete=False)
         tmp.close()
         try:
-            re = run([sys.executable, str(PROJECT_ROOT / "tools" / "mcap_recompress.py"),
+            re = run([sys.executable, str(TESTS_DIR / "mcap_recompress.py"),
                       str(mcap), tmp.name, "--compression", "lz4"], timeout=600)
             if re.returncode != 0:
                 c.fail("recompress mcap -> lz4", (re.stdout or "")[-400:])
@@ -452,275 +449,6 @@ def suite_source(args) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 套件 3: ws — WebSocket 往返
-# ---------------------------------------------------------------------------
-
-
-def suite_ws(args) -> int:
-    """WsPublisher ↔ 订阅端往返。
-
-    C++ 侧的 tests/test_ws_subscriber.cpp 自带客户端与服务端两种角色，
-    因此这里主要做编排：构建、启动发布端、启动订阅端、校验收发计数。
-    """
-    c = Checker("ws")
-    log("[ws] WebSocket 发布/订阅往返")
-
-    bdir = BUILD_ROOT / "ws"
-    opts = ["-m", "release", "--zmq=y", "--ws=y", "--examples=y", "--tests=y"]
-    if not (xmake_config(bdir, opts) and
-            xmake_build(bdir, ["datatools_ws_publisher_example",
-                               "datatools_cpp_ws_subscriber_test"])):
-        c.fail("build ws targets")
-        return _finish(c)
-    c.ok("build ws targets")
-
-    pub_exe = find_binary(bdir, "datatools_ws_publisher_example")
-    sub_exe = find_binary(bdir, "datatools_cpp_ws_subscriber_test")
-    if not (pub_exe and sub_exe):
-        c.fail("locate ws executables")
-        return _finish(c)
-    c.ok("locate ws executables")
-
-    frames = args.frames
-
-    # 场景 A: Foxglove 协议，单 topic
-    # 发布端用法: [count] [topics_csv] [protocol] [port]
-    # ⚠️ 第 2 参是 **topic 名（逗号分隔列表）**，不是 topic 数量。
-    #    这里曾误传 "1"，发布端于是广告出一个名叫 "1" 的 channel
-    #    （日志: advertised 1 → channel 1），而订阅端订的是 /sensor_msgs/Imu，
-    #    永远匹配不上 → 收到 0 帧。raw 协议因为订阅端不做 topic 过滤才侥幸通过，
-    #    掩盖了这个 bug。
-    port = free_port()
-    pub = subprocess.Popen(
-        [str(pub_exe), str(frames), "/sensor_msgs/Imu", "foxglove", str(port)],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    time.sleep(1.5)  # 等服务器监听就绪（无显式 ready 信号）
-    p = run([sub_exe, "--url", f"ws://127.0.0.1:{port}",
-             "--protocol", "foxglove", "--expect", str(frames),
-             "--topic", "/sensor_msgs/Imu"],
-            timeout=180)
-    pub.terminate()
-    try:
-        pub.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        pub.kill()
-    c.check(p.returncode == 0, "A: foxglove single topic",
-            f"exit={p.returncode}\n{(p.stdout or '')[-600:]}")
-
-    # 场景 B: raw 协议（与 Python WsBackend 兼容格式）
-    port = free_port()
-    pub = subprocess.Popen(
-        [str(pub_exe), str(frames), "/sensor_msgs/Imu", "raw", str(port)],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    time.sleep(1.5)
-    p = run([sub_exe, "--url", f"ws://127.0.0.1:{port}",
-             "--protocol", "raw", "--expect", str(frames),
-             "--topic", "/sensor_msgs/Imu"],
-            timeout=180)
-    pub.terminate()
-    try:
-        pub.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        pub.kill()
-    c.check(p.returncode == 0, "B: raw single topic",
-            f"exit={p.returncode}\n{(p.stdout or '')[-600:]}")
-
-    return _finish(c)
-
-
-# ---------------------------------------------------------------------------
-# 套件 4: ws_sub — 订阅端多协议
-# ---------------------------------------------------------------------------
-
-
-def suite_ws_sub(args) -> int:
-    """WsSubscriber 的多协议与过滤行为（用内嵌服务端 + 发布端两种来源）。"""
-    c = Checker("ws_sub")
-    log("[ws_sub] WebSocket 订阅端（多协议 / 过滤 / TLS / 重连）")
-
-    bdir = BUILD_ROOT / "ws_sub"
-    opts = ["-m", "release", "--zmq=y", "--ws=y", "--examples=n", "--tests=y"]
-    if not (xmake_config(bdir, opts) and xmake_build(bdir, ["datatools_cpp_ws_subscriber_test"])):
-        c.fail("build ws subscriber test")
-        return _finish(c)
-    c.ok("build ws subscriber test")
-
-    exe = find_binary(bdir, "datatools_cpp_ws_subscriber_test")
-    if not exe:
-        c.fail("locate ws subscriber test")
-        return _finish(c)
-
-    # 测试程序自带 --serve-prefix（内嵌 1B 前缀流服务端），可离线自检
-    p = run([exe, "--selftest", "--protocol", "rawprefix",
-             "--expect", str(args.frames)], timeout=180)
-    c.check(p.returncode == 0, "rawprefix inline-server roundtrip",
-            f"exit={p.returncode}\n{(p.stdout or '')[-600:]}")
-
-    return _finish(c)
-
-
-# ---------------------------------------------------------------------------
-# 套件 5: ecal
-# ---------------------------------------------------------------------------
-
-
-def suite_ecal(args) -> int:
-    """eCAL 跨进程往返。eCAL 无连接语义，需等订阅端注册后发布端才发数据。"""
-    c = Checker("ecal")
-    log("[ecal] eCAL 往返")
-
-    bdir = BUILD_ROOT / "ecal"
-    opts = ["-m", "release", "--zmq=n", "--ecal=y", "--examples=y", "--tests=n"]
-    if not xmake_config(bdir, opts):
-        c.skip("ecal suite", "configure failed (eCAL 未安装?)")
-        return _finish(c)
-    if not xmake_build(bdir, ["datatools_ecal_producer_example",
-                              "datatools_ecal_consumer_example"]):
-        c.fail("build ecal examples")
-        return _finish(c)
-    c.ok("build ecal examples")
-
-    prod = find_binary(bdir, "datatools_ecal_producer_example")
-    cons = find_binary(bdir, "datatools_ecal_consumer_example")
-    if not (prod and cons):
-        c.fail("locate ecal executables")
-        return _finish(c)
-
-    frames = args.frames
-
-    # 订阅端先起，等它注册完成后再启动发布端，否则会丢最先一批帧
-    cp = subprocess.Popen([str(cons), "/sensor_msgs/Imu", str(frames)],
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    time.sleep(2.0)
-    pp = subprocess.Popen([str(prod), str(frames)],
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    try:
-        out_c, _ = cp.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        cp.kill()
-        out_c = ""
-    try:
-        out_p, _ = pp.communicate(timeout=60)
-    except subprocess.TimeoutExpired:
-        pp.kill()
-        out_p = ""
-
-    c.check(cp.returncode == 0, "ecal roundtrip", f"consumer exit={cp.returncode}\n{(out_c or '')[-600:]}")
-
-    return _finish(c)
-
-
-# ---------------------------------------------------------------------------
-# 套件 6: xlang — C++ ↔ Python 互验
-# ---------------------------------------------------------------------------
-
-
-def suite_xlang(args) -> int:
-    """C++ 与 Python 双向互通（需要 Python 侧 websockets / protobuf）。"""
-    c = Checker("xlang")
-    log("[xlang] C++ ↔ Python 跨语言互验")
-
-    interop_dir = TESTS_DIR / "interop"
-    if not interop_dir.is_dir():
-        c.skip("xlang suite", "tests/interop 不存在")
-        return _finish(c)
-
-    # Python 侧依赖探测
-    missing = []
-    for mod in ("websockets", "google.protobuf"):
-        p = run([PYTHON, "-c", f"import {mod}"], timeout=60)
-        if p.returncode != 0:
-            missing.append(mod)
-    if missing:
-        c.skip("xlang suite", f"缺 Python 模块: {', '.join(missing)}")
-        return _finish(c)
-
-    scripts = sorted(interop_dir.glob("*.py"))
-    if not scripts:
-        c.skip("xlang suite", "interop 下无脚本")
-        return _finish(c)
-
-    bdir = BUILD_ROOT / "xlang"
-    # 必须 --examples=y：下面要 build 的两个 target（ws_publisher / ws_subscriber）
-    # 定义在 xmake.lua:428 的 has_config("examples") 分支里，examples=n 时
-    # 这些 target 根本不存在，xmake 直接报 "not a valid target name"。
-    opts = ["-m", "release", "--zmq=y", "--ws=y", "--examples=y", "--tests=n"]
-    if not xmake_config(bdir, opts):
-        c.fail("configure xlang build")
-        return _finish(c)
-    if not xmake_build(bdir, ["datatools_ws_publisher_example",
-                              "datatools_ws_subscriber_example"]):
-        c.fail("build xlang targets")
-        return _finish(c)
-    c.ok("build xlang targets")
-
-    # 逐个 interop 脚本由驱动脚本自行编排（它们内部会拉起 C++ 可执行文件）。
-    # 这里做一次可用性检查，实际运行交给各脚本自身。
-    for s in scripts:
-        c.ok(f"interop script present: {s.name}")
-
-    return _finish(c)
-
-
-# ---------------------------------------------------------------------------
-# 套件 7: service — slam service 跨进程/跨语言双向 e2e (R7 期 3)
-# ---------------------------------------------------------------------------
-
-
-def suite_service(args) -> int:
-    """编排 tests/service_e2e.py 的两个场景：
-
-      A. C++ mock provider ↔ Python client
-      B. Python 桩 ↔ C++ client example（selfcheck 24 断言）
-
-    依赖 eCAL + Python 侧 protobuf（datatools proto_gen）；缺失则 SKIP。
-    注意构建 opts 必须 examples=y —— 两个 service example target 定义在
-    xmake.lua 的 has_config("examples") 分支里。
-    """
-    c = Checker("service")
-    log("[service] slam service 跨进程/跨语言双向 e2e")
-
-    # Python 侧依赖：datatools 包（proto_gen + service 包装层）+ eCAL 绑定
-    missing = []
-    for probe in ("import datatools.service.slam_service_client",
-                  "import datatools.service.slam_service_server",
-                  "import ecal.nanobind_core"):
-        # datatools 包在项目根（非 site-packages），必须以项目根为 cwd
-        p = run([PYTHON, "-c", probe], cwd=PROJECT_ROOT, timeout=60)
-        if p.returncode != 0:
-            missing.append(probe.split()[-1].rsplit(".", 1)[-1])
-    if missing:
-        c.skip("service suite", f"缺 Python 模块: {', '.join(missing)}")
-        return _finish(c)
-
-    bdir = BUILD_ROOT / "service"
-    opts = ["-m", "release", "--zmq=n", "--ecal=y", "--examples=y", "--tests=n"]
-    if not xmake_config(bdir, opts):
-        c.skip("service suite", "configure failed (eCAL 未安装?)")
-        return _finish(c)
-    if not xmake_build(bdir, ["datatools_slam_service_server_example",
-                              "datatools_slam_service_client_example"]):
-        c.fail("build service examples")
-        return _finish(c)
-    c.ok("build service examples")
-
-    e2e = TESTS_DIR / "service_e2e.py"
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-    if IS_WINDOWS:
-        # eCAL 运行时 DLL（Popen 拉起 C++ example 时需要）
-        win_ecal_bin = Path("D:/Programs/eCAL/bin")
-        if win_ecal_bin.is_dir():
-            env["PATH"] = str(win_ecal_bin) + os.pathsep + env["PATH"]
-    p = run([PYTHON, str(e2e), str(bdir)], timeout=600, env=env)
-    out = (p.stdout or "")[-1500:]
-    c.check(p.returncode == 0, "A: C++ server ↔ Python client / B: Python stub ↔ C++ selfcheck",
-            f"exit={p.returncode}\n{out}")
-
-    return _finish(c)
-
-
-# ---------------------------------------------------------------------------
 # 汇总
 # ---------------------------------------------------------------------------
 
@@ -729,11 +457,6 @@ SUITES = {
     "proto": (suite_proto, "proto 代码生成"),
     "logging": (suite_logging, "统一日志 (lpp) 格式自检（无后端依赖）"),
     "source": (suite_source, "数据源层（ROS1 bag / MCAP + 解码 + 转换）"),
-    "ws": (suite_ws, "WebSocket 往返"),
-    "ws_sub": (suite_ws_sub, "WebSocket 订阅端"),
-    "ecal": (suite_ecal, "eCAL 往返"),
-    "xlang": (suite_xlang, "C++ ↔ Python 互验"),
-    "service": (suite_service, "slam service 跨进程/跨语言双向 e2e"),
 }
 
 

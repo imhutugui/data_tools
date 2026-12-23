@@ -108,10 +108,6 @@ option("zmq",     {default = true,  showmenu = true,
                    description = "Enable ZMQ backend (libzmq + cppzmq)"})
 option("ecal",    {default = false, showmenu = true,
                    description = "Enable eCAL backend (Linux/Windows only)"})
-option("ws",      {default = false, showmenu = true,
-                   description = "Enable WebSocket (Foxglove v1) backend via Boost.Beast"})
-option("tls",     {default = true,  showmenu = true,
-                   description = "Enable wss:// (TLS) for WsSubscriber when --ws=y (needs OpenSSL)"})
 option("zstd",    {default = false, showmenu = true,
                    description = "Enable zstd-compressed MCAP chunks (needs xrepo package zstd)"})
 option("ecal_version", {default = "auto", showmenu = true,
@@ -260,31 +256,6 @@ if has_config("source") then
     end
 end
 
-if has_config("ws") then
-    -- Boost.Beast / Asio 全部 header-only，不需要链接任何 Boost 库。
-    --
-    -- 为什么这里走 b2（cmake = false）：
-    --   xmake-repo 的 boost 包在 CMake 路径下会把"未显式启用的库"写进
-    --   BOOST_EXCLUDE_LIBRARIES（packages/b/boost/cmake/install.lua:93-107），
-    --   而被排除的库**头文件不会安装**。唯一豁免是 header_only_buildable 白名单
-    --   （libs.lua:174），**asio 不在其中**；beast 根本不在库名单里。
-    --   于是默认配置下 #include <boost/asio.hpp> 必然 C1083。
-    --   而 b2 路径会先跑 `b2 headers`，把**全部**头文件装进 install 树，
-    --   与启用了哪些库无关 —— 最省事。代价是需要源码包含 bootstrap/Jamroot。
-    --
-    -- 另一条可行路线（本项目不需要，但换项目时要知道）：留在 CMake 路径 +
-    --   {configs = {asio = true}}，asio 头文件会正常安装；但同一配方会给每个
-    --   启用的库加一条 links，其中 asio / system 在 Boost 的 CMake 里是 INTERFACE
-    --   库、**没有 .lib 产物** → 链接期 LNK1181。那时必须用
-    --   add_packages("boost", {links = {...}}) 把 links 覆盖成真实存在的库名。
-    --   只有在"要和别的包（如 pcl）共用同一份 boost 变体"时，才值得走这条路。
-    add_requires("boost >=1.70", {system = false, configs = {cmake = false}})
-    if has_config("tls") then
-        add_requires("openssl", {system = false})
-    end
-end
-
-
 -- ============================================================================
 -- protobuf 生成代码（独立库；动态库形态下即 libdatatools_protos）
 -- ----------------------------------------------------------------------------
@@ -334,9 +305,8 @@ target("datatools_cpp")
             return get_config(name) == false
         end
 
-        if explicitly_disabled("zmq") and explicitly_disabled("ecal")
-                and explicitly_disabled("ws") then
-            raise("Enable at least one backend: --zmq=y and/or --ecal=y and/or --ws=y")
+        if explicitly_disabled("zmq") and explicitly_disabled("ecal") then
+            raise("Enable at least one backend: --zmq=y and/or --ecal=y")
         end
         if get_config("ecal") == true and is_plat("macosx") then
             raise("eCAL has no official macOS build; disable it with --ecal=n")
@@ -488,16 +458,7 @@ target("datatools_cpp")
     -- eCAL 后端（仅 Linux / Windows；macOS 无官方 eCAL）
     -- ----------------------------------------------------------------
     if has_config("ecal") then
-        add_files("src/ecal_runtime.cpp", "src/ecal_publisher.cpp", "src/ecal_consumer.cpp")
-        -- R7: slam 服务端/客户端（eCAL 原生 service + proto/slam_common 生成码）。
-        -- 生成的 .pb.cc 由 protobuf rule 从 proto/slam_common/ 产出，同一 protoc。
-        -- ⚠️ 独立的 -I 根：slam_common 的 import 路径是 "slam_common/..."
-        -- （相对 ../proto），与 ros2_std 的 "sensor_msgs/..."（相对 ../proto/ros2_std）
-        -- 根不同，不能共用 PROTO_SRC_REL；include 路径 = slam_common 生成根，
-        -- 代码里 #include "slam_common/slam/v0/Xxx.pb.h"。
-        add_files("src/service_server.cpp", "src/service_client.cpp")
-        -- slam_common 的 proto 已搬进 datatools_protos（rule 只在那里注册）；
-        -- 生成根 include 由 datatools_protos 的 proto_public 经 add_deps 传播。
+        add_files("src/ecal_runtime.cpp", "src/ecal_publisher.cpp")
         if is_plat("linux") then
             -- Linux: eCAL 6.1.1 deb，头/库都在系统默认路径（/usr/include、
             -- /usr/lib/x86_64-linux-gnu），无需 linkdirs。库名 = Windows 安装树同名
@@ -536,27 +497,6 @@ target("datatools_cpp")
                 add_defines("DATATOOLS_CPP_ECAL_VERSION_MINOR=" .. (min ~= "" and min or "0"), {public = true})
                 add_defines("DATATOOLS_CPP_ECAL_VERSION_PATCH=" .. (pat ~= "" and pat or "0"), {public = true})
             end
-        end
-    end
-
-    -- ----------------------------------------------------------------
-    -- WebSocket (Foxglove v1) 后端
-    -- ----------------------------------------------------------------
-    if has_config("ws") then
-        add_files(
-            "src/ws_protocol.cpp",
-            "src/ws_session.cpp",
-            "src/ws_publisher.cpp",
-            "src/ws_subscriber_protocol.cpp",
-            "src/ws_subscriber_session.cpp",
-            "src/ws_subscriber.cpp"
-        )
-        add_packages("boost")
-        add_defines("DATATOOLS_CPP_HAS_WS=1", {public = true})
-
-        if has_config("tls") then
-            add_packages("openssl")
-            add_defines("DATATOOLS_CPP_HAS_TLS=1", {public = true})
         end
     end
 
@@ -654,12 +594,6 @@ local function datatools_add_target(name, kind, files, extra_packages, whole_arc
         if has_config("zmq") then
             add_packages("zeromq", "cppzmq")
         end
-        if has_config("ws") then
-            add_packages("boost")
-            if has_config("tls") then
-                add_packages("openssl")
-            end
-        end
         if is_plat("windows") then
             add_cxflags("/bigobj", {force = true})
         end
@@ -702,48 +636,15 @@ if has_config("tests") and has_config("source") then
     datatools_add_target("datatools_cpp_registry_test", "binary", "tests/test_registry.cpp", nil, true)
 end
 
--- proto → ROS2 CDR 编码器自检: 与 rosbags/Fast-CDR 真值夹具逐字节比对（含
--- NavSatStatus 奇数偏移判别用例），同时回归 cdr_reader 的对齐规则。
-if has_config("tests") and has_config("source") then
-    datatools_add_target("datatools_cpp_proto_to_cdr_test", "binary", "tests/test_proto_to_cdr.cpp", nil, true)
-end
-
--- R7 期 2: slam service 单测（同进程 server+client roundtrip，eCAL 专用）。
--- 场景对齐 tools/_r7_verify.py（期 1 Python 验收）。
-if has_config("tests") and has_config("ecal") then
-    datatools_add_target("datatools_cpp_service_test", "binary", "tests/test_service.cpp")
-end
-
 if has_config("examples") then
-    if has_config("zmq") then
-        datatools_add_target("datatools_consumer_example", "binary", "examples/consumer_example.cpp")
-        datatools_add_target("datatools_producer_example", "binary", "examples/producer_example.cpp")
-    end
-    -- play 主循环（对齐 Python context.py run）: mcap/db3 → registry.convert
-    -- → publish → zmq/ecal。按名查任意 proto，必须 whole_archive 全量 gencode。
+    -- play 主循环: mcap/db3 → registry.convert → publish → zmq/ecal。
+    -- 按名查任意 proto，必须 whole_archive 全量 gencode。
     -- 双后端可用性由源内 DATATOOLS_CPP_HAS_ZMQ/ECAL 宏裁剪，任一后端配置均可编。
     datatools_add_target("datatools_cpp_play", "binary", "examples/play.cpp", nil, true)
     -- 容器话题探查 CLI（D-1 `list --json` 的 C++ 等价物，slam_common 可借此
     -- 脱离 Python 依赖）: datatools_inspect <file> [--filter STR]
     -- → stdout 单个 JSON 对象。只读容器索引/统计，不碰 proto，无需 whole_archive。
     datatools_add_target("datatools_inspect", "binary", "examples/inspect_bag.cpp")
-    if has_config("ecal") then
-        datatools_add_target("datatools_ecal_producer_example", "binary", "examples/ecal_producer_example.cpp")
-        datatools_add_target("datatools_ecal_consumer_example", "binary", "examples/ecal_consumer_example.cpp")
-        -- R7 期 3: slam service mock provider + client（跨语言 e2e 用）
-        datatools_add_target("datatools_slam_service_server_example", "binary", "examples/slam_service_server_example.cpp")
-        datatools_add_target("datatools_slam_service_client_example", "binary", "examples/slam_service_client_example.cpp")
-    end
-    if has_config("ws") then
-        datatools_add_target("datatools_ws_publisher_example", "binary", "examples/ws_publisher_example.cpp")
-        datatools_add_target("datatools_ws_subscriber_example", "binary", "examples/ws_subscriber_example.cpp")
-        datatools_add_target("datatools_ws_consumer_example", "binary", "examples/ws_consumer_example.cpp")
-        datatools_add_target("datatools_cpp_flood_example", "binary", "examples/flood_example.cpp")
-    end
-end
-
-if has_config("tests") and has_config("ws") then
-    datatools_add_target("datatools_cpp_ws_subscriber_test", "binary", "tests/test_ws_subscriber.cpp")
 end
 
 -- R5 背压·消费端 ack 客户端自检（协议对拍 + 非阻塞 + 每一条帧各回一条 ack；
@@ -788,7 +689,7 @@ task("e2e")
         -- os.scriptdir(): 同上, 本文件可能被 slam_common includes(), 此时 projectdir 是对方仓库根
         local argv = {path.join(os.scriptdir(), "tests", "run_tests.py")}
         -- 套件输出含 ↔ 等字符，管道下 Python 默认 GBK 编码会崩；
-        -- run_tests.py 自己也 reconfigure 了，这里再兜底子进程（service_e2e 等）。
+        -- run_tests.py 自己也 reconfigure 了，这里再兜底子进程。
         os.setenv("PYTHONIOENCODING", "utf-8")
         -- Python 解释器名跨平台不同：Windows 是 python，类 Unix 是 python3。
         local py = os.host() == "windows" and "python" or "python3"

@@ -560,7 +560,7 @@ size_t McapReader::for_each_message(const MessageFilter& filter, const Handler& 
 #else
             throw McapError(
                 "MCAP chunk 使用 zstd 压缩：本构建未链接 zstd。"
-                "两种办法：(1) 用 tools/mcap_recompress.py 把文件转存为 lz4/none；"
+                "两种办法：(1) 用 datatools_cpp/tests/mcap_recompress.py 把文件转存为 lz4/none；"
                 "(2) 用 xmake f --zstd=y 重新配置（需要能装 zstd 包的网络）。"
                 "Python 端 datatools 直接支持 zstd，无需转存。");
 #endif
